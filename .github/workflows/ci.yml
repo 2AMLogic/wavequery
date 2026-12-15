@@ -1,5 +1,9 @@
 name: CI
 
+# The vendored toolkit trees (.loom, .claude, .codex, .agents) are outside the
+# workspace, so the cargo commands below never read them, and the licence
+# boundary gate skips them by name.
+
 on:
   pull_request:
   merge_group:
@@ -52,3 +56,34 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
       - run: cargo test --workspace
+
+  licence:
+    name: licence boundary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The spec-route check diffs this pull request against its base branch.
+          fetch-depth: 0
+      - run: rustup show active-toolchain
+      # deny.toml names the licences a dependency may carry, and crates.io as
+      # the only source. The cargo-deny version is pinned; no fallback.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - name: Dependency licences and sources
+        run: cargo deny check licenses sources
+      - name: Licence boundary gate self-test
+        run: scripts/test-check-licence-boundary.sh
+      - name: Copyleft notice scan
+        run: scripts/check-licence-boundary.sh notices
+      # A pull request is the change between its base branch and its head. A
+      # push or a merge group has no such pair, so the check is skipped there:
+      # every pull request ran it before it could merge.
+      - name: Spec-route pull request isolation
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: scripts/check-licence-boundary.sh spec-route --base "origin/$BASE_REF"

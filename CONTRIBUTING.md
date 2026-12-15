@@ -22,3 +22,4 @@ published standards, format specifications, and our own test generators.
 
 - Rust stable; `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` green.
 - Permissive crates.io dependencies only (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0).
+- Licence boundary green: `cargo deny check licenses sources` (`deny.toml`) and `scripts/check-licence-boundary.sh`, which fails a copyleft licence notice in any tracked file outside the documented mentions, and a pull request that touches `docs/specs/` together with anything but `docs/sources.md`. Run both locally; `scripts/test-check-licence-boundary.sh` is the gate's self-test.

@@ -1,0 +1,33 @@
+# Licence gate for the dependency graph. CI runs `cargo deny check licenses
+# sources` against this file (.github/workflows/ci.yml); run the same command
+# from the repository root.
+
+[sources]
+# Dependencies come from crates.io only: no git repository, no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+# A licence is matched to its SPDX identifier by name. Below this confidence
+# the check stops rather than guess.
+confidence-threshold = 0.8
+# Dev-dependencies of workspace crates are checked like any other: the rule
+# in CONTRIBUTING.md makes no exception for them.
+include-dev = true
+# The only licences a dependency may carry. Everything else is denied,
+# copyleft licences included, and there are no per-crate exceptions. Admitting
+# another licence is a change to this list that names the dependency needing it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+# The list is the policy, not a snapshot of the current graph: an entry no
+# dependency uses yet is not a finding.
+unused-allowed-license = "allow"
