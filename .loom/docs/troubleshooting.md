@@ -3263,9 +3263,8 @@ worktree on.
 ```bash
 ./.loom/scripts/resync-installed.sh --output /tmp/loom-resync-staging
 cd /tmp/loom-resync-staging
-# If the staging worktree already has indexed changes, resync withholds the
-# commit recipe. Inspect them with git diff --cached before proceeding.
-# Stage an ALLOWLIST of what the run actually wrote — the exact `git --literal-pathspecs add -- …`
+git checkout -b chore/resync-installed-$(date +%Y%m%d)
+# Stage an ALLOWLIST of what the run actually wrote — the exact `git add -- …`
 # command is printed in the run's own next-steps block, so copy it from there
 # rather than retyping a path list. Never `git add -A` / `git add .` here, and
 # never `-A` with a `':!<credential path>'` exclusion list either (#9141): an
@@ -3274,9 +3273,8 @@ cd /tmp/loom-resync-staging
 # (21 live `.token` files) into a resync commit — the exclusion named
 # `.loom/tokens` and the copy was its sibling. An allowlist has no "everything
 # else" to leak, so no future credential location has to be predicted.
-git --literal-pathspecs add -- <the paths the run's next-steps block listed>
+git add -- <the paths the run's next-steps block listed>
 git commit -m 'chore: resync installed Loom surfaces'
-git checkout -b chore/resync-installed-$(date +%Y%m%d)
 git push -u origin HEAD   # open a PR from here
 cd - && git worktree remove /tmp/loom-resync-staging   # from the primary checkout when done
 ```
