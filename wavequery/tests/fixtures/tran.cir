@@ -1,0 +1,6 @@
+wavequery tran fixture: rc driven by a pulse
+V1 in 0 PULSE(0 1 0 1u 1u 5u 10u)
+R1 in out 1k
+C1 out 0 1u
+.tran 1u 6u
+.end

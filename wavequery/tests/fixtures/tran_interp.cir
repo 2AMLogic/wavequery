@@ -1,0 +1,7 @@
+wavequery tran fixture with interpolated output: header and payload disagree
+V1 in 0 PULSE(0 1 0 1u 1u 5u 10u)
+R1 in out 1k
+C1 out 0 1u
+.options interp
+.tran 1u 2u
+.end
