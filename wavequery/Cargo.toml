@@ -1,0 +1,12 @@
+[package]
+name = "wavequery"
+description = "Agent-first MIT Rust CLI and JSON query engine over VCD, FST, and SPICE raw waveforms. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["waveform", "vcd", "fst", "spice", "eda"]
+categories = ["science", "command-line-utilities"]
