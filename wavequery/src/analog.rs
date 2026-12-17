@@ -73,29 +73,43 @@ impl<'a> Waveform<'a> {
     /// the `mean`, and its absolute value is the `rms`.
     pub fn stats(&self, start: f64, end: f64) -> Result<Stats, Error> {
         self.check_window(start, end)?;
-        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut area, mut square_area) = (0.0, 0.0);
-        let mut previous: Option<(f64, f64)> = None;
-        for (t, v) in self.corners(start, end) {
-            min = min.min(v);
-            max = max.max(v);
-            if let Some((t0, v0)) = previous {
-                area += (t - t0) * (v0 + v) / 2.0;
-                square_area += (t - t0) * (v0 * v0 + v0 * v + v * v) / 3.0;
-            }
-            previous = Some((t, v));
-        }
-        let (mean, mean_square) = if start < end {
-            (area / (end - start), square_area / (end - start))
+        let mut corners = self.corners(start, end);
+        let (mut t0, first) = corners.next().expect("validated window has a corner");
+        let (min, max) = corners.clone().fold((first, first), |(min, max), (_, v)| {
+            (min.min(v), max.max(v))
+        });
+        let peak = min.abs().max(max.abs());
+        let (mean, rms) = if min == max {
+            (min, min.abs())
         } else {
-            (max, max * max)
+            // Scale small signals up. For large signals one bit of headroom
+            // suffices for the difference between any two normalized samples.
+            let unit = peak.min(2.0);
+            let mut a = first / unit;
+            let mut mean = a;
+            let mut rms = 0.0_f64;
+            let root_duration = sqrt_span(start, end);
+            for (t, v) in corners {
+                let b = v / unit;
+                let midpoint = a.midpoint(b);
+                // Mix the trapezoidal means in proportion to their durations.
+                mean = linear_at(t0, start, t, midpoint, mean);
+
+                // The exact segment mean square is midpoint² + (b-a)²/12.
+                // Accumulate its time-weighted contribution as a vector norm.
+                let segment_rms = midpoint.hypot((b - a) / 12.0_f64.sqrt());
+                let root_weight = sqrt_span(t0, t) / root_duration;
+                rms = rms.hypot(segment_rms * root_weight);
+                (t0, a) = (t, b);
+            }
+            ((mean * unit).clamp(min, max), (rms * unit).min(peak))
         };
         Ok(Stats {
             min,
             max,
             peak_to_peak: max - min,
             mean,
-            rms: mean_square.sqrt(),
+            rms,
         })
     }
 
@@ -128,7 +142,7 @@ impl<'a> Waveform<'a> {
                         None => t,
                         Some((t0, v0)) => {
                             let edge = if v0 > high { high } else { low };
-                            t0 + (edge - v0) / (v - v0) * (t - t0)
+                            linear_at(edge, v0, v, t0, t)
                         }
                     });
                 }
@@ -151,14 +165,13 @@ impl<'a> Waveform<'a> {
     /// The value at `time` on the segment that ends at sample `next`.
     fn interpolate(&self, next: usize, time: f64) -> f64 {
         let (t0, t1) = (self.time[next - 1], self.time[next]);
-        let fraction = (time - t0) / (t1 - t0);
-        self.value[next - 1] + fraction * (self.value[next] - self.value[next - 1])
+        linear_at(time, t0, t1, self.value[next - 1], self.value[next])
     }
 
     /// The `(time, value)` corners of the signal over `[start, end]`: every
     /// sample inside it, with the edges interpolated when they fall between
     /// samples. The window must lie inside the sampled range.
-    fn corners(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+    fn corners(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + Clone + '_ {
         let first = self.time.partition_point(|&t| t < start);
         let last = self.time.partition_point(|&t| t <= end);
         let inside = self.time[first..last]
@@ -169,6 +182,52 @@ impl<'a> Waveform<'a> {
         let tail =
             (start < end && self.time[last - 1] != end).then(|| (end, self.interpolate(last, end)));
         head.into_iter().chain(inside).chain(tail)
+    }
+}
+
+/// Square root of the distance between finite endpoints, even if their
+/// difference exceeds the range of an `f64`.
+fn sqrt_span(a: f64, b: f64) -> f64 {
+    let distance = (a - b).abs();
+    if distance.is_infinite() {
+        (0.5 * a - 0.5 * b).abs().sqrt() * std::f64::consts::SQRT_2
+    } else {
+        distance.sqrt()
+    }
+}
+
+/// Interpolate between two endpoints at an interior coordinate or exact hit.
+/// Either axis may run in either direction.
+fn linear_at(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    if x == x0 {
+        return y0;
+    }
+    if x == x1 {
+        return y1;
+    }
+    // Work from the nearer endpoint so a small offset survives rounding.
+    let left = (x - x0).abs();
+    let right = (x1 - x).abs();
+    let (part, near, far) = if left <= right {
+        (left, y0, y1)
+    } else {
+        (right, y1, y0)
+    };
+    let width = (x1 - x0).abs();
+    let weight = if width.is_infinite() {
+        (part * 0.5) / (0.5 * x1 - 0.5 * x0).abs()
+    } else {
+        part / width
+    };
+    let delta = far - near;
+    if delta.is_infinite() {
+        near * (1.0 - weight) + far * weight
+    } else if weight < f64::MIN_POSITIVE {
+        // The ratio itself can underflow while its product is representable.
+        let root_weight = part.sqrt() / sqrt_span(x0, x1);
+        near + (delta * root_weight) * root_weight
+    } else {
+        weight.mul_add(delta, near)
     }
 }
 
@@ -186,10 +245,10 @@ pub enum Edge {
 /// A search for the crossings of one threshold, interpolated on the segment
 /// where each occurs. Created by [`Waveform::crossings`].
 ///
-/// A sample exactly on the threshold counts as reached: arriving at it from
-/// below is a rising crossing and leaving it downward is a falling one, so a
-/// signal that only touches the threshold and returns gives one of each, at
-/// the same time.
+/// Equality belongs to the upper side. With the default search, touching
+/// the threshold at a single sample from below and returning below gives a
+/// rising and a falling crossing at that timestamp. Touching from above
+/// and returning above gives no crossing.
 #[derive(Clone, Copy, Debug)]
 pub struct Crossings<'a> {
     waveform: Waveform<'a>,
@@ -218,7 +277,7 @@ impl<'a> Crossings<'a> {
         }
     }
 
-    /// The crossing times in increasing order. An error when `threshold` is
+    /// The crossing times in nondecreasing order. An error when `threshold` is
     /// not finite or the hysteresis is negative or not finite.
     pub fn iter(self) -> Result<CrossingsIter<'a>, Error> {
         let Self {
@@ -294,7 +353,7 @@ impl Iterator for CrossingsIter<'_> {
             } else {
                 self.above = false;
             }
-            return Some(t0 + (self.threshold - v0) / (v1 - v0) * (t1 - t0));
+            return Some(linear_at(self.threshold, v0, v1, t0, t1));
         }
         None
     }
@@ -532,11 +591,59 @@ mod tests {
     }
 
     #[test]
-    fn a_touching_signal_crosses_both_ways() {
-        assert_crossings(
-            crossings(&[0.0, 1.0, 2.0], &[0.0, 0.5, 0.0], 0.5),
-            &[1.0, 1.0],
+    fn threshold_equality_belongs_to_the_upper_side() {
+        let time = [0.3, 0.9, 1.0];
+        assert_eq!(crossings(&time, &[0.0, 1.0, 0.0], 1.0), [0.9, 0.9]);
+        assert!(crossings(&time, &[1.0, 0.5, 1.0], 0.5).is_empty());
+    }
+
+    #[test]
+    fn settling_at_a_sample_returns_its_timestamp() {
+        let pulse = waveform(&[0.3, 0.9, 1.0], &[0.0, 1.0, 0.0]);
+        assert_eq!(pulse.settling_time(0.3, 0.9, 1.0, 0.0).unwrap(), Some(0.9));
+    }
+
+    #[test]
+    fn interpolation_handles_large_opposite_endpoints() {
+        let ramp = waveform(&[0.0, 1.0], &[-1e308, 1e308]);
+        assert_eq!(ramp.value_at(0.5), Some(0.0));
+        assert_eq!(ramp.crossings(0.0).nth(0).unwrap(), Some(0.5));
+        assert_eq!(ramp.settling_time(0.0, 1.0, 1e308, 0.0).unwrap(), Some(1.0));
+
+        let wide = waveform(&[-1e308, 1e308], &[1.0, -1.0]);
+        assert_eq!(wide.value_at(0.0), Some(0.0));
+        assert_eq!(wide.crossings(0.0).nth(0).unwrap(), Some(0.0));
+        assert_eq!(
+            wide.settling_time(-1e308, 1e308, -0.5, 0.5).unwrap(),
+            Some(0.0)
         );
+    }
+
+    #[test]
+    fn statistics_preserve_large_and_small_amplitudes() {
+        for amplitude in [1e308, f64::MAX, -1e-200] {
+            let constant = [amplitude; 2];
+            let wave = waveform(&[0.0, 1.0], &constant);
+            for end in [1.0, 0.0] {
+                let stats = wave.stats(0.0, end).unwrap();
+                assert_eq!(stats.mean, amplitude);
+                assert_eq!(stats.rms, amplitude.abs());
+            }
+            let values = [0.0, amplitude, amplitude];
+            let stats = waveform(&[-1e308, 0.0, 1e308], &values)
+                .stats(-1e308, 1e308)
+                .unwrap();
+            assert!(relative_error(stats.mean, amplitude * 0.75) < 1e-14);
+            assert!(relative_error(stats.rms, amplitude.abs() * (2.0_f64 / 3.0).sqrt()) < 1e-14);
+        }
+    }
+
+    #[test]
+    fn a_short_pulse_contributes_even_if_its_time_fraction_underflows() {
+        let pulse = waveform(&[0.0, 1e-200, 1e200], &[1e200, 0.0, 0.0]);
+        let stats = pulse.stats(0.0, 1e200).unwrap();
+        assert!(relative_error(stats.mean, 0.5e-200) < 1e-14);
+        assert_close(stats.rms, 1.0 / 3.0_f64.sqrt(), 1e-14);
     }
 
     #[test]
