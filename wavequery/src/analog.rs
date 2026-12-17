@@ -136,22 +136,62 @@ impl<'a> Waveform<'a> {
         let (low, high) = (target - tolerance, target + tolerance);
         let (mut settled, mut previous) = (None, None);
         for (t, v) in self.corners(start, end) {
-            if low <= v && v <= high {
+            if self.in_band(t, v, low, high) {
                 if settled.is_none() {
                     settled = Some(match previous {
                         None => t,
-                        Some((t0, v0)) => {
-                            let edge = if v0 > high { high } else { low };
-                            linear_at(edge, v0, v, t0, t)
-                        }
+                        Some(t_prev) => self.band_entry(t_prev, t, low, high),
                     });
                 }
             } else {
                 settled = None;
             }
-            previous = Some((t, v));
+            previous = Some(t);
         }
         Ok(settled)
+    }
+
+    /// Whether the signal is within `[low, high]` at `t`. Between samples the
+    /// decision is made on the original segment, not on the rounded value, so
+    /// it agrees with the crossing times of the band edges.
+    fn in_band(&self, t: f64, v: f64, low: f64, high: f64) -> bool {
+        let next = self.time.partition_point(|&x| x < t);
+        if next == 0 || self.time[next] == t {
+            return low <= v && v <= high;
+        }
+        let (t0, t1) = (self.time[next - 1], self.time[next]);
+        let (v0, v1) = (self.value[next - 1], self.value[next]);
+        let rising = v1 > v0;
+        let reached = |level: f64| linear_at(level, v0, v1, t0, t1);
+        let at_least_low = if v0 >= low && v1 >= low {
+            true
+        } else if v0 < low && v1 < low {
+            false
+        } else if rising {
+            t >= reached(low)
+        } else {
+            t <= reached(low)
+        };
+        let at_most_high = if v0 <= high && v1 <= high {
+            true
+        } else if v0 > high && v1 > high {
+            false
+        } else if rising {
+            t <= reached(high)
+        } else {
+            t >= reached(high)
+        };
+        at_least_low && at_most_high
+    }
+
+    /// When the signal, out of band at `from` and in band at `to`, entered the
+    /// band. Both corners lie on the segment that ends at or after `to`.
+    fn band_entry(&self, from: f64, to: f64, low: f64, high: f64) -> f64 {
+        let next = self.time.partition_point(|&x| x < to);
+        let (t0, t1) = (self.time[next - 1], self.time[next]);
+        let (v0, v1) = (self.value[next - 1], self.value[next]);
+        let edge = if v0 > v1 { high } else { low };
+        linear_at(edge, v0, v1, t0, t1).clamp(from, to)
     }
 
     /// The window must lie inside the sampled range, start first.
@@ -601,6 +641,32 @@ mod tests {
     fn settling_at_a_sample_returns_its_timestamp() {
         let pulse = waveform(&[0.3, 0.9, 1.0], &[0.0, 1.0, 0.0]);
         assert_eq!(pulse.settling_time(0.3, 0.9, 1.0, 0.0).unwrap(), Some(0.9));
+    }
+
+    #[test]
+    fn settling_at_an_interpolated_window_end_follows_the_band_crossing() {
+        // Exactly v(t) = t - 1; the rounded value at t = 1 is not exactly the edge.
+        let inside = waveform(&[0.0, 5.0], &[-1.0, 4.0]);
+        assert_eq!(inside.crossings(0.0).nth(0).unwrap(), Some(1.0));
+        assert_eq!(
+            inside.settling_time(0.0, 1.0, -1.0, 1.0).unwrap(),
+            Some(0.0)
+        );
+        let entering = waveform(&[0.0, 3.0], &[-1.0, 2.0]);
+        assert_eq!(entering.crossings(0.0).nth(0).unwrap(), Some(1.0));
+        assert_eq!(
+            entering.settling_time(0.0, 1.0, 1.0, 1.0).unwrap(),
+            Some(1.0)
+        );
+        // A window that ends just outside the band is still not settled.
+        assert_eq!(
+            inside.settling_time(0.0, 1.0 + 1e-9, -1.0, 1.0).unwrap(),
+            None
+        );
+        assert_eq!(
+            entering.settling_time(0.0, 1.0 - 1e-9, 1.0, 1.0).unwrap(),
+            None
+        );
     }
 
     #[test]
