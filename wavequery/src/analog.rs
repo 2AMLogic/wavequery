@@ -7,6 +7,7 @@
 //! signal: an edge that falls between samples is interpolated, and so is a
 //! crossing on its segment.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 /// A sampled signal, linear between adjacent samples.
@@ -151,37 +152,22 @@ impl<'a> Waveform<'a> {
         Ok(settled)
     }
 
-    /// Whether the signal is within `[low, high]` at `t`. Between samples the
-    /// decision is made on the original segment, not on the rounded value, so
-    /// it agrees with the crossing times of the band edges.
+    /// Whether the signal is within `[low, high]` at `t`, bounds included.
+    /// Between samples the decision is made exactly on the original segment,
+    /// not on a rounded interpolated value or crossing time.
     fn in_band(&self, t: f64, v: f64, low: f64, high: f64) -> bool {
         let next = self.time.partition_point(|&x| x < t);
         if next == 0 || self.time[next] == t {
             return low <= v && v <= high;
         }
-        let (t0, t1) = (self.time[next - 1], self.time[next]);
-        let (v0, v1) = (self.value[next - 1], self.value[next]);
-        let rising = v1 > v0;
-        let reached = |level: f64| linear_at(level, v0, v1, t0, t1);
-        let at_least_low = if v0 >= low && v1 >= low {
-            true
-        } else if v0 < low && v1 < low {
-            false
-        } else if rising {
-            t >= reached(low)
-        } else {
-            t <= reached(low)
-        };
-        let at_most_high = if v0 <= high && v1 <= high {
-            true
-        } else if v0 > high && v1 > high {
-            false
-        } else if rising {
-            t <= reached(high)
-        } else {
-            t >= reached(high)
-        };
-        at_least_low && at_most_high
+        let segment = (
+            self.time[next - 1],
+            self.time[next],
+            self.value[next - 1],
+            self.value[next],
+        );
+        compare_on_segment(t, segment, low) != Ordering::Less
+            && compare_on_segment(t, segment, high) != Ordering::Greater
     }
 
     /// When the signal, out of band at `from` and in band at `to`, entered the
@@ -233,6 +219,90 @@ fn sqrt_span(a: f64, b: f64) -> f64 {
         (0.5 * a - 0.5 * b).abs().sqrt() * std::f64::consts::SQRT_2
     } else {
         distance.sqrt()
+    }
+}
+
+/// Orders the segment's linear value at `t` against `level`, where
+/// `segment` is `(t0, t1, v0, v1)` and `t0 < t1`.
+///
+/// The value is `v0 + (t - t0)(v1 - v0)/(t1 - t0)`, so it exceeds `level`
+/// exactly when `(t - t0)(v1 - v0) > (level - v0)(t1 - t0)`. That sign is
+/// computed without rounding using error-free sums and products. If an
+/// intermediate overflows (extreme amplitudes), the rounded interpolated
+/// value is compared instead.
+fn compare_on_segment(t: f64, (t0, t1, v0, v1): (f64, f64, f64, f64), level: f64) -> Ordering {
+    let [a, b, c, d] = [(t, t0), (v1, v0), (level, v0), (t1, t0)].map(|(x, y)| two_sum(x, -y));
+    let mut sum = Expansion::default();
+    for (x, y, sign) in [(a, b, 1.0), (c, d, -1.0)] {
+        for p in [x.0, x.1] {
+            for q in [y.0, y.1] {
+                let product = p * q;
+                sum.add(sign * product);
+                sum.add(sign * p.mul_add(q, -product));
+            }
+        }
+    }
+    match sum.sign() {
+        Some(order) => order,
+        None => linear_at(t, t0, t1, v0, v1).total_cmp(&level),
+    }
+}
+
+/// `(sum, error)` with `sum + error == a + b` exactly.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_virtual = sum - a;
+    let error = (a - (sum - b_virtual)) + (b - b_virtual);
+    (sum, error)
+}
+
+/// A nonoverlapping floating-point expansion: an exact running sum.
+struct Expansion {
+    parts: [f64; 40],
+    len: usize,
+    finite: bool,
+}
+
+impl Default for Expansion {
+    fn default() -> Self {
+        Self {
+            parts: [0.0; 40],
+            len: 0,
+            finite: true,
+        }
+    }
+}
+
+impl Expansion {
+    /// Adds `x` exactly (Shewchuk's grow-expansion).
+    fn add(&mut self, x: f64) {
+        let mut carry = x;
+        let mut kept = 0;
+        for i in 0..self.len {
+            let (sum, error) = two_sum(carry, self.parts[i]);
+            carry = sum;
+            if error != 0.0 {
+                self.parts[kept] = error;
+                kept += 1;
+            }
+        }
+        if carry != 0.0 {
+            self.parts[kept] = carry;
+            kept += 1;
+        }
+        self.finite &= carry.is_finite();
+        self.len = kept;
+    }
+
+    /// The sign of the exact sum, or `None` if rounding was not exact.
+    fn sign(&self) -> Option<Ordering> {
+        if !self.finite {
+            return None;
+        }
+        Some(match self.len.checked_sub(1) {
+            None => Ordering::Equal,
+            Some(top) => self.parts[top].total_cmp(&0.0),
+        })
     }
 }
 
@@ -667,6 +737,31 @@ mod tests {
             entering.settling_time(0.0, 1.0 - 1e-9, 1.0, 1.0).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn settling_band_edges_are_decided_exactly_on_the_segment() {
+        // v(t) = t exactly; the band edge is hit by a time that does not round.
+        let (time, value) = ([0.0, 25.0], [0.0, 25.0]);
+        let rising = waveform(&time, &value);
+        assert_eq!(rising.settling_time(0.0, 7.0, 8.0, 1.0).unwrap(), Some(7.0));
+        let (time, value) = ([0.0, 49.0], [0.0, 49.0]);
+        let wide = waveform(&time, &value);
+        assert_eq!(wide.settling_time(0.0, 1.0, 0.0, 1.0).unwrap(), Some(0.0));
+        // One ulp below the lower bound is outside the band.
+        let end = 1.0_f64.next_down();
+        assert_eq!(wide.settling_time(0.0, end, 2.0, 1.0).unwrap(), None);
+        // Falling segments, by negation.
+        let (time, value) = ([0.0, 25.0], [0.0, -25.0]);
+        let falling = waveform(&time, &value);
+        assert_eq!(
+            falling.settling_time(0.0, 7.0, -8.0, 1.0).unwrap(),
+            Some(7.0)
+        );
+        let (time, value) = ([0.0, 49.0], [0.0, -49.0]);
+        let wide = waveform(&time, &value);
+        assert_eq!(wide.settling_time(0.0, 1.0, 0.0, 1.0).unwrap(), Some(0.0));
+        assert_eq!(wide.settling_time(0.0, end, -2.0, 1.0).unwrap(), None);
     }
 
     #[test]
