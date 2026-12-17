@@ -136,27 +136,27 @@ impl<'a> Waveform<'a> {
         }
         let (low, high) = (target - tolerance, target + tolerance);
         let (mut settled, mut previous) = (None, None);
-        for (t, v) in self.corners(start, end) {
-            if self.in_band(t, v, low, high) {
+        for corner in self.indexed_corners(start, end) {
+            if self.in_band(corner, low, high) {
                 if settled.is_none() {
                     settled = Some(match previous {
-                        None => t,
-                        Some(t_prev) => self.band_entry(t_prev, t, low, high),
+                        None => corner.time,
+                        Some(from) => self.band_entry(from, corner, low, high),
                     });
                 }
             } else {
                 settled = None;
             }
-            previous = Some(t);
+            previous = Some(corner.time);
         }
         Ok(settled)
     }
 
-    /// Whether the signal is within `[low, high]` at `t`, bounds included.
-    /// Between samples the decision is made exactly on the original segment,
-    /// not on a rounded interpolated value or crossing time.
-    fn in_band(&self, t: f64, v: f64, low: f64, high: f64) -> bool {
-        let next = self.time.partition_point(|&x| x < t);
+    /// Whether the signal is within `[low, high]` at `corner`, bounds
+    /// included. Between samples the decision is made exactly on the original
+    /// segment, not on a rounded interpolated value or crossing time.
+    fn in_band(&self, corner: Corner, low: f64, high: f64) -> bool {
+        let (t, v, next) = (corner.time, corner.value, corner.next);
         if next == 0 || self.time[next] == t {
             return low <= v && v <= high;
         }
@@ -170,14 +170,15 @@ impl<'a> Waveform<'a> {
             && compare_on_segment(t, segment, high) != Ordering::Greater
     }
 
-    /// When the signal, out of band at `from` and in band at `to`, entered the
-    /// band. Both corners lie on the segment that ends at or after `to`.
-    fn band_entry(&self, from: f64, to: f64, low: f64, high: f64) -> f64 {
-        let next = self.time.partition_point(|&x| x < to);
+    /// When the signal, out of band at `from` and in band at the corner
+    /// `to`, entered the band. Both corners lie on the segment that ends at
+    /// sample `to.next`.
+    fn band_entry(&self, from: f64, to: Corner, low: f64, high: f64) -> f64 {
+        let next = to.next;
         let (t0, t1) = (self.time[next - 1], self.time[next]);
         let (v0, v1) = (self.value[next - 1], self.value[next]);
         let edge = if v0 > v1 { high } else { low };
-        linear_at(edge, v0, v1, t0, t1).clamp(from, to)
+        linear_at(edge, v0, v1, t0, t1).clamp(from, to.time)
     }
 
     /// The window must lie inside the sampled range, start first.
@@ -194,21 +195,44 @@ impl<'a> Waveform<'a> {
         linear_at(time, t0, t1, self.value[next - 1], self.value[next])
     }
 
-    /// The `(time, value)` corners of the signal over `[start, end]`: every
-    /// sample inside it, with the edges interpolated when they fall between
-    /// samples. The window must lie inside the sampled range.
+    /// The `(time, value)` corners of the signal over `[start, end]`.
     fn corners(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + Clone + '_ {
+        self.indexed_corners(start, end)
+            .map(|corner| (corner.time, corner.value))
+    }
+
+    /// The corners of the signal over `[start, end]`: every sample inside
+    /// it, with the edges interpolated when they fall between samples. The
+    /// window must lie inside the sampled range.
+    fn indexed_corners(&self, start: f64, end: f64) -> impl Iterator<Item = Corner> + Clone + '_ {
         let first = self.time.partition_point(|&t| t < start);
         let last = self.time.partition_point(|&t| t <= end);
-        let inside = self.time[first..last]
-            .iter()
-            .zip(&self.value[first..last])
-            .map(|(&t, &v)| (t, v));
-        let head = (self.time[first] != start).then(|| (start, self.interpolate(first, start)));
-        let tail =
-            (start < end && self.time[last - 1] != end).then(|| (end, self.interpolate(last, end)));
+        let inside = (first..last).map(|next| Corner {
+            time: self.time[next],
+            value: self.value[next],
+            next,
+        });
+        let head = (self.time[first] != start).then(|| Corner {
+            time: start,
+            value: self.interpolate(first, start),
+            next: first,
+        });
+        let tail = (start < end && self.time[last - 1] != end).then(|| Corner {
+            time: end,
+            value: self.interpolate(last, end),
+            next: last,
+        });
         head.into_iter().chain(inside).chain(tail)
     }
+}
+
+/// A `(time, value)` corner of a signal over a window. `next` is the index
+/// of the sample that ends the segment the corner lies on.
+#[derive(Clone, Copy)]
+struct Corner {
+    time: f64,
+    value: f64,
+    next: usize,
 }
 
 /// Square root of the distance between finite endpoints, even if their
