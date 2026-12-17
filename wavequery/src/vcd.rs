@@ -191,6 +191,7 @@ pub fn parse_vcd(reader: impl BufRead) -> Result<Trace> {
     let mut trace = Trace::default();
     // One entry per physical identifier, pointing at its first declaration.
     let mut codes = HashMap::new();
+    let mut scope_ids = HashMap::new();
     let mut scope = None;
     loop {
         tokens.require(&mut word, "$enddefinitions")?;
@@ -219,12 +220,16 @@ pub fn parse_vcd(reader: impl BufRead) -> Result<Trace> {
                 tokens.require(&mut arg, "scope name")?;
                 let name = arg.text()?.to_owned();
                 tokens.end(&mut arg, "$scope")?;
-                trace.scopes.push(Scope {
-                    name,
-                    kind,
-                    parent: scope,
+                let index = scope_ids.entry((scope, name.clone())).or_insert_with(|| {
+                    let index = trace.scopes.len();
+                    trace.scopes.push(Scope {
+                        name,
+                        kind,
+                        parent: scope,
+                    });
+                    index
                 });
-                scope = Some(trace.scopes.len() - 1);
+                scope = Some(*index);
             }
             "$upscope" => {
                 let index = scope.ok_or_else(|| word.invalid("$upscope outside a scope"))?;
@@ -242,6 +247,7 @@ pub fn parse_vcd(reader: impl BufRead) -> Result<Trace> {
             _ => return Err(word.invalid("expected a VCD header directive")),
         }
     }
+    drop(scope_ids);
 
     let mut in_dump = false;
     while tokens.next(&mut word)? {
@@ -326,6 +332,7 @@ fn parse_range(s: &str) -> Option<BitRange> {
 fn parse_reference(
     tokens: &mut Tokens<impl BufRead>,
     word: &mut Word,
+    bit_width: Option<usize>,
 ) -> Result<(String, Option<BitRange>)> {
     tokens.require(word, "variable reference")?;
     let mut reference = word.text()?.to_owned();
@@ -367,10 +374,22 @@ fn parse_reference(
     let range = if select.is_empty() {
         None
     } else {
-        Some(parse_range(&select).ok_or_else(|| ParseError {
+        let range = parse_range(&select).ok_or_else(|| ParseError {
             line: select_line,
             kind: ErrorKind::Syntax("invalid variable range".into()),
-        })?)
+        })?;
+        if let (Some(width), BitRange::Range(left, right)) = (bit_width, range) {
+            let span = u128::from(left.abs_diff(right)) + 1;
+            if span != width as u128 {
+                return Err(ParseError {
+                    line: select_line,
+                    kind: ErrorKind::Syntax(format!(
+                        "variable range [{left}:{right}] spans {span} bits but declared width is {width}"
+                    )),
+                });
+            }
+        }
+        Some(range)
     };
     Ok((reference, range))
 }
@@ -414,7 +433,7 @@ fn parse_var(
         return Err(word.invalid("invalid identifier code"));
     }
     let code = word.text()?.to_owned();
-    let (reference, range) = parse_reference(tokens, word)?;
+    let (reference, range) = parse_reference(tokens, word, (!kind.is_real()).then_some(width))?;
     let signal = if let Some(&index) = codes.get(&code) {
         let original = &trace.declarations[index];
         if original.kind.is_real() != kind.is_real() || original.width != width {

@@ -88,6 +88,54 @@ fn hierarchy_aliases_and_sampled_values() {
 }
 
 #[test]
+fn reopened_scopes_share_ids_by_parent_and_name() {
+    let input = b"$scope module tb $end
+        $scope module dut $end $var wire 1 ! a $end $upscope $end
+        $upscope $end
+        $scope module other $end
+        $scope module dut $end $var wire 1 ? c $end $upscope $end
+        $upscope $end
+        $scope module tb $end
+        $scope module dut $end $var wire 1 % b $end $upscope $end
+        $upscope $end
+        $enddefinitions $end
+        0! 1? 1%";
+    let trace = parse_vcd(input.as_slice()).unwrap();
+    let a = trace.find(&["tb", "dut"], "a", None).unwrap();
+    let b = trace.find(&["tb", "dut"], "b", None).unwrap();
+    let c = trace.find(&["other", "dut"], "c", None).unwrap();
+    assert_eq!(a.scope, b.scope);
+    assert_ne!(a.scope, c.scope);
+    assert_eq!(trace.scopes().len(), 4);
+}
+
+#[test]
+fn ranges_match_declared_width_in_either_direction() {
+    for declaration in [
+        "$var wire 2 ! bus\n[7:0] $end",
+        "$var wire 2 !\nbus[0:7] $end",
+        "$var wire 2 ! bus\n[-9223372036854775808:9223372036854775807] $end",
+    ] {
+        let input = format!("{declaration}\n$enddefinitions $end\nb11 !");
+        let error = parse_vcd(input.as_bytes()).unwrap_err();
+        assert_eq!(error.line, 2, "{declaration}");
+        assert!(matches!(error.kind, ErrorKind::Syntax(_)), "{error}");
+    }
+
+    for (left, right) in [(7, 6), (6, 7)] {
+        let input = format!("$var wire 2 ! bus [{left}:{right}] $end $enddefinitions $end b11 !");
+        let trace = parse_vcd(input.as_bytes()).unwrap();
+        let bus = trace
+            .find(&[], "bus", Some(BitRange::Range(left, right)))
+            .unwrap();
+        let Some(Value::Vector(bits)) = trace.value_at(bus.signal, 0) else {
+            panic!("missing bus value");
+        };
+        assert_eq!(bits.width(), 2);
+    }
+}
+
+#[test]
 fn window_limits_count_physical_transitions_once() {
     let trace = parse_vcd(counter_trace(4).as_bytes()).unwrap();
     let window = trace.window(5, 10, 5);
