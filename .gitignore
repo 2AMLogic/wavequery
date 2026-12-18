@@ -12,6 +12,7 @@ __pycache__/
 *.fst
 *.raw
 *.spef
+!wavequery/tests/fixtures/*.raw
 
 # Environment
 .env

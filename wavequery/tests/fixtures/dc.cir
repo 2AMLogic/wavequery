@@ -1,0 +1,5 @@
+wavequery dc fixture: source swept from 0 V to 1 V
+V1 in 0 DC 0
+R1 in 0 1k
+.dc V1 0 1 0.25
+.end

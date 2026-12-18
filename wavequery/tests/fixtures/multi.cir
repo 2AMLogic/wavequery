@@ -1,0 +1,8 @@
+wavequery multi-plot fixture: ac, dc and tran from one run
+V1 in 0 DC 0 AC 1 PULSE(0 1 1u 1u 1u 5u 10u)
+R1 in out 1k
+C1 out 0 1u
+.dc V1 0 1 0.5
+.ac dec 1 1 10
+.tran 1u 3u
+.end

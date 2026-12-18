@@ -1,0 +1,45 @@
+# SPICE rawfile fixtures
+
+Output of ngspice-47 (`Command: ngspice-47, Build Fri Nov 13 23:19:32 UTC 2026`) for
+the netlists in this directory. `tests/spice_raw.rs` reads them through the public
+API, so the reader is checked against what the reference simulator really writes.
+
+Each netlist runs twice: as written, which writes the default binary payload, and
+with `.options filetype=ascii` inserted after the title line. `<name>_binary.raw` and
+`<name>_ascii.raw` hold the two runs of `<name>.cir`.
+
+| Netlist           | Plots in the file                      | Flags    | Points   | Variables                               |
+| ----------------- | -------------------------------------- | -------- | -------- | --------------------------------------- |
+| `dc.cir`          | `DC transfer characteristic`           | real     | 5        | `v(v-sweep)`, `v(in)`, `i(v1)`          |
+| `ac.cir`          | `AC Analysis`                          | complex  | 3        | `frequency`, `v(in)`, `v(out)`, `i(v1)` |
+| `tran.cir`        | `Transient Analysis`                   | real     | 63       | `time`, `v(in)`, `v(out)`, `i(v1)`      |
+| `multi.cir`       | the three plots above, consecutively   | mixed    | 2, 3, 69 | as `ac.cir` and `tran.cir`              |
+| `tran_interp.cir` | `Transient Analysis`                   | real     | 3        | as `tran.cir`                           |
+
+`ac.cir` is an RC low-pass with the corner at 159 Hz, so `v(out)` is `1 / (1 + j·2πf·RC)`.
+`dc.cir` sweeps the source from 0 V to 1 V in four steps, so `v(in)` equals the sweep
+and `i(v1)` is `-v(in) / 1 kΩ`. `tran.cir` drives the same RC with a 1 µs rise-time
+pulse.
+
+## Regenerating
+
+    ./generate.sh
+
+It needs `ngspice` on `PATH` and rewrites every `.raw` file here. `Date:` and
+`Command:` record the run and the build, and the imaginary part of `frequency` (below)
+changes from run to run, so regenerated files differ in those places only.
+
+## What the fixtures show about ngspice-47
+
+- A run writes its plots in a fixed order — `ac`, `dc`, `tran` — not in the order of
+  the netlist, and it lowercases the title line.
+- `No. Points:` carries trailing spaces, and a `Command:` line follows `Date:`.
+- The `frequency` variable carries an extra `grid=` field, and ngspice never sets its
+  imaginary part: the value is uninitialised memory, different in every run.
+- Nothing separates two plots: the `Title:` of the next plot follows the last payload
+  byte directly.
+- With `.options interp`, the ASCII file is rewritten with the interpolated points, but
+  the binary file keeps the raw solver points while its header names the interpolated
+  count (the log says `Warning: Interpolated raw file data!`). `tran_interp_binary.raw`
+  is such a file: 3 points declared, 62 present. It is the malformed case that
+  `tests/spice_raw.rs` expects the reader to reject.

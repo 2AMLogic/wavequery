@@ -1,0 +1,25 @@
+Title: wavequery tran fixture with interpolated output: header and payload disagree
+Date: Tue Dec 15 23:39:00  2026
+Command: ngspice-47, Build Fri Nov 13 23:19:32 UTC 2026
+Plotname: Transient Analysis
+Flags: real
+No. Variables: 4
+No. Points: 3       
+Variables:
+	0	time	time
+	1	v(in)	voltage
+	2	v(out)	voltage
+	3	i(v1)	current
+Values:
+0		0.000000000000000e+00
+	0.000000000000000e+00
+	0.000000000000000e+00
+	0.000000000000000e+00
+1		1.000000000000000e-06
+	1.000000000000000e+00
+	4.998332893615752e-04
+	-9.995001667106385e-04
+2		2.000000000000000e-06
+	1.000000000000000e+00
+	1.498833864667352e-03
+	-9.985011661353327e-04
