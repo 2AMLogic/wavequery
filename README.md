@@ -4,8 +4,9 @@ An agent-first, MIT-licensed Rust CLI and library for querying digital and
 analog simulation waveforms — IEEE 1364 VCD, FST, SPICE `.raw` files, and logic
 analyzer exports — with structured JSON output and zero GUI required.
 
-**Status: nothing queries yet.** This repository holds the plan, the licence
-boundary, and the workspace skeleton.
+**Status:** The Rust library supports indexed VCD queries, ASCII and binary
+SPICE rawfile reading, and analog measurements. FST support, the CLI, and
+batch assertions are planned.
 
 ## Why build this
 

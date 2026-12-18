@@ -10,7 +10,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #13**: perf: scan settling time corners with their segment index
+- **PR #11**: feat: add analog crossings, windowed statistics and settling time
+- **PR #10**: feat: index streaming VCD changes for bounded time queries
+- **Issue #12** (closed): Scan settling_time corners in linear time instead of a binary search per corner
+- **Issue #4** (closed): Analog measurement primitives: interpolated crossings, time-weighted mean/rms, settling time
+- **Issue #2** (closed): Streaming IEEE 1364 VCD reader, four-state timeline model, and queryable hierarchy
+
 ### 2026-12-15
 
+- **PR #8**: feat: add SPICE rawfile reader for ASCII and binary plots
+- **Issue #3** (closed): SPICE rawfile (.raw) ASCII and binary reader for transient, DC, AC, and multi-plot sweeps
 - **PR #6**: chore: gate the licence boundary in CI
 - **Issue #1** (closed): Licence gate: cargo-deny, copyleft-notice scan, and spec-route PR path check
