@@ -11,3 +11,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 ## Entries
 
 ### 2026-12-15
+
+- **PR #6**: chore: gate the licence boundary in CI
+- **Issue #1** (closed): Licence gate: cargo-deny, copyleft-notice scan, and spec-route PR path check
