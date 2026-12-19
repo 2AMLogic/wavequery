@@ -2,6 +2,7 @@
 //! Readers land one format at a time, following the workspace plan.
 
 pub mod analog;
+pub mod diff;
 pub mod model;
 pub mod spice_raw;
 pub mod vcd;

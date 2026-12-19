@@ -44,6 +44,10 @@ impl<'a> Waveform<'a> {
         Ok(Self { time, value })
     }
 
+    pub(crate) fn sample_times(&self) -> &[f64] {
+        self.time
+    }
+
     /// The value at `time`, interpolated linearly between its neighbouring
     /// samples. `None` outside the sampled range.
     pub fn value_at(&self, time: f64) -> Option<f64> {
@@ -332,7 +336,7 @@ impl Expansion {
 
 /// Interpolate between two endpoints at an interior coordinate or exact hit.
 /// Either axis may run in either direction.
-fn linear_at(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+pub(crate) fn linear_at(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
     if x == x0 {
         return y0;
     }
