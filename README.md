@@ -5,8 +5,9 @@ analog simulation waveforms — IEEE 1364 VCD, FST, SPICE `.raw` files, and logi
 analyzer exports — with structured JSON output and zero GUI required.
 
 **Status:** The Rust library supports indexed VCD queries, ASCII and binary
-SPICE rawfile reading, and analog measurements. FST support, the CLI, and
-batch assertions are planned.
+SPICE rawfile reading, and analog measurements, and the `wq` CLI answers
+bounded JSON queries over both formats ([CLI guide](wavequery/README.md)). FST
+support and batch assertions are planned.
 
 ## Why build this
 

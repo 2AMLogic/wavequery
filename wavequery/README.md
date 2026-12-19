@@ -1,3 +1,174 @@
 # wavequery
 
-Agent-first MIT Rust CLI and JSON query engine over VCD, FST, and SPICE raw waveforms. See the [workspace README](../README.md).
+Agent-first MIT Rust CLI and JSON query engine over VCD, FST, and SPICE raw waveforms. See the [workspace README](../README.md) for the plan; this page documents the `wq` command.
+
+## `wq`
+
+    cargo run --bin wq -- <verb> <file> [options]
+
+`wq` answers one question about one waveform file and prints it as **one
+line of JSON** on stdout, in a fixed field order. Every list is cut at a
+finite limit and says so, so an agent never receives an unbounded dump by
+accident. `wq --help` prints the synopsis.
+
+### Formats, plots and coordinates
+
+- `wq` reads IEEE 1364 VCD files and SPICE rawfiles (`.raw`), with an ASCII or
+  a binary payload, real or complex.
+- The format is detected from the file, not its name: a rawfile opens with
+  `Title:`, a VCD with `$`. `--format vcd` or `--format raw` forces a reader.
+- A rawfile holds one or more plots. `--plot <n>` selects one by index and
+  `--plot <name>` by a name that only one plot has, for example
+  `--plot "Transient Analysis"`. A name that several plots share is an
+  `ambiguous_plot` error; select by index instead. Without `--plot` the first
+  plot is used.
+- **VCD coordinates are whole ticks** in the file's `$timescale`, which every
+  document reports, or `null` when the file has none. `slice` and
+  `transitions` take whole ticks. `crossings` and `measure` take tick counts
+  as numbers, because an interpolated time falls between ticks.
+- **Rawfile coordinates are the scale of the selected plot**: its first
+  variable, `time` for a transient, the swept source for a DC sweep,
+  `frequency` for AC. Every rawfile document names the plot and its scale. A
+  complex scale, as an AC plot has, is compared by its real part.
+
+### Names
+
+`wq signals` lists the names every other verb accepts.
+
+- A VCD signal is named by its scope path, its reference and its bit range:
+  `top.clk`, `top.sink.data[0:7]`, `f.b.p.\pulse[7].a`. The name is matched
+  as a whole and never guessed: `count` does not find `count[7:0]`, and a
+  name that two different signals spell is an `ambiguous_signal` error.
+- Two declarations on one identifier code are aliases of one signal. Either
+  name finds the same samples, and `slice` lists the signal once, under the
+  first name that selected it.
+- A rawfile signal is named as the simulator wrote it: `v(out)`, `i(v1)`. Quote
+  such a name, or the shell reads its parentheses.
+- `#<n>` selects the signal at index `n` of the listing instead: the
+  position of the declaration in a VCD, the variable's index in a rawfile.
+
+### Values and limits
+
+- A four-state value is a string of `0`, `1`, `x` and `z` digits at the
+  declared width: `"0"`, `"00000001"`, `"xxxxxxx01"`.
+- A real sample is a JSON number. A complex sample is `{"re":..,"im":..}`.
+- A number that is not finite is written as its name, `"NaN"`, `"Infinity"`
+  or `"-Infinity"`, because JSON has no other way to write it.
+- `--limit` and `--max-events` default to 1000. A document says
+  `"truncated":true` exactly when more items exist beyond its limit.
+  Filters and the window are applied before anything is counted, so a page is
+  always the start of the uncut list.
+
+### Verbs
+
+Options may come before or after the verb, written `--flag value` or
+`--flag=value`. Both window ends are included.
+
+| Verb | Question | VCD | Raw |
+| ---- | -------- | --- | --- |
+| `info [--limit n]` | what is in the file? | header and counts | the plots |
+| `signals [--scope p] [--filter t] [--limit n]` | which signals exist? | declarations | variables |
+| `slice --signals a,b --start t0 --end t1 [--max-events n]` | what happened in a window? | yes | yes |
+| `transitions --signal s [--start t0] [--end t1] [--max-events n]` | how did one signal change? | yes | no (`unsupported`) |
+| `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
+| `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
+
+Every document opens the same way. For a VCD:
+
+    "format":"vcd","file":"counter.vcd","timescale":{"magnitude":10,"unit":"ps"}
+
+For a rawfile, with the selected plot and its scale:
+
+    "format":"raw","file":"tran.raw","plot":{"index":0,"plotname":"Transient Analysis"},"scale":{"name":"time","kind":"time"}
+
+`info` lists what a file holds. For a VCD, its header and sizes:
+
+    wq info counter.vcd
+    {"format":"vcd",...,"date":"Tuesday noon","version":"synthetic bench","end_time":20,"scopes":2,"signals":9}
+
+For a rawfile, one entry per plot, cut at `--limit`. A plot with no points
+has `null` bounds:
+
+    wq info multi.raw --limit 2
+    {"format":"raw",...,"limit":2,"plots":[{"index":0,"plotname":"AC Analysis","title":"...","date":"...","flags":["complex"],"points":2,"variables":4,"scale":{"name":"frequency","kind":"frequency","start":{"re":1.0,"im":4.7e-310},"end":{"re":10.0,"im":4.7e-310}}},{...}],"truncated":true}
+
+`signals` lists signals in file order. `--filter` keeps names that contain
+the text. `--scope` keeps the declarations whose scope path is the prefix or
+lies inside it (`top` covers `top.sink`); it is VCD-only, and `unsupported`
+for a rawfile. `index` is what `#<n>` selects.
+
+    wq signals counter.vcd --scope top.sink
+    {"format":"vcd",...,"limit":1000,"signals":[{"index":6,"name":"top.sink.clk_in","kind":"wire","width":1,"range":null},{"index":7,"name":"top.sink.data[0:7]","kind":"wire","width":8,"range":{"left":0,"right":7}},{"index":8,"name":"top.sink.sensed","kind":"real","width":64,"range":null}],"truncated":false}
+
+    wq signals dc.raw
+    {"format":"raw",...,"limit":1000,"signals":[{"index":0,"name":"v(v-sweep)","kind":"voltage"},{"index":1,"name":"v(in)","kind":"voltage"},{"index":2,"name":"i(v1)","kind":"current"}],"truncated":false}
+
+`slice` merges the selected signals over the closed window `[t0, t1]`.
+`signals` holds the names in effect, once each and in the order given.
+`initial` holds, per signal, its value at `t0`: for a VCD the last value
+written at or before it, `null` before the first write; for a rawfile the
+native sample at `t0`, or else the last sample recorded before it, `null`
+before the first point. `events` are ordered by coordinate, then by the order
+of `signals`, and the cap counts them together.
+
+    wq slice counter.vcd --signals top.clk,top.valid,top.rst_n --start 4 --end 10
+    {"format":"vcd",...,"signals":["top.clk","top.valid","top.rst_n"],"start":4,"end":10,"max_events":1000,"initial":[{"signal":"top.clk","value":"0"},{"signal":"top.valid","value":"1"},{"signal":"top.rst_n","value":"1"}],"events":[{"at":4,"signal":"top.valid","value":"1"},{"at":4,"signal":"top.rst_n","value":"1"},{"at":5,"signal":"top.clk","value":"1"},{"at":10,"signal":"top.clk","value":"0"}],"truncated":false}
+
+    wq slice tran.raw --signals 'v(in),v(out)' --start 5e-7 --end 2e-6 --max-events 3
+    {"format":"raw",...,"signals":["v(in)","v(out)"],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"signal":"v(in)","value":0.0},{"signal":"v(out)","value":0.0}],"events":[{"at":1e-6,"signal":"v(in)","value":1.0},{"at":1e-6,"signal":"v(out)","value":0.0004998332893615752},{"at":2e-6,"signal":"v(in)","value":1.0}],"truncated":true}
+
+`transitions` lists the changes of one VCD signal. `--start` defaults to 0
+and `--end` to the last timestamp in the file. It reads VCD files only.
+
+    wq transitions counter.vcd --signal top.clk
+    {"format":"vcd",...,"signal":"top.clk","start":0,"end":20,"max_events":1000,"events":[{"at":0,"value":"x"},{"at":2,"value":"0"},{"at":5,"value":"1"},{"at":10,"value":"0"},{"at":15,"value":"1"},{"at":20,"value":"0"}],"truncated":false}
+
+`crossings` returns the times at which a real signal passes `--threshold`,
+in time order. A signal is linear between adjacent samples and a crossing is
+interpolated on its segment; a level equal to a sample belongs to the side
+above it. `--edge` is `rising`, `falling` or `either`. `--hysteresis` ignores
+crossings within a deadband of `± band` around the threshold. A rawfile
+variable is sampled against the plot's scale; a VCD `real` variable is
+sampled at the ticks of its changes. `--start` and `--end` select which
+crossings are returned and default to the sampled range; the search itself
+always starts at the first sample, so a hysteresis band is decided by the
+signal's whole history.
+
+    wq crossings tran.raw --signal 'v(out)' --threshold 0.001 --edge rising
+    {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[1.5006670896914472e-6],"truncated":false}
+
+`measure` returns the statistics of a real signal over the closed window:
+`min`, `max`, `peak_to_peak`, the time-weighted `mean` and `rms`, with the
+window edges interpolated. The window must lie inside the sampled range and
+defaults to all of it; a zero-length window holds one value. With
+`--settling-target` and `--settling-tol` together, `settling_time` is the
+earliest time from which the signal stays within the tolerance of the target
+until the end of the window, `null` when it never does; without them the key
+is absent.
+
+    wq measure dc.raw --signal 'v(in)' --start 0.25 --end 0.75
+    {"format":"raw",...,"signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"peak_to_peak":0.5,"mean":0.5,"rms":0.520416499866533}
+
+### Errors
+
+A failed query prints nothing on stdout and one diagnostic on stderr, then
+exits nonzero:
+
+    {"error":{"code":"unknown_signal","message":"no VCD signal named `top.nope` in `counter.vcd`"}}
+
+| Exit | Code | When |
+| ---- | ---- | ---- |
+| 2 | `invalid_arguments` | the command line is not a valid request |
+| 2 | `cannot_read_file` | the file cannot be opened or read |
+| 2 | `undetectable_format` | the file does not open like either format |
+| 2 | `invalid_vcd`, `invalid_raw` | the reader rejects the file |
+| 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
+| 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` on a rawfile, `--plot` on a VCD, `--scope` on a rawfile |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
+| 1 | `invalid_window` | `--start` is after `--end`, or a `measure` window leaves the sampled range |
+| 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
+| 2 | `cannot_write_output` | stdout cannot take the document |
+
+Exit status 0 means the document on stdout answers the query.
