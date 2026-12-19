@@ -2,6 +2,7 @@
 
 use crate::diagnostic::{Code, Diagnostic};
 use crate::source::Format;
+use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use wavequery::analog::Edge;
@@ -331,25 +332,38 @@ impl Bound {
         self.real == other.real && decimal_parts(&self.text) != decimal_parts(&other.text)
     }
 
-    /// Fractional tick queries use floating point. Check that the requested
-    /// decimal survives the conversion, including integers beyond 2^53.
-    pub fn analog_tick(&self, flag: &str) -> Result<f64, Diagnostic> {
+    /// Decimal places needed when the shortest binary round-trip string
+    /// would echo a different VCD coordinate (e.g. 2^50 + 0.25).
+    pub fn output_places(&self) -> Option<usize> {
+        let requested = decimal_parts(&self.text)?;
+        let shortest = serde_json::to_string(&self.real).expect("finite number");
+        if Some(&requested) == decimal_parts(&shortest).as_ref() {
+            None
+        } else {
+            Some(requested.1.saturating_neg().clamp(0, 1074) as usize)
+        }
+    }
+
+    /// Keep the decimal bound for segment comparisons. The reported coordinate
+    /// must still round-trip to the requested precision.
+    pub fn analog_tick(&self, flag: &str) -> Result<BigRational, Diagnostic> {
         let requested = decimal_parts(&self.text);
-        let survives = requested.as_ref().is_some_and(|(_, exponent)| {
-            // Round back to the requested decimal places. The smallest f64
-            // is 2^-1074, so 1074 places suffice even for its exact expansion.
+        if let Some((digits, exponent)) = &requested {
+            // 1074 places suffice for the exact expansion of any finite f64.
             let places = exponent.saturating_neg().clamp(0, 1074) as usize;
             let represented = format!("{:.*}", places, self.real);
-            decimal_parts(&represented) == requested
-        });
-        if survives {
-            Ok(self.real)
-        } else {
-            Err(Code::CoordinatePrecision.with(format!(
-                "`--{flag}` tick {} loses precision in an analog query",
-                self.text
-            )))
+            if decimal_parts(&represented) == requested {
+                let coefficient =
+                    BigRational::from_integer(digits.parse().expect("decimal digits"));
+                // A surviving nonzero decimal has an exponent in -1074..=308.
+                let scale = BigRational::from_integer(10.into()).pow(*exponent as i32);
+                return Ok(coefficient * scale);
+            }
         }
+        Err(Code::CoordinatePrecision.with(format!(
+            "`--{flag}` tick {} loses precision in an analog query",
+            self.text
+        )))
     }
 }
 
@@ -546,9 +560,15 @@ mod tests {
     #[test]
     fn fractional_analog_bounds_retain_the_requested_decimal_precision() {
         let bound = |text| Bound::parse("start", text).unwrap();
-        assert_eq!(bound("1.20").analog_tick("start"), Ok(1.2));
+        assert_eq!(
+            bound("1.20").analog_tick("start"),
+            Ok(BigRational::new(6.into(), 5.into()))
+        );
         let exact = bound("1125899906842624.25");
-        assert_eq!(exact.analog_tick("start"), Ok((1u64 << 50) as f64 + 0.25));
+        assert_eq!(
+            exact.analog_tick("start"),
+            Ok(BigRational::from_float((1u64 << 50) as f64 + 0.25).unwrap())
+        );
         assert!(!exact.collapses_with(&bound("112589990684262425e-2")));
         assert!(exact.collapses_with(&bound("1125899906842624.2")));
         assert!(bound("1e-1000").analog_tick("start").is_err());

@@ -65,6 +65,7 @@ impl Serialize for Sample<'_> {
 #[derive(Clone, Copy, Debug)]
 pub enum Coordinate {
     Tick(u64),
+    Decimal { at: f64, places: usize },
     Real(f64),
     Complex(Complex),
 }
@@ -73,6 +74,12 @@ impl Serialize for Coordinate {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
             Self::Tick(tick) => serializer.serialize_u64(tick),
+            Self::Decimal { at, places } => {
+                let text = format!("{at:.places$}");
+                serde_json::value::RawValue::from_string(text)
+                    .expect("finite decimal coordinate")
+                    .serialize(serializer)
+            }
             Self::Real(real) => Number(real).serialize(serializer),
             Self::Complex(sample) => Sample::Complex(sample).serialize(serializer),
         }

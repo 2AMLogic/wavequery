@@ -27,9 +27,13 @@ accident. `wq --help` prints the synopsis.
   `transitions` take whole ticks. `crossings` and `measure` take tick counts
   as numbers, because an interpolated time falls between ticks. Both analog
   verbs report `coordinate_precision` when a sample tick or a window bound
-  loses precision during conversion. At and beyond 2^52 ticks, an
+  loses precision during conversion. For `measure`, this includes a fractional
+  bound whose conversion changes the interpolated value.
+  At and beyond 2^52 ticks, an
   interpolated crossing or settling time must also be exactly representable.
-  Whole ticks in this range are written as JSON integers.
+  Whole ticks in this range are written as JSON integers. An exactly
+  representable fractional event time is written with enough decimal
+  places to preserve the fraction.
 - **Rawfile coordinates are the scale of the selected plot**: its first
   variable, `time` for a transient, the swept source for a DC sweep,
   `frequency` for AC. Every rawfile document names the plot and its scale. A
@@ -143,9 +147,11 @@ above it. `--edge` is `rising`, `falling` or `either`. `--hysteresis` ignores
 crossings within a deadband of `± band` around the threshold. A rawfile
 variable is sampled against the plot's scale; a VCD `real` variable is
 sampled at the ticks of its changes. `--start` and `--end` select which
-crossings are returned and default to the sampled range; the search itself
-always starts at the first sample, so a hysteresis band is decided by the
-signal's whole history.
+crossings are returned and default to the sampled range. The window includes
+both endpoints. Membership is checked on the original segment before the
+timestamp is rounded or counted against the limit. VCD bounds retain their
+decimal value and rawfile bounds use the plot's native floating-point scale.
+The search starts at the first sample to preserve hysteresis history.
 
     wq crossings tran.raw --signal 'v(out)' --threshold 0.001 --edge rising
     {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[1.5006670896914472e-6],"truncated":false}

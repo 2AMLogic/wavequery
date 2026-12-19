@@ -4,9 +4,10 @@ use crate::args::{Bound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Sample};
 use crate::source::{in_scope, kind_name, Data, Raw, Source, Vcd};
+use num_rational::BigRational;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use wavequery::analog::{self, Edge, Waveform};
@@ -662,9 +663,15 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
     let (time, value) = wave.parts();
     let waveform =
         Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
-    let (start, end) = analog_bounds(source, start, end)?;
-    let start = start.or_else(|| time.first().copied());
-    let end = end.or_else(|| time.last().copied());
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    let start = lower
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.first().copied());
+    let end = upper
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.last().copied());
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
@@ -678,13 +685,8 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
     let mut crossings = Vec::new();
     let mut truncated = false;
     while let Some(hit) = search.next_crossing() {
-        let at = hit.time();
-        let inside = if vcd {
-            start.is_none_or(|t| !hit.compare_time(t).is_lt())
-                && end.is_none_or(|t| !hit.compare_time(t).is_gt())
-        } else {
-            start.is_none_or(|t| at >= t) && end.is_none_or(|t| at <= t)
-        };
+        let inside = lower.as_ref().is_none_or(|b| !b.compare_event(hit).is_lt())
+            && upper.as_ref().is_none_or(|b| !b.compare_event(hit).is_gt());
         if inside {
             if crossings.len() == limit {
                 truncated = true;
@@ -699,8 +701,8 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         threshold: Number(threshold),
         edge: edge_name(edge),
         hysteresis: Number(hysteresis),
-        start: start.map(|t| analog_coordinate(vcd, t)),
-        end: end.map(|t| analog_coordinate(vcd, t)),
+        start: start.map(|t| reported_bound(vcd, t, lower.as_ref())),
+        end: end.map(|t| reported_bound(vcd, t, upper.as_ref())),
         limit,
         crossings,
         truncated,
@@ -715,11 +717,13 @@ fn measure<'a>(
     settling: Option<(f64, f64)>,
 ) -> Result<Report<'a>, Diagnostic> {
     let (signal, wave) = waveform(source, "measure", name)?;
-    let (start, end) = analog_bounds(source, start, end)?;
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    let (time, value) = wave.parts();
+    let start = lower.as_ref().map(|b| b.real);
+    let end = upper.as_ref().map(|b| b.real);
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
-    let (time, value) = wave.parts();
     let waveform =
         Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
     let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
@@ -729,6 +733,9 @@ fn measure<'a>(
         )));
     };
     let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
+    for bound in [lower.as_ref(), upper.as_ref()].into_iter().flatten() {
+        bound.check_measurement(&waveform)?;
+    }
     let stats = waveform
         .stats(start, end)
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
@@ -746,8 +753,8 @@ fn measure<'a>(
     Ok(Report::Measure(Measure {
         context: source.context(),
         signal,
-        start: analog_coordinate(vcd, start),
-        end: analog_coordinate(vcd, end),
+        start: reported_bound(vcd, start, lower.as_ref()),
+        end: reported_bound(vcd, end, upper.as_ref()),
         min: Number(stats.min),
         max: Number(stats.max),
         peak_to_peak: Number(stats.peak_to_peak),
@@ -770,6 +777,13 @@ fn analog_coordinate(vcd: bool, at: f64) -> Coordinate {
     }
 }
 
+fn reported_bound(vcd: bool, at: f64, bound: Option<&AnalogBound>) -> Coordinate {
+    match bound.and_then(|b| b.output_places) {
+        Some(places) => Coordinate::Decimal { at, places },
+        None => analog_coordinate(vcd, at),
+    }
+}
+
 fn event_coordinate(
     vcd: bool,
     event: analog::EventTime,
@@ -781,17 +795,70 @@ fn event_coordinate(
             "interpolated {name} near tick {at} cannot be represented exactly"
         )));
     }
+    if vcd && at.fract() != 0.0 && event.compare_time(at).is_eq() {
+        // A reduced binary fraction with denominator 2^k needs k decimal
+        // places to spell its exact value, independent of its integer part.
+        let binary = BigRational::from_float(at).expect("finite event time");
+        let places = (binary.denom().bits() - 1) as usize;
+        return Ok(Coordinate::Decimal { at, places });
+    }
     Ok(analog_coordinate(vcd, at))
 }
 
-/// Validate VCD window bounds using the original CLI arguments. RAW uses the
-/// same floating-point coordinates as its native scale.
+/// A native coordinate and, when binary conversion rounded it, the requested
+/// VCD decimal. RAW coordinates already use the same representation as the scale.
+struct AnalogBound {
+    real: f64,
+    decimal: Option<BigRational>,
+    output_places: Option<usize>,
+}
+
+impl AnalogBound {
+    fn new(bound: &Bound, flag: &str, vcd: bool) -> Result<Self, Diagnostic> {
+        let real = bound.real;
+        let decimal = if vcd {
+            let requested = bound.analog_tick(flag)?;
+            let binary = BigRational::from_float(real).expect("finite bound");
+            (requested != binary).then_some(requested)
+        } else {
+            None
+        };
+        Ok(Self {
+            real,
+            decimal,
+            output_places: if vcd { bound.output_places() } else { None },
+        })
+    }
+
+    fn compare_event(&self, event: analog::EventTime) -> Ordering {
+        match &self.decimal {
+            Some(exact) => event.compare_rational_time(exact),
+            None => event.compare_time(self.real),
+        }
+    }
+
+    /// An absolute coordinate can round-trip in decimal yet move partway
+    /// across the segment. Check the value that stats and settling will use.
+    fn check_measurement(&self, waveform: &Waveform<'_>) -> Result<(), Diagnostic> {
+        if let Some(requested) = &self.decimal {
+            if waveform.value_at_rational(requested) != waveform.value_at(self.real) {
+                return Err(Code::CoordinatePrecision.with(format!(
+                    "rounding window bound {} changes its interpolated value",
+                    self.real
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn analog_bounds(
     source: &Source,
     start: Option<&Bound>,
     end: Option<&Bound>,
-) -> Result<(Option<f64>, Option<f64>), Diagnostic> {
-    if matches!(source.data, Data::Vcd(_)) {
+) -> Result<(Option<AnalogBound>, Option<AnalogBound>), Diagnostic> {
+    let vcd = matches!(source.data, Data::Vcd(_));
+    if vcd {
         if let (Some(start), Some(end)) = (start, end) {
             if let (Some(a), Some(b)) = (start.exact_tick(), end.exact_tick()) {
                 window(a, b)?;
@@ -801,13 +868,13 @@ fn analog_bounds(
                     .with("distinct VCD window bounds round to the same analog coordinate"));
             }
         }
-        Ok((
-            start.map(|t| t.analog_tick("start")).transpose()?,
-            end.map(|t| t.analog_tick("end")).transpose()?,
-        ))
-    } else {
-        Ok((start.map(|t| t.real), end.map(|t| t.real)))
     }
+    Ok((
+        start
+            .map(|b| AnalogBound::new(b, "start", vcd))
+            .transpose()?,
+        end.map(|b| AnalogBound::new(b, "end", vcd)).transpose()?,
+    ))
 }
 
 /// The samples of a real signal against its axis: a VCD real variable at the

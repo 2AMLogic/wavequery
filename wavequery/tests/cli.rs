@@ -2055,6 +2055,99 @@ fn vcd_crossings_filter_before_rounding_the_timestamp() {
 }
 
 #[test]
+fn decimal_vcd_crossing_boundaries_are_inclusive_before_pagination() {
+    let file = Scratch::write(
+        "decimal-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r10 !",
+    );
+    let path = file.arg();
+    for (threshold, bound, expected) in [("1", "1e-1", 0.1), ("3", "0.30", 0.3)] {
+        let args = [
+            "crossings",
+            &path,
+            "--signal",
+            "q",
+            "--threshold",
+            threshold,
+            "--start",
+            bound,
+            "--end",
+            bound,
+        ];
+        let (_, page) = ok(&with(&args, &["--limit", "1"]));
+        assert_eq!(page["crossings"], json!([expected]));
+        assert_eq!(page["truncated"], false);
+        let (_, page) = ok(&with(&args, &["--limit", "0"]));
+        assert_eq!(page["crossings"], json!([]));
+        assert_eq!(page["truncated"], true);
+    }
+}
+
+#[test]
+fn fractional_vcd_measurement_detects_a_changed_offset_from_the_sample() {
+    let file = Scratch::write(
+        "fractional-tick.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #1125899906842624 r0 ! #1125899906842625 r100 !",
+    );
+    let path = file.arg();
+    let args = ["measure", &path, "--signal", "q"];
+    let bound = "1125899906842624.2";
+    err(
+        &with(&args, &["--start", bound, "--end", bound]),
+        1,
+        "coordinate_precision",
+    );
+
+    // The crossing is exactly one quarter of a tick into the segment.
+    // The shorter decimal rounds to that time but is strictly earlier.
+    let crossings = ["crossings", &path, "--signal", "q", "--threshold", "25"];
+    let (_, page) = ok(&with(&crossings, &["--end", bound, "--limit", "0"]));
+    assert_eq!(page["crossings"], json!([]));
+    assert_eq!(page["truncated"], false);
+
+    let exact = "1125899906842624.25";
+    let (text, page) = ok(&with(&args, &["--start", exact, "--end", exact]));
+    assert_eq!(page["mean"], 25.0);
+    assert!(text.contains(&format!(r#""start":{exact},"end":{exact}"#)));
+    let (text, _) = ok(&with(&crossings, &["--start", exact, "--end", exact]));
+    assert!(text.contains(&format!(r#""crossings":[{exact}]"#)));
+}
+
+#[test]
+fn raw_crossings_use_the_original_segment_at_adjacent_scale_values() {
+    let file = Scratch::write(
+        "adjacent-scale.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(1.0), Sample::Real(0.0)],
+                vec![Sample::Real(1.0_f64.next_up()), Sample::Real(2.0)],
+            ],
+            false,
+        ),
+    );
+    let path = file.arg();
+    let args = ["crossings", &path, "--signal", "q", "--threshold", "1"];
+    for bound in ["1", "1.0000000000000002"] {
+        for limit in ["0", "1"] {
+            let (_, page) = ok(&with(
+                &args,
+                &["--start", bound, "--end", bound, "--limit", limit],
+            ));
+            assert_eq!(page["crossings"], json!([]));
+            assert_eq!(page["truncated"], false);
+        }
+    }
+    let (_, page) = ok(&with(
+        &args,
+        &["--start", "1", "--end", "1.0000000000000002"],
+    ));
+    assert_eq!(page["crossings"], json!([1.0]));
+    assert_eq!(page["truncated"], false);
+}
+
+#[test]
 fn vcd_measure_checks_interpolated_settling_times_and_writes_exact_ticks() {
     let file = large_real_ramp();
     let path = file.arg();

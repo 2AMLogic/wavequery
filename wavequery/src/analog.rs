@@ -7,6 +7,8 @@
 //! signal: an edge that falls between samples is interpolated, and so is a
 //! crossing on its segment.
 
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -59,6 +61,22 @@ impl<'a> Waveform<'a> {
             return None;
         }
         Some(self.interpolate(next, time))
+    }
+
+    /// Interpolates at an exact coordinate, rounding only the resulting value.
+    /// Returns `None` outside the sampled range.
+    pub fn value_at_rational(&self, at: &BigRational) -> Option<f64> {
+        let next = self.time.partition_point(|&t| rational(t) < *at);
+        let hi = *self.time.get(next)?;
+        if rational(hi) == *at {
+            return Some(self.value[next]);
+        }
+        let prev = next.checked_sub(1)?;
+        exact_value_at(
+            at,
+            (self.time[prev], hi, self.value[prev], self.value[next]),
+        )
+        .to_f64()
     }
 
     /// A search for the times at which the signal crosses `threshold`.
@@ -187,8 +205,9 @@ impl<'a> Waveform<'a> {
             self.value[next - 1],
             self.value[next],
         );
-        compare_on_segment(t, segment, low) != Ordering::Less
-            && compare_on_segment(t, segment, high) != Ordering::Greater
+        let at = rational(t);
+        compare_on_segment(&at, segment, low) != Ordering::Less
+            && compare_on_segment(&at, segment, high) != Ordering::Greater
     }
 
     /// When the signal, out of band at `from` and in band at the corner
@@ -269,88 +288,24 @@ fn sqrt_span(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Orders the segment's linear value at `t` against `level`, where
-/// `segment` is `(t0, t1, v0, v1)` and `t0 < t1`.
-///
-/// The value is `v0 + (t - t0)(v1 - v0)/(t1 - t0)`, so it exceeds `level`
-/// exactly when `(t - t0)(v1 - v0) > (level - v0)(t1 - t0)`. That sign is
-/// computed without rounding using error-free sums and products. If an
-/// intermediate overflows (extreme amplitudes), the rounded interpolated
-/// value is compared instead.
-fn compare_on_segment(t: f64, (t0, t1, v0, v1): (f64, f64, f64, f64), level: f64) -> Ordering {
-    let [a, b, c, d] = [(t, t0), (v1, v0), (level, v0), (t1, t0)].map(|(x, y)| two_sum(x, -y));
-    let mut sum = Expansion::default();
-    for (x, y, sign) in [(a, b, 1.0), (c, d, -1.0)] {
-        for p in [x.0, x.1] {
-            for q in [y.0, y.1] {
-                let product = p * q;
-                sum.add(sign * product);
-                sum.add(sign * p.mul_add(q, -product));
-            }
-        }
-    }
-    match sum.sign() {
-        Some(order) => order,
-        None => linear_at(t, t0, t1, v0, v1).total_cmp(&level),
-    }
+/// Exact rational value of a finite binary sample or coordinate.
+fn rational(value: f64) -> BigRational {
+    BigRational::from_float(value).expect("finite waveform coordinate or value")
 }
 
-/// `(sum, error)` with `sum + error == a + b` exactly.
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let sum = a + b;
-    let b_virtual = sum - a;
-    let error = (a - (sum - b_virtual)) + (b - b_virtual);
-    (sum, error)
+/// Evaluate the segment without rounding its slope or the requested offset.
+fn exact_value_at(t: &BigRational, (t0, t1, v0, v1): (f64, f64, f64, f64)) -> BigRational {
+    let (t0, v0) = (rational(t0), rational(v0));
+    let offset = (t - &t0) * (rational(v1) - &v0) / (rational(t1) - t0);
+    v0 + offset
 }
 
-/// A nonoverlapping floating-point expansion: an exact running sum.
-struct Expansion {
-    parts: [f64; 40],
-    len: usize,
-    finite: bool,
-}
-
-impl Default for Expansion {
-    fn default() -> Self {
-        Self {
-            parts: [0.0; 40],
-            len: 0,
-            finite: true,
-        }
+fn compare_on_segment(t: &BigRational, segment: (f64, f64, f64, f64), level: f64) -> Ordering {
+    // A finite settling target plus or minus its tolerance can overflow.
+    if level.is_infinite() {
+        return 0.0_f64.total_cmp(&level);
     }
-}
-
-impl Expansion {
-    /// Adds `x` exactly (Shewchuk's grow-expansion).
-    fn add(&mut self, x: f64) {
-        let mut carry = x;
-        let mut kept = 0;
-        for i in 0..self.len {
-            let (sum, error) = two_sum(carry, self.parts[i]);
-            carry = sum;
-            if error != 0.0 {
-                self.parts[kept] = error;
-                kept += 1;
-            }
-        }
-        if carry != 0.0 {
-            self.parts[kept] = carry;
-            kept += 1;
-        }
-        self.finite &= carry.is_finite();
-        self.len = kept;
-    }
-
-    /// The sign of the exact sum, or `None` if rounding was not exact.
-    fn sign(&self) -> Option<Ordering> {
-        if !self.finite {
-            return None;
-        }
-        Some(match self.len.checked_sub(1) {
-            None => Ordering::Equal,
-            Some(top) => self.parts[top].total_cmp(&0.0),
-        })
-    }
+    exact_value_at(t, segment).cmp(&rational(level))
 }
 
 /// Interpolate between two endpoints at an interior coordinate or exact hit.
@@ -522,6 +477,19 @@ impl EventTime {
     /// Orders the event against a finite time on the original segment, before
     /// rounding its timestamp. An event can round to a tick on either side.
     pub fn compare_time(self, at: f64) -> Ordering {
+        if let Some(segment) = self.segment {
+            if at < segment.t0 {
+                return Ordering::Greater;
+            }
+            if at > segment.t1 {
+                return Ordering::Less;
+            }
+        }
+        self.compare_rational_time(&rational(at))
+    }
+
+    /// Orders the event against the caller's exact rational coordinate.
+    pub fn compare_rational_time(self, at: &BigRational) -> Ordering {
         let Some(LevelCrossing {
             t0,
             t1,
@@ -530,23 +498,15 @@ impl EventTime {
             level,
         }) = self.segment
         else {
-            return self.rounded.partial_cmp(&at).expect("finite time");
+            return rational(self.rounded).cmp(at);
         };
-        if at < t0 {
+        if at < &rational(t0) {
             return Ordering::Greater;
         }
-        if at > t1 {
+        if at > &rational(t1) {
             return Ordering::Less;
         }
-        let order = if at == t0 {
-            v0.partial_cmp(&level)
-                .expect("finite samples and crossing level")
-        } else if at == t1 {
-            v1.partial_cmp(&level)
-                .expect("finite samples and crossing level")
-        } else {
-            compare_on_segment(at, (t0, t1, v0, v1), level)
-        };
+        let order = compare_on_segment(at, (t0, t1, v0, v1), level);
         if v0 < v1 {
             order.reverse()
         } else {
