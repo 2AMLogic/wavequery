@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #21**: feat: compare VCD and SPICE waveforms within tolerance
+- **Issue #19** (closed): Add tolerance-aware digital VCD and analog SPICE raw waveform diff engine
 - **PR #15**: Bump Repo Skills 0.29.15 -> 0.29.23
 
 ### 2026-12-17
