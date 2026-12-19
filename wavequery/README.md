@@ -28,7 +28,10 @@ accident. `wq --help` prints the synopsis.
   as numbers, because an interpolated time falls between ticks. Both analog
   verbs report `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
-  bound whose conversion changes the interpolated value.
+  bound whose conversion changes the interpolated value. Window statistics
+  use the requested duration of each segment. Settling includes both decimal
+  bounds and reports the requested start when the signal stays in band
+  throughout the window.
   At and beyond 2^52 ticks, an
   interpolated crossing or settling time must also be exactly representable.
   Whole ticks in this range are written as JSON integers. An exactly

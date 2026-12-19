@@ -2114,6 +2114,89 @@ fn fractional_vcd_measurement_detects_a_changed_offset_from_the_sample() {
 }
 
 #[test]
+fn fractional_settling_includes_the_exact_end_of_a_vcd_window() {
+    let file = Scratch::write(
+        "settling-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r10 !",
+    );
+    let path = file.arg();
+    let args = [
+        "measure",
+        &path,
+        "--signal",
+        "q",
+        "--settling-target",
+        "4",
+        "--settling-tol",
+        "1",
+    ];
+    for (end, expected) in [
+        ("0.29", Value::Null),
+        ("0.3", json!(0.3)),
+        ("0.31", json!(0.3)),
+    ] {
+        let (_, page) = ok(&with(&args, &["--end", end]));
+        assert_eq!(page["settling_time"], expected);
+    }
+}
+
+#[test]
+fn fractional_settling_echoes_the_exact_start_of_a_vcd_window() {
+    let file = Scratch::write(
+        "settled.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #1125899906842624 r1 ! #1125899906842625 r1 !",
+    );
+    let start = "1125899906842624.2";
+    for end in [start, "1125899906842625"] {
+        let (text, _) = ok(&[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "q",
+            "--start",
+            start,
+            "--end",
+            end,
+            "--settling-target",
+            "1",
+            "--settling-tol",
+            "0",
+        ]);
+        // JSON parsers using f64 cannot distinguish .2 and .25 at this tick.
+        assert!(
+            text.trim_end()
+                .ends_with(&format!(r#""settling_time":{start}}}"#)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fractional_measurement_weights_a_flat_vcd_segment_by_its_requested_duration() {
+    // The same one-tick ramp with 0.8 ticks of plateau before or after it.
+    for (samples, flag, bound) in [
+        (
+            "#1125899906842624 r0 ! #1125899906842625 r0 ! #1125899906842626 r100 !",
+            "--start",
+            "1125899906842624.2",
+        ),
+        (
+            "#1125899906842624 r100 ! #1125899906842625 r0 ! #1125899906842626 r0 !",
+            "--end",
+            "1125899906842625.8",
+        ),
+    ] {
+        let file = Scratch::write(
+            "plateau.vcd",
+            format!("$var real 64 ! q $end $enddefinitions $end {samples}"),
+        );
+        let (_, page) = ok(&["measure", &file.arg(), "--signal", "q", flag, bound]);
+        close(&page["mean"], 50.0 / 1.8);
+        close(&page["rms"], (10000.0_f64 / (3.0 * 1.8)).sqrt());
+    }
+}
+
+#[test]
 fn raw_crossings_use_the_original_segment_at_adjacent_scale_values() {
     let file = Scratch::write(
         "adjacent-scale.raw",

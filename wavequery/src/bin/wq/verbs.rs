@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::Display;
-use wavequery::analog::{self, Edge, Waveform};
+use wavequery::analog::{self, Edge, SettlingEntry, TimeBound, Waveform};
 use wavequery::model::{BitRange, Transition, Value};
 use wavequery::spice_raw::{Plot, Signal};
 
@@ -736,16 +736,32 @@ fn measure<'a>(
     for bound in [lower.as_ref(), upper.as_ref()].into_iter().flatten() {
         bound.check_measurement(&waveform)?;
     }
+    let from = measurement_bound(start, lower.as_ref());
+    let to = measurement_bound(end, upper.as_ref());
     let stats = waveform
-        .stats(start, end)
+        .stats_in(from, to)
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
+    let reported_start = reported_bound(vcd, start, lower.as_ref());
+    let reported_end = reported_bound(vcd, end, upper.as_ref());
     let settling_time = match settling {
         Some((target, tolerance)) => Some(
             waveform
-                .settling_entry(start, end, target, tolerance)
+                .settling_entry_in(from, to, target, tolerance)
                 .map_err(|error| analog_failure(&signal, &source.file, error))?
-                .map(|entry| event_coordinate(vcd, entry, "settling time"))
+                .map(|entry| match entry {
+                    SettlingEntry::WindowStart => Ok(reported_start),
+                    SettlingEntry::BandEntry(event)
+                        if upper
+                            .as_ref()
+                            .is_some_and(|bound| bound.compare_event(event).is_eq()) =>
+                    {
+                        Ok(reported_end)
+                    }
+                    SettlingEntry::BandEntry(event) => {
+                        event_coordinate(vcd, event, "settling time")
+                    }
+                })
                 .transpose()?,
         ),
         None => None,
@@ -753,8 +769,8 @@ fn measure<'a>(
     Ok(Report::Measure(Measure {
         context: source.context(),
         signal,
-        start: reported_bound(vcd, start, lower.as_ref()),
-        end: reported_bound(vcd, end, upper.as_ref()),
+        start: reported_start,
+        end: reported_end,
         min: Number(stats.min),
         max: Number(stats.max),
         peak_to_peak: Number(stats.peak_to_peak),
@@ -838,7 +854,8 @@ impl AnalogBound {
     }
 
     /// An absolute coordinate can round-trip in decimal yet move partway
-    /// across the segment. Check the value that stats and settling will use.
+    /// across the segment. Keep the precision diagnostic when the echoed
+    /// coordinate, read as a float, would select a different signal value.
     fn check_measurement(&self, waveform: &Waveform<'_>) -> Result<(), Diagnostic> {
         if let Some(requested) = &self.decimal {
             if waveform.value_at_rational(requested) != waveform.value_at(self.real) {
@@ -850,6 +867,12 @@ impl AnalogBound {
         }
         Ok(())
     }
+}
+
+fn measurement_bound(real: f64, bound: Option<&AnalogBound>) -> TimeBound<'_> {
+    bound
+        .and_then(|b| b.decimal.as_ref())
+        .map_or(TimeBound::Binary(real), TimeBound::Exact)
 }
 
 fn analog_bounds(

@@ -9,6 +9,7 @@
 
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -71,12 +72,10 @@ impl<'a> Waveform<'a> {
         if rational(hi) == *at {
             return Some(self.value[next]);
         }
-        let prev = next.checked_sub(1)?;
-        exact_value_at(
-            at,
-            (self.time[prev], hi, self.value[prev], self.value[next]),
-        )
-        .to_f64()
+        if next == 0 {
+            return None;
+        }
+        exact_value_at(at, self.segment(next)).to_f64()
     }
 
     /// A search for the times at which the signal crosses `threshold`.
@@ -95,11 +94,16 @@ impl<'a> Waveform<'a> {
     /// A zero-length window holds one value: it is the `min`, the `max` and
     /// the `mean`, and its absolute value is the `rms`.
     pub fn stats(&self, start: f64, end: f64) -> Result<Stats, Error> {
+        self.stats_in(TimeBound::Binary(start), TimeBound::Binary(end))
+    }
+
+    /// Statistics over a window whose bounds can retain exact decimal coordinates.
+    pub fn stats_in(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Result<Stats, Error> {
         self.check_window(start, end)?;
-        let mut corners = self.corners(start, end);
-        let (mut t0, first) = corners.next().expect("validated window has a corner");
-        let (min, max) = corners.clone().fold((first, first), |(min, max), (_, v)| {
-            (min.min(v), max.max(v))
+        let mut corners = self.indexed_corners(start, end);
+        let first = corners.next().expect("validated window has a corner").value;
+        let (min, max) = corners.clone().fold((first, first), |(min, max), corner| {
+            (min.min(corner.value), max.max(corner.value))
         });
         let peak = min.abs().max(max.abs());
         let (mean, rms) = if min == max {
@@ -111,17 +115,31 @@ impl<'a> Waveform<'a> {
             let mut a = first / unit;
             let mut mean = a;
             let mut rms = 0.0_f64;
-            let root_duration = sqrt_span(start, end);
-            for (t, v) in corners {
-                let b = v / unit;
+            let exact_duration = match (start, end) {
+                (TimeBound::Binary(_), TimeBound::Binary(_)) => None,
+                _ => Some(start.duration_to(end)),
+            };
+            let root_duration = sqrt_span(start.rounded(), end.rounded());
+            let mut t0 = start;
+            for corner in corners {
+                let t = corner.time;
+                let b = corner.value / unit;
                 let midpoint = a.midpoint(b);
-                // Mix the trapezoidal means in proportion to their durations.
-                mean = linear_at(t0, start, t, midpoint, mean);
+                // Mix the segment means and mean squares by elapsed time.
+                let root_weight = if let Some(duration) = &exact_duration {
+                    let segment = t0.duration_to(t);
+                    let fraction = &segment / start.duration_to(t);
+                    mean = (rational(mean) + fraction * (rational(midpoint) - rational(mean)))
+                        .to_f64()
+                        .expect("weighted mean between finite values");
+                    root_fraction(segment / duration)
+                } else {
+                    mean = linear_at(t0.rounded(), start.rounded(), t.rounded(), midpoint, mean);
+                    sqrt_span(t0.rounded(), t.rounded()) / root_duration
+                };
 
                 // The exact segment mean square is midpoint² + (b-a)²/12.
-                // Accumulate its time-weighted contribution as a vector norm.
                 let segment_rms = midpoint.hypot((b - a) / 12.0_f64.sqrt());
-                let root_weight = sqrt_span(t0, t) / root_duration;
                 rms = rms.hypot(segment_rms * root_weight);
                 (t0, a) = (t, b);
             }
@@ -163,6 +181,29 @@ impl<'a> Waveform<'a> {
         target: f64,
         tolerance: f64,
     ) -> Result<Option<EventTime>, Error> {
+        let settled = self.settling_entry_in(
+            TimeBound::Binary(start),
+            TimeBound::Binary(end),
+            target,
+            tolerance,
+        )?;
+        Ok(settled.map(|entry| match entry {
+            SettlingEntry::WindowStart => EventTime {
+                rounded: start,
+                segment: None,
+            },
+            SettlingEntry::BandEntry(event) => event,
+        }))
+    }
+
+    /// Settling entry using the requested coordinates for inclusive band membership.
+    pub fn settling_entry_in(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        target: f64,
+        tolerance: f64,
+    ) -> Result<Option<SettlingEntry>, Error> {
         self.check_window(start, end)?;
         if !target.is_finite() {
             return Err(Error::NonFiniteLevel(target));
@@ -176,17 +217,16 @@ impl<'a> Waveform<'a> {
             if self.in_band(corner, low, high) {
                 if settled.is_none() {
                     settled = Some(match previous {
-                        None => EventTime {
-                            rounded: corner.time,
-                            segment: None,
-                        },
-                        Some(from) => self.band_entry(from, corner, low, high),
+                        None => SettlingEntry::WindowStart,
+                        Some(from) => {
+                            SettlingEntry::BandEntry(self.band_entry(from, corner, low, high))
+                        }
                     });
                 }
             } else {
                 settled = None;
             }
-            previous = Some(corner.time);
+            previous = Some(corner.time.rounded());
         }
         Ok(settled)
     }
@@ -194,18 +234,13 @@ impl<'a> Waveform<'a> {
     /// Whether the signal is within `[low, high]` at `corner`, bounds
     /// included. Between samples the decision is made exactly on the original
     /// segment, not on a rounded interpolated value or crossing time.
-    fn in_band(&self, corner: Corner, low: f64, high: f64) -> bool {
+    fn in_band(&self, corner: Corner<'_>, low: f64, high: f64) -> bool {
         let (t, v, next) = (corner.time, corner.value, corner.next);
-        if next == 0 || self.time[next] == t {
+        if next == 0 || t == TimeBound::Binary(self.time[next]) {
             return low <= v && v <= high;
         }
-        let segment = (
-            self.time[next - 1],
-            self.time[next],
-            self.value[next - 1],
-            self.value[next],
-        );
-        let at = rational(t);
+        let segment = self.segment(next);
+        let at = t.rational();
         compare_on_segment(&at, segment, low) != Ordering::Less
             && compare_on_segment(&at, segment, high) != Ordering::Greater
     }
@@ -213,67 +248,128 @@ impl<'a> Waveform<'a> {
     /// When the signal, out of band at `from` and in band at the corner
     /// `to`, entered the band. Both corners lie on the segment that ends at
     /// sample `to.next`.
-    fn band_entry(&self, from: f64, to: Corner, low: f64, high: f64) -> EventTime {
+    fn band_entry(&self, from: f64, to: Corner<'_>, low: f64, high: f64) -> EventTime {
         let next = to.next;
-        let (t0, t1) = (self.time[next - 1], self.time[next]);
-        let (v0, v1) = (self.value[next - 1], self.value[next]);
+        let (t0, t1, v0, v1) = self.segment(next);
         let edge = if v0 > v1 { high } else { low };
         let mut entry = EventTime::interpolate(t0, t1, v0, v1, edge);
-        entry.rounded = entry.rounded.clamp(from, to.time);
+        entry.rounded = entry.rounded.clamp(from, to.time.rounded());
         entry
     }
 
     /// The window must lie inside the sampled range, start first.
-    fn check_window(&self, start: f64, end: f64) -> Result<(), Error> {
+    fn check_window(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Result<(), Error> {
         match (self.time.first(), self.time.last()) {
-            (Some(&first), Some(&last)) if first <= start && start <= end && end <= last => Ok(()),
-            _ => Err(Error::Window { start, end }),
+            (Some(&first), Some(&last))
+                if TimeBound::Binary(first) <= start
+                    && start <= end
+                    && end <= TimeBound::Binary(last) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Window {
+                start: start.rounded(),
+                end: end.rounded(),
+            }),
         }
     }
 
     /// The value at `time` on the segment that ends at sample `next`.
     fn interpolate(&self, next: usize, time: f64) -> f64 {
-        let (t0, t1) = (self.time[next - 1], self.time[next]);
-        linear_at(time, t0, t1, self.value[next - 1], self.value[next])
+        let (t0, t1, v0, v1) = self.segment(next);
+        linear_at(time, t0, t1, v0, v1)
     }
 
-    /// The `(time, value)` corners of the signal over `[start, end]`.
-    fn corners(&self, start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> + Clone + '_ {
-        self.indexed_corners(start, end)
-            .map(|corner| (corner.time, corner.value))
+    /// Endpoints of the segment ending at sample `next` (which has a predecessor).
+    fn segment(&self, next: usize) -> (f64, f64, f64, f64) {
+        (
+            self.time[next - 1],
+            self.time[next],
+            self.value[next - 1],
+            self.value[next],
+        )
     }
 
-    /// The corners of the signal over `[start, end]`: every sample inside
-    /// it, with the edges interpolated when they fall between samples. The
-    /// window must lie inside the sampled range.
-    fn indexed_corners(&self, start: f64, end: f64) -> impl Iterator<Item = Corner> + Clone + '_ {
-        let first = self.time.partition_point(|&t| t < start);
-        let last = self.time.partition_point(|&t| t <= end);
+    /// The corners in the closed window, including its interpolated edges.
+    fn indexed_corners<'w>(
+        &'w self,
+        start: TimeBound<'w>,
+        end: TimeBound<'w>,
+    ) -> impl Iterator<Item = Corner<'w>> + Clone + 'w {
+        let first = self.time.partition_point(|&t| TimeBound::Binary(t) < start);
+        let last = self.time.partition_point(|&t| TimeBound::Binary(t) <= end);
         let inside = (first..last).map(|next| Corner {
-            time: self.time[next],
+            time: TimeBound::Binary(self.time[next]),
             value: self.value[next],
             next,
         });
-        let head = (self.time[first] != start).then(|| Corner {
-            time: start,
-            value: self.interpolate(first, start),
-            next: first,
-        });
-        let tail = (start < end && self.time[last - 1] != end).then(|| Corner {
-            time: end,
-            value: self.interpolate(last, end),
-            next: last,
-        });
+        let boundary = |time, next| {
+            let value = match time {
+                TimeBound::Binary(t) => self.interpolate(next, t),
+                TimeBound::Exact(at) => exact_value_at(at, self.segment(next))
+                    .to_f64()
+                    .expect("value between finite samples"),
+            };
+            Corner { time, value, next }
+        };
+        let head = (TimeBound::Binary(self.time[first]) != start).then(|| boundary(start, first));
+        let tail = (start < end && TimeBound::Binary(self.time[last - 1]) != end)
+            .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
     }
 }
 
-/// A `(time, value)` corner of a signal over a window. `next` is the index
-/// of the sample that ends the segment the corner lies on.
+/// A native waveform coordinate or an exact user-supplied tick count.
+#[derive(Clone, Copy, Debug)]
+pub enum TimeBound<'a> {
+    /// A sample coordinate or a native floating-point window bound.
+    Binary(f64),
+    /// An exact tick count used for interpolation, durations and comparisons.
+    Exact(&'a BigRational),
+}
+
+impl<'a> TimeBound<'a> {
+    fn rounded(self) -> f64 {
+        match self {
+            Self::Binary(t) => t,
+            Self::Exact(t) => t.to_f64().expect("rational converts to floating point"),
+        }
+    }
+
+    fn rational(self) -> Cow<'a, BigRational> {
+        match self {
+            Self::Binary(t) => Cow::Owned(rational(t)),
+            Self::Exact(t) => Cow::Borrowed(t),
+        }
+    }
+
+    fn duration_to(self, end: Self) -> BigRational {
+        end.rational().as_ref() - self.rational().as_ref()
+    }
+}
+
+impl PartialEq for TimeBound<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for TimeBound<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (*self, *other) {
+            (Self::Binary(a), Self::Binary(b)) => a.partial_cmp(&b),
+            (Self::Binary(a), _) if !a.is_finite() => a.partial_cmp(&0.0),
+            (_, Self::Binary(b)) if !b.is_finite() => 0.0f64.partial_cmp(&b),
+            _ => Some(self.rational().cmp(&other.rational())),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Corner {
-    time: f64,
+struct Corner<'a> {
+    time: TimeBound<'a>,
     value: f64,
+    // Index of the sample that ends this segment.
     next: usize,
 }
 
@@ -286,6 +382,19 @@ fn sqrt_span(a: f64, b: f64) -> f64 {
     } else {
         distance.sqrt()
     }
+}
+
+/// Square root of a positive duration fraction no greater than one. A
+/// subnormal weight can lose all its significant bits before the root.
+fn root_fraction(weight: BigRational) -> f64 {
+    let rounded = weight.to_f64().expect("finite fraction");
+    if rounded >= f64::MIN_POSITIVE {
+        return rounded.sqrt();
+    }
+    // Scaling by 2^2044 brings every weight with a representable square
+    // root into range. Undo the scale after taking the root.
+    let scaled = BigRational::new_raw(weight.numer() << 2044, weight.denom().clone());
+    scaled.to_f64().expect("scaled fraction").sqrt() * f64::MIN_POSITIVE
 }
 
 /// Exact rational value of a finite binary sample or coordinate.
@@ -437,6 +546,15 @@ pub struct CrossingsIter<'a> {
     next: usize,
     below: bool,
     above: bool,
+}
+
+/// Where the final uninterrupted interval within the settling band begins.
+#[derive(Clone, Copy, Debug)]
+pub enum SettlingEntry {
+    /// The entire window, including its requested start, is in band.
+    WindowStart,
+    /// The signal entered the band on this segment inside the window.
+    BandEntry(EventTime),
 }
 
 /// An analog event time, with the original segment for interpolated events.
@@ -888,9 +1006,15 @@ mod tests {
     #[test]
     fn a_short_pulse_contributes_even_if_its_time_fraction_underflows() {
         let pulse = waveform(&[0.0, 1e-200, 1e200], &[1e200, 0.0, 0.0]);
-        let stats = pulse.stats(0.0, 1e200).unwrap();
-        assert!(relative_error(stats.mean, 0.5e-200) < 1e-14);
-        assert_close(stats.rms, 1.0 / 3.0_f64.sqrt(), 1e-14);
+        for stats in [
+            pulse.stats(0.0, 1e200).unwrap(),
+            pulse
+                .stats_in(TimeBound::Exact(&rational(0.0)), TimeBound::Binary(1e200))
+                .unwrap(),
+        ] {
+            assert!(relative_error(stats.mean, 0.5e-200) < 1e-14);
+            assert_close(stats.rms, 1.0 / 3.0_f64.sqrt(), 1e-14);
+        }
     }
 
     #[test]
