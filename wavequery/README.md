@@ -25,11 +25,15 @@ accident. `wq --help` prints the synopsis.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
   document reports, or `null` when the file has none. `slice` and
   `transitions` take whole ticks. `crossings` and `measure` take tick counts
-  as numbers, because an interpolated time falls between ticks.
+  as numbers, because an interpolated time falls between ticks. Both analog
+  verbs report `coordinate_precision` if a sample tick cannot be represented
+  exactly as a floating-point number.
 - **Rawfile coordinates are the scale of the selected plot**: its first
   variable, `time` for a transient, the swept source for a DC sweep,
   `frequency` for AC. Every rawfile document names the plot and its scale. A
   complex scale, as an AC plot has, is compared by its real part.
+- File paths use the operating system's native encoding. The `file` field in
+  JSON uses replacement characters for parts of a path that cannot be decoded.
 
 ### Names
 
@@ -104,18 +108,23 @@ for a rawfile. `index` is what `#<n>` selects.
     {"format":"raw",...,"limit":1000,"signals":[{"index":0,"name":"v(v-sweep)","kind":"voltage"},{"index":1,"name":"v(in)","kind":"voltage"},{"index":2,"name":"i(v1)","kind":"current"}],"truncated":false}
 
 `slice` merges the selected signals over the closed window `[t0, t1]`.
-`signals` holds the names in effect, once each and in the order given.
-`initial` holds, per signal, its value at `t0`: for a VCD the last value
-written at or before it, `null` before the first write; for a rawfile the
-native sample at `t0`, or else the last sample recorded before it, `null`
-before the first point. `events` are ordered by coordinate, then by the order
-of `signals`, and the cap counts them together.
+`signals` holds each selected signal as an `{index, name}` object, in selection
+order. The index is from `wq signals` and also identifies the signal in each
+`initial` and `events` row, even when names repeat.
+`initial` holds the value at `t0` for each signal. For a VCD, it is the last
+value written at or before that tick. For a rawfile, it is the sample at
+`t0` or the sample with the closest lower coordinate, regardless of sweep
+direction. A repeated raw coordinate uses the first sample at `t0` or the
+last sample at the closest lower coordinate. When there is no earlier or
+exact value, the initial value is `null`. Events are ordered by coordinate,
+then selection order, then file order for repeated samples of one signal.
+The cap applies to the combined event list.
 
     wq slice counter.vcd --signals top.clk,top.valid,top.rst_n --start 4 --end 10
-    {"format":"vcd",...,"signals":["top.clk","top.valid","top.rst_n"],"start":4,"end":10,"max_events":1000,"initial":[{"signal":"top.clk","value":"0"},{"signal":"top.valid","value":"1"},{"signal":"top.rst_n","value":"1"}],"events":[{"at":4,"signal":"top.valid","value":"1"},{"at":4,"signal":"top.rst_n","value":"1"},{"at":5,"signal":"top.clk","value":"1"},{"at":10,"signal":"top.clk","value":"0"}],"truncated":false}
+    {"format":"vcd",...,"signals":[{"index":0,"name":"top.clk"},{"index":4,"name":"top.valid"},{"index":5,"name":"top.rst_n"}],"start":4,"end":10,"max_events":1000,"initial":[{"index":0,"signal":"top.clk","value":"0"},{"index":4,"signal":"top.valid","value":"1"},{"index":5,"signal":"top.rst_n","value":"1"}],"events":[{"at":4,"index":4,"signal":"top.valid","value":"1"},{"at":4,"index":5,"signal":"top.rst_n","value":"1"},{"at":5,"index":0,"signal":"top.clk","value":"1"},{"at":10,"index":0,"signal":"top.clk","value":"0"}],"truncated":false}
 
     wq slice tran.raw --signals 'v(in),v(out)' --start 5e-7 --end 2e-6 --max-events 3
-    {"format":"raw",...,"signals":["v(in)","v(out)"],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"signal":"v(in)","value":0.0},{"signal":"v(out)","value":0.0}],"events":[{"at":1e-6,"signal":"v(in)","value":1.0},{"at":1e-6,"signal":"v(out)","value":0.0004998332893615752},{"at":2e-6,"signal":"v(in)","value":1.0}],"truncated":true}
+    {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.0},{"index":2,"signal":"v(out)","value":0.0}],"events":[{"at":1e-6,"index":1,"signal":"v(in)","value":1.0},{"at":1e-6,"index":2,"signal":"v(out)","value":0.0004998332893615752},{"at":2e-6,"index":1,"signal":"v(in)","value":1.0}],"truncated":true}
 
 `transitions` lists the changes of one VCD signal. `--start` defaults to 0
 and `--end` to the last timestamp in the file. It reads VCD files only.
@@ -168,6 +177,7 @@ exits nonzero:
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, or a `measure` window leaves the sampled range |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
+| 1 | `coordinate_precision` | a VCD sample tick cannot be represented exactly for `crossings` or `measure` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 

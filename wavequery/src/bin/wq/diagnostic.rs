@@ -36,6 +36,8 @@ pub enum Code {
     InvalidWindow,
     /// The samples are not a function of time.
     InvalidWaveform,
+    /// A VCD tick cannot be represented exactly in an analog calculation.
+    CoordinatePrecision,
     /// A level or width of a measurement is unusable.
     InvalidMeasurement,
 }
@@ -58,6 +60,7 @@ impl Code {
             Self::ComplexSignal => "complex_signal",
             Self::InvalidWindow => "invalid_window",
             Self::InvalidWaveform => "invalid_waveform",
+            Self::CoordinatePrecision => "coordinate_precision",
             Self::InvalidMeasurement => "invalid_measurement",
         }
     }
@@ -75,6 +78,7 @@ impl Code {
             | Self::ComplexSignal
             | Self::InvalidWindow
             | Self::InvalidWaveform
+            | Self::CoordinatePrecision
             | Self::InvalidMeasurement => 1,
             Self::InvalidArguments
             | Self::CannotReadFile

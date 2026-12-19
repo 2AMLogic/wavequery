@@ -2,6 +2,8 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::source::Format;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use wavequery::analog::Edge;
 
 pub const USAGE: &str = r#"wq: query VCD and SPICE raw waveforms as bounded JSON
@@ -67,7 +69,7 @@ pub struct Cli {
     pub format: Format,
     pub plot: Option<String>,
     /// The path as the command line spells it.
-    pub file: String,
+    pub file: PathBuf,
     pub verb: Verb,
 }
 
@@ -83,8 +85,8 @@ pub enum Verb {
     },
     Slice {
         signals: Vec<String>,
-        start: f64,
-        end: f64,
+        start: SliceBound,
+        end: SliceBound,
         max_events: usize,
     },
     Transitions {
@@ -110,19 +112,35 @@ pub enum Verb {
     },
 }
 
-/// The arguments after the program name. `--help` is the caller's.
-pub fn parse(arguments: Vec<String>) -> Result<Cli, Diagnostic> {
-    let (positionals, options) = split(arguments)?;
-    let is_verb = |name: &str| VERBS.contains(&name);
+/// The arguments after the program name, or `None` when help was requested.
+pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, Diagnostic> {
+    let Some(Arguments {
+        positionals,
+        options,
+    }) = split(arguments)?
+    else {
+        return Ok(None);
+    };
     let (verb, file) = match positionals.as_slice() {
         [] => return Err(Diagnostic::usage("expected a verb and a file")),
-        [verb, ..] if !is_verb(verb) => {
-            return Err(Diagnostic::usage(format!("unknown verb `{verb}`")));
+        [verb, ..] if !verb.to_str().is_some_and(|verb| VERBS.contains(&verb)) => {
+            return Err(Diagnostic::usage(format!(
+                "unknown verb `{}`",
+                verb.to_string_lossy()
+            )));
         }
-        [verb] => return Err(Diagnostic::usage(format!("`{verb}` needs a file"))),
-        [verb, file] => (verb.as_str(), file.as_str()),
+        [verb] => {
+            return Err(Diagnostic::usage(format!(
+                "`{}` needs a file",
+                verb.to_string_lossy()
+            )))
+        }
+        [verb, file] => (verb.to_str().expect("a known verb"), file),
         [_, _, extra, ..] => {
-            return Err(Diagnostic::usage(format!("unexpected argument `{extra}`")));
+            return Err(Diagnostic::usage(format!(
+                "unexpected argument `{}`",
+                extra.to_string_lossy()
+            )));
         }
     };
     let (format, plot, own) = global(&options)?;
@@ -134,49 +152,62 @@ pub fn parse(arguments: Vec<String>) -> Result<Cli, Diagnostic> {
         "crossings" => crossings(&own),
         _ => measure(&own),
     }?;
-    Ok(Cli {
+    Ok(Some(Cli {
         format,
         plot,
-        file: file.to_owned(),
+        file: PathBuf::from(file),
         verb,
-    })
+    }))
 }
 
 /// An option with its value.
 type RawOption = (String, String);
 
-/// Positional arguments and `--flag value` pairs, in order. An option takes
-/// the next argument as its value whatever it looks like, so a negative
-/// number is a value.
-fn split(arguments: Vec<String>) -> Result<(Vec<String>, Vec<RawOption>), Diagnostic> {
-    let mut positionals = Vec::new();
-    let mut options = Vec::new();
+#[derive(Default)]
+struct Arguments {
+    positionals: Vec<OsString>,
+    options: Vec<RawOption>,
+}
+
+/// An option takes the next argument as its value whatever it looks like,
+/// including negative numbers and strings that spell a help flag.
+fn split(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Arguments>, Diagnostic> {
+    let mut parsed = Arguments::default();
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
-        if let Some(option) = argument.strip_prefix("--") {
-            let (flag, inline) = match option.split_once('=') {
-                Some((flag, value)) => (flag, Some(value.to_owned())),
-                None => (option, None),
-            };
-            if !FLAGS.contains(&flag) {
-                return Err(Diagnostic::usage(format!("unrecognized option `--{flag}`")));
-            }
-            let value = match inline {
-                Some(value) => value,
-                None => arguments
-                    .next()
-                    .ok_or_else(|| Diagnostic::usage(format!("`--{flag}` needs a value")))?,
-            };
-            options.push((flag.to_owned(), value));
-        } else if argument.starts_with('-') && argument != "-" {
-            return Err(Diagnostic::usage(format!(
-                "unrecognized option `{argument}`"
-            )));
-        } else {
-            positionals.push(argument);
+        if argument == "-" || !argument.as_encoded_bytes().starts_with(b"-") {
+            parsed.positionals.push(argument);
+            continue;
         }
+        let option = argument
+            .to_str()
+            .ok_or_else(|| Diagnostic::usage("option names and values must be valid UTF-8"))?;
+        if matches!(option, "--help" | "-h") {
+            return Ok(None);
+        }
+        let Some(option) = option.strip_prefix("--") else {
+            return Err(Diagnostic::usage(format!("unrecognized option `{option}`")));
+        };
+        let (flag, inline) = match option.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (option, None),
+        };
+        if !FLAGS.contains(&flag) {
+            return Err(Diagnostic::usage(format!("unrecognized option `--{flag}`")));
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => arguments
+                .next()
+                .ok_or_else(|| Diagnostic::usage(format!("`--{flag}` needs a value")))?
+                .into_string()
+                .map_err(|_| {
+                    Diagnostic::usage(format!("the value for `--{flag}` must be valid UTF-8"))
+                })?,
+        };
+        parsed.options.push((flag.to_owned(), value));
     }
-    Ok((positionals, options))
+    Ok(Some(parsed))
 }
 
 /// The options every verb takes, and the ones left for the verb itself.
@@ -249,8 +280,8 @@ fn slice(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signals" => signals = Some(list(flag, value)?),
-            "start" => start = Some(finite(flag, value)?),
-            "end" => end = Some(finite(flag, value)?),
+            "start" => start = Some(SliceBound::parse(flag, value)?),
+            "end" => end = Some(SliceBound::parse(flag, value)?),
             "max-events" => max_events = whole(flag, value)?,
             _ => return Err(unexpected("slice", flag)),
         }
@@ -261,6 +292,63 @@ fn slice(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         end: required("slice", "end", end)?,
         max_events,
     })
+}
+
+/// Keep the original decimal spelling for VCD and the rounded value for RAW.
+#[derive(Debug)]
+pub struct SliceBound {
+    text: String,
+    pub real: f64,
+}
+
+impl SliceBound {
+    fn parse(flag: &str, text: &str) -> Result<Self, Diagnostic> {
+        Ok(Self {
+            text: text.to_owned(),
+            real: finite(flag, text)?,
+        })
+    }
+
+    pub fn tick(&self, flag: &str) -> Result<u64, Diagnostic> {
+        self.exact_tick().ok_or_else(|| {
+            Diagnostic::usage(format!(
+                "`--{flag}` expects whole ticks for a VCD file, got `{}`",
+                self.text
+            ))
+        })
+    }
+
+    fn exact_tick(&self) -> Option<u64> {
+        if let Ok(tick) = self.text.parse() {
+            return Some(tick);
+        }
+
+        // The argument is already a finite decimal. Retain support for whole
+        // ticks written with a decimal point or exponent without rounding.
+        let (mantissa, exponent) = self
+            .text
+            .split_once(['e', 'E'])
+            .unwrap_or((&self.text, "0"));
+        let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let digits = format!("{whole}{fraction}");
+        let significant = digits.trim_start_matches('0');
+        if significant.is_empty() {
+            return Some(0);
+        }
+        if mantissa.starts_with('-') {
+            return None;
+        }
+        let coefficient = significant.trim_end_matches('0');
+        let trailing = i64::try_from(significant.len() - coefficient.len()).ok()?;
+        let fractional = i64::try_from(fraction.len()).ok()?;
+        let zeros = exponent
+            .parse::<i64>()
+            .ok()?
+            .checked_add(trailing - fractional)?;
+        let factor = 10u64.checked_pow(zeros.try_into().ok()?)?;
+        coefficient.parse::<u64>().ok()?.checked_mul(factor)
+    }
 }
 
 fn transitions(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
@@ -424,5 +512,44 @@ fn edge_value(flag: &str, value: &str) -> Result<Edge, Diagnostic> {
         _ => Err(Diagnostic::usage(format!(
             "`--{flag}` expects rising, falling or either, got `{value}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_ticks_are_exact_whole_non_negative_counts_that_fit() {
+        for (text, tick) in [
+            ("0", 0),
+            ("-0.0", 0),
+            ("5.00", 5),
+            ("1e3", 1000),
+            ("1000e-3", 1),
+            ("9.007199254740993e15", 9_007_199_254_740_993),
+            ("18446744073709551615.0", u64::MAX),
+        ] {
+            assert_eq!(
+                SliceBound::parse("start", text).unwrap().tick("start"),
+                Ok(tick)
+            );
+        }
+        for text in [
+            "-1",
+            "1.5",
+            "1.0000000000000000000001",
+            "1e-1000",
+            "NaN",
+            "inf",
+            "18446744073709551616",
+        ] {
+            assert!(
+                SliceBound::parse("start", text)
+                    .and_then(|bound| bound.tick("start"))
+                    .is_err(),
+                "{text}"
+            );
+        }
     }
 }

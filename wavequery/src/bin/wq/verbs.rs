@@ -1,6 +1,6 @@
 //! The six verbs: what each asks of a file and how the answer is shaped.
 
-use crate::args::Verb;
+use crate::args::{SliceBound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Sample};
 use crate::source::{in_scope, kind_name, Data, Raw, Source, Vcd};
@@ -26,7 +26,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             start,
             end,
             max_events,
-        } => slice(source, signals, *start, *end, *max_events),
+        } => slice(source, signals, start, end, *max_events),
         Verb::Transitions {
             signal,
             start,
@@ -193,7 +193,7 @@ struct Slice<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     /// The selected signals, each once, in the order given.
-    signals: Vec<String>,
+    signals: Vec<SliceSignal>,
     start: Coordinate,
     end: Coordinate,
     max_events: usize,
@@ -205,7 +205,14 @@ struct Slice<'a> {
 }
 
 #[derive(Serialize)]
+struct SliceSignal {
+    index: usize,
+    name: String,
+}
+
+#[derive(Serialize)]
 struct Initial<'a> {
+    index: usize,
     signal: String,
     /// `null` before the signal's first sample.
     value: Option<Sample<'a>>,
@@ -214,6 +221,7 @@ struct Initial<'a> {
 #[derive(Serialize)]
 struct Event<'a> {
     at: Coordinate,
+    index: usize,
     signal: String,
     value: Sample<'a>,
 }
@@ -391,13 +399,20 @@ fn signals<'a>(
 fn slice<'a>(
     source: &'a Source,
     names: &[String],
-    start: f64,
-    end: f64,
+    start: &SliceBound,
+    end: &SliceBound,
     max_events: usize,
 ) -> Result<Report<'a>, Diagnostic> {
     let slice = match &source.data {
-        Data::Vcd(vcd) => vcd_slice(source, vcd, names, start, end, max_events)?,
-        Data::Raw(raw) => raw_slice(source, raw, names, start, end, max_events)?,
+        Data::Vcd(vcd) => vcd_slice(
+            source,
+            vcd,
+            names,
+            start.tick("start")?,
+            end.tick("end")?,
+            max_events,
+        )?,
+        Data::Raw(raw) => raw_slice(source, raw, names, start.real, end.real, max_events)?,
     };
     Ok(Report::Slice(slice))
 }
@@ -430,11 +445,11 @@ fn vcd_slice<'a>(
     source: &'a Source,
     vcd: &'a Vcd,
     names: &[String],
-    start: f64,
-    end: f64,
+    start: u64,
+    end: u64,
     max_events: usize,
 ) -> Result<Slice<'a>, Diagnostic> {
-    let (start, end) = window(tick("--start", start)?, tick("--end", end)?)?;
+    let (start, end) = window(start, end)?;
     let selected = select_unique(
         names,
         |name| vcd.select(&source.file, name),
@@ -444,6 +459,7 @@ fn vcd_slice<'a>(
     let initial = selected
         .iter()
         .map(|selection| Initial {
+            index: selection.index,
             signal: selection.name.clone(),
             value: trace.value_at(selection.signal, start).map(Sample::Logic),
         })
@@ -469,6 +485,7 @@ fn vcd_slice<'a>(
         let changes = timelines[order];
         events.push(Event {
             at: Coordinate::Tick(at),
+            index: selected[order].index,
             signal: selected[order].name.clone(),
             value: Sample::Logic(&changes[index].value),
         });
@@ -479,8 +496,11 @@ fn vcd_slice<'a>(
     Ok(Slice {
         context: source.context(),
         signals: selected
-            .iter()
-            .map(|selection| selection.name.clone())
+            .into_iter()
+            .map(|selection| SliceSignal {
+                index: selection.index,
+                name: selection.name,
+            })
             .collect(),
         start: Coordinate::Tick(start),
         end: Coordinate::Tick(end),
@@ -489,17 +509,6 @@ fn vcd_slice<'a>(
         events,
         truncated,
     })
-}
-
-/// VCD times are whole ticks.
-fn tick(flag: &str, value: f64) -> Result<u64, Diagnostic> {
-    ((0.0..18446744073709551616.0).contains(&value) && value.fract() == 0.0)
-        .then_some(value as u64)
-        .ok_or_else(|| {
-            Diagnostic::usage(format!(
-                "`{flag}` expects whole ticks for a VCD file, got `{value}`"
-            ))
-        })
 }
 
 fn raw_slice<'a>(
@@ -518,64 +527,72 @@ fn raw_slice<'a>(
     )?;
     let plot = raw.plot();
     let scale = plot.scale();
-    let scale_value = |point: usize| sample(scale, point);
-    let points = plot.num_points();
-    let first = (0..points)
-        .position(|point| scale_value(point).is_some_and(|value| value.re() >= start))
-        .unwrap_or(points);
-    let held = |variable: usize| {
-        let point = if first < points && scale_value(first).is_some_and(|value| value.re() == start)
-        {
-            Some(first)
-        } else {
-            first
-                .checked_sub(1)
-                .filter(|before| scale_value(*before).is_some_and(|value| value.re() <= start))
+    let mut initial_point = None;
+    let mut in_window = Vec::new();
+    for point in 0..plot.num_points() {
+        let Some(value) = sample(scale, point) else {
+            continue;
         };
-        point.and_then(|point| {
-            plot.signal_at(variable)
-                .and_then(|signal| sample(signal, point))
-        })
-    };
+        let x = value.re();
+        // Keep the first exact sample, or the last sample at the closest
+        // lower coordinate. File order alone says nothing about the axis.
+        if x <= start && initial_point.is_none_or(|(_, best)| x > best || (x == best && x < start))
+        {
+            initial_point = Some((point, x));
+        }
+        if (start..=end).contains(&x) {
+            in_window.push((x, point, value));
+        }
+    }
+    // In-window coordinates are finite. Stable sorting retains file order
+    // for repeated coordinates, including signed zeros.
+    in_window.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite coordinates"));
+    let selected_samples: Vec<_> = selected
+        .iter()
+        .map(|selection| plot.signal_at(selection.index))
+        .collect();
     let initial = selected
         .iter()
-        .map(|selection| Initial {
+        .zip(&selected_samples)
+        .map(|(selection, signal)| Initial {
+            index: selection.index,
             signal: selection.name.clone(),
-            value: held(selection.index),
+            value: initial_point.and_then(|(point, _)| sample((*signal)?, point)),
         })
         .collect();
     let mut events = Vec::new();
     let mut truncated = false;
-    'points: for point in first..points {
-        let Some(at) = scale_value(point)
-            .filter(|value| value.re() <= end)
-            .and_then(Sample::coordinate)
-        else {
-            continue;
-        };
-        for selection in &selected {
-            if events.len() == max_events {
-                truncated = true;
-                break 'points;
+    'coordinates: for group in in_window.chunk_by(|a, b| a.0 == b.0) {
+        for (selection, &signal) in selected.iter().zip(&selected_samples) {
+            let Some(signal) = signal else {
+                continue;
+            };
+            for &(_, point, coordinate) in group {
+                let (Some(at), Some(value)) = (coordinate.coordinate(), sample(signal, point))
+                else {
+                    continue;
+                };
+                if events.len() == max_events {
+                    truncated = true;
+                    break 'coordinates;
+                }
+                events.push(Event {
+                    at,
+                    index: selection.index,
+                    signal: selection.name.clone(),
+                    value,
+                });
             }
-            let Some(signal) = plot.signal_at(selection.index) else {
-                continue;
-            };
-            let Some(value) = sample(signal, point) else {
-                continue;
-            };
-            events.push(Event {
-                at,
-                signal: selection.name.clone(),
-                value,
-            });
         }
     }
     Ok(Slice {
         context: source.context(),
         signals: selected
-            .iter()
-            .map(|selection| selection.name.clone())
+            .into_iter()
+            .map(|selection| SliceSignal {
+                index: selection.index,
+                name: selection.name,
+            })
             .collect(),
         start: Coordinate::Real(start),
         end: Coordinate::Real(end),
@@ -642,14 +659,14 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         limit,
     } = *crossing;
     let (signal, wave) = waveform(source, "crossings", name)?;
-    if let (Some(start), Some(end)) = (start, end) {
-        window(start, end)?;
-    }
     let (time, value) = wave.parts();
     let waveform =
         Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
     let start = start.or_else(|| time.first().copied());
     let end = end.or_else(|| time.last().copied());
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
     let search = waveform
         .crossings(threshold)
         .edge(edge)
@@ -770,7 +787,14 @@ fn waveform<'a>(
             {
                 match change.value {
                     Value::Real(real) => {
-                        time.push(change.time as f64);
+                        let tick = change.time as f64;
+                        if tick as u128 != u128::from(change.time) {
+                            return Err(Code::CoordinatePrecision.with(format!(
+                                "`{}` of `{}`: sample {index} at tick {} cannot be represented exactly for `{verb}`",
+                                selection.name, source.file, change.time
+                            )));
+                        }
+                        time.push(tick);
                         value.push(real);
                     }
                     _ => {
@@ -820,20 +844,5 @@ fn edge_name(edge: Edge) -> &'static str {
         Edge::Rising => "rising",
         Edge::Falling => "falling",
         Edge::Either => "either",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ticks_are_whole_non_negative_counts_that_fit() {
-        assert_eq!(tick("--start", 0.0), Ok(0));
-        assert_eq!(tick("--start", 5.0), Ok(5));
-        assert_eq!(tick("--start", 1e3), Ok(1000));
-        for value in [-1.0, 1.5, f64::NAN, f64::INFINITY, 18446744073709551616.0] {
-            assert!(tick("--start", value).is_err(), "{value}");
-        }
     }
 }

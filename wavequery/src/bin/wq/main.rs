@@ -12,16 +12,12 @@ use std::process::ExitCode;
 use diagnostic::{Code, Diagnostic};
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
-        print!("{}", args::USAGE);
-        return ExitCode::SUCCESS;
-    }
-    let cli = match args::parse(arguments) {
-        Ok(cli) => cli,
+    let cli = match args::parse(std::env::args_os().skip(1)) {
+        Ok(Some(cli)) => cli,
+        Ok(None) => {
+            print!("{}", args::USAGE);
+            return ExitCode::SUCCESS;
+        }
         Err(diagnostic) => return fail(diagnostic),
     };
     let source = match source::load(&cli.file, cli.format, cli.plot.as_deref()) {

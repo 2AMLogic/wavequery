@@ -6,6 +6,7 @@ use crate::json::Context;
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
+use std::path::Path;
 use wavequery::model::{BitRange, Declaration, SignalId, Trace, VarKind};
 use wavequery::parse_vcd;
 use wavequery::spice_raw::{Plot, RawFile};
@@ -70,6 +71,7 @@ impl Raw {
 pub struct VcdSelection {
     /// Its canonical name.
     pub name: String,
+    pub index: usize,
     pub signal: SignalId,
     /// Whether the declaration holds real numbers.
     pub real: bool,
@@ -112,12 +114,14 @@ impl Source {
     }
 }
 
+const RAW_SIGNATURE: &[u8] = b"Title:";
+
 /// The first non-blank token opens a rawfile header (`Title:`) or a VCD
 /// directive (`$`); anything else is no format this command reads.
 fn detect(head: &[u8]) -> Option<Reader> {
     let first = head.iter().position(|byte| !byte.is_ascii_whitespace());
     let first = first.map(|at| &head[at..])?;
-    if first.starts_with(b"Title:") {
+    if first.starts_with(RAW_SIGNATURE) {
         Some(Reader::Raw)
     } else if first.first() == Some(&b'$') {
         Some(Reader::Vcd)
@@ -128,9 +132,11 @@ fn detect(head: &[u8]) -> Option<Reader> {
 
 /// Reads `path` and parses it with the reader `format` names, or the one its
 /// first bytes name. `plot` selects a plot of a rawfile.
-pub fn load(path: &str, format: Format, plot: Option<&str>) -> Result<Source, Diagnostic> {
-    let mut file = File::open(path).map_err(|error| cannot_read(path, &error))?;
-    let head = head(&mut file).map_err(|error| cannot_read(path, &error))?;
+pub fn load(path: &Path, format: Format, plot: Option<&str>) -> Result<Source, Diagnostic> {
+    let display = path.to_string_lossy();
+    let mut file = File::open(path).map_err(|error| cannot_read(&display, &error))?;
+    let head = head(&mut file).map_err(|error| cannot_read(&display, &error))?;
+    let path = &display;
     let reader = match format {
         Format::Auto => detect(&head).ok_or_else(|| {
             Code::UndetectableFormat.with(format!(
@@ -170,7 +176,7 @@ pub fn load(path: &str, format: Format, plot: Option<&str>) -> Result<Source, Di
     };
     Ok(Source {
         data,
-        file: path.to_owned(),
+        file: display.into_owned(),
     })
 }
 
@@ -178,9 +184,8 @@ fn cannot_read(path: &str, error: &io::Error) -> Diagnostic {
     Code::CannotReadFile.with(format!("`{path}`: cannot read file: {error}"))
 }
 
-/// The bytes that open the file, up to the first one that is not blank. A
-/// file that is blank for 64 KiB is read no further: no format starts that
-/// way, and the reader that is forced onto it reports what it finds.
+/// Buffer the file prefix through the first nonblank signature. Stop after
+/// 64 KiB of whitespace, but finish a signature that starts before that limit.
 fn head(file: &mut File) -> io::Result<Vec<u8>> {
     const WINDOW: usize = 4096;
     const BLANK_ENOUGH: usize = 1 << 16;
@@ -192,7 +197,19 @@ fn head(file: &mut File) -> io::Result<Vec<u8>> {
             break;
         }
         head.extend_from_slice(&buffer[..filled]);
-        if head.iter().any(|byte| !byte.is_ascii_whitespace()) || head.len() >= BLANK_ENOUGH {
+        if let Some(first) = buffer[..filled]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+        {
+            let prefix = &buffer[first..filled];
+            if prefix.len() < RAW_SIGNATURE.len() && RAW_SIGNATURE.starts_with(prefix) {
+                let remaining = RAW_SIGNATURE.len() - prefix.len();
+                let extra = read_full(file, &mut buffer[..remaining])?;
+                head.extend_from_slice(&buffer[..extra]);
+            }
+            break;
+        }
+        if head.len() >= BLANK_ENOUGH {
             break;
         }
     }
@@ -294,6 +311,7 @@ impl Vcd {
         let declaration = &self.trace.declarations()[index];
         Ok(VcdSelection {
             name: self.names[index].clone(),
+            index,
             signal: declaration.signal,
             real: is_real(declaration.kind),
             kind: declaration.kind,
