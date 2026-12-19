@@ -2084,6 +2084,93 @@ fn decimal_vcd_crossing_boundaries_are_inclusive_before_pagination() {
 }
 
 #[test]
+fn crossing_timestamps_match_exact_point_windows() {
+    let vcd = Scratch::write(
+        "integer-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #49 r49 !",
+    );
+    let raw = Scratch::write(
+        "integer-point.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(0.0)],
+                vec![Sample::Real(49.0), Sample::Real(49.0)],
+            ],
+            false,
+        ),
+    );
+    let fractional = Scratch::write(
+        "fractional-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #3 r30 !",
+    );
+    let large_fractional = Scratch::write(
+        "large-fractional-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #562949953421312 r0 ! #562949953421313 r25 !",
+    );
+    for (file, threshold, bound) in [
+        (&vcd, "1", "1.0"),
+        (&raw, "1", "1.0"),
+        (&fractional, "3", "0.3"),
+        (&large_fractional, "3", "562949953421312.12"),
+    ] {
+        let (text, page) = ok(&[
+            "crossings",
+            &file.arg(),
+            "--signal",
+            "q",
+            "--threshold",
+            threshold,
+            "--start",
+            bound,
+            "--end",
+            bound,
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(page["crossings"], json!([page["start"]]));
+        // Some JSON parsers round two different decimal spellings to the
+        // same float. Check the reported coordinate itself as well.
+        assert!(
+            text.contains(&format!(r#""crossings":[{bound}]"#)),
+            "{text}"
+        );
+        assert_eq!(page["start"], page["end"]);
+        assert_eq!(page["truncated"], false);
+    }
+}
+
+#[test]
+fn large_exact_event_times_survive_interpolation() {
+    // The level 1 occurs at 2^53 ticks exactly.
+    let file = Scratch::write(
+        "large-exact-event.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #441352763482308608 r49 !",
+    );
+    let (_, page) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--threshold",
+        "1",
+    ]);
+    assert_eq!(page["crossings"], json!([9_007_199_254_740_992u64]));
+    let (_, page) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--settling-target",
+        "49",
+        "--settling-tol",
+        "48",
+    ]);
+    assert_eq!(page["settling_time"], json!(9_007_199_254_740_992u64));
+}
+
+#[test]
 fn fractional_vcd_measurement_detects_a_changed_offset_from_the_sample() {
     let file = Scratch::write(
         "fractional-tick.vcd",

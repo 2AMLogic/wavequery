@@ -575,8 +575,14 @@ struct LevelCrossing {
 
 impl EventTime {
     fn interpolate(t0: f64, t1: f64, v0: f64, v1: f64, level: f64) -> Self {
+        // Invert the original segment exactly and round only the resulting
+        // coordinate. Rounding the fraction first can move an exact crossing
+        // by a whole tick or even outside its own point window.
+        let rounded = exact_value_at(&rational(level), (v0, v1, t0, t1))
+            .to_f64()
+            .expect("event time between finite samples");
         Self {
-            rounded: linear_at(level, v0, v1, t0, t1),
+            rounded,
             segment: Some(LevelCrossing {
                 t0,
                 t1,

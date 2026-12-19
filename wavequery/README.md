@@ -34,6 +34,9 @@ accident. `wq --help` prints the synopsis.
   throughout the window.
   At and beyond 2^52 ticks, an
   interpolated crossing or settling time must also be exactly representable.
+  Event times are computed on the original segment and rounded once. When
+  an inexact event time rounds to a requested decimal window bound, the
+  reported coordinate uses that bound's numeric value.
   Whole ticks in this range are written as JSON integers. An exactly
   representable fractional event time is written with enough decimal
   places to preserve the fraction.

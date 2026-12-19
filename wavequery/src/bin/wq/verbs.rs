@@ -692,7 +692,12 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
                 truncated = true;
                 break;
             }
-            crossings.push(event_coordinate(vcd, hit, "crossing")?);
+            crossings.push(event_coordinate(
+                vcd,
+                hit,
+                "crossing",
+                [lower.as_ref(), upper.as_ref()],
+            )?);
         }
     }
     Ok(Report::Crossings(Crossings {
@@ -751,16 +756,12 @@ fn measure<'a>(
                 .map_err(|error| analog_failure(&signal, &source.file, error))?
                 .map(|entry| match entry {
                     SettlingEntry::WindowStart => Ok(reported_start),
-                    SettlingEntry::BandEntry(event)
-                        if upper
-                            .as_ref()
-                            .is_some_and(|bound| bound.compare_event(event).is_eq()) =>
-                    {
-                        Ok(reported_end)
-                    }
-                    SettlingEntry::BandEntry(event) => {
-                        event_coordinate(vcd, event, "settling time")
-                    }
+                    SettlingEntry::BandEntry(event) => event_coordinate(
+                        vcd,
+                        event,
+                        "settling time",
+                        [lower.as_ref(), upper.as_ref()],
+                    ),
                 })
                 .transpose()?,
         ),
@@ -804,14 +805,29 @@ fn event_coordinate(
     vcd: bool,
     event: analog::EventTime,
     name: &str,
+    bounds: [Option<&AnalogBound>; 2],
 ) -> Result<Coordinate, Diagnostic> {
     let at = event.time();
-    if vcd && at >= UNIT_TICK_SPACING && !event.compare_time(at).is_eq() {
+    if !vcd {
+        return Ok(Coordinate::Real(at));
+    }
+    let exact = event.compare_time(at).is_eq();
+    if at >= UNIT_TICK_SPACING && !exact {
         return Err(Code::CoordinatePrecision.with(format!(
             "interpolated {name} near tick {at} cannot be represented exactly"
         )));
     }
-    if vcd && at.fract() != 0.0 && event.compare_time(at).is_eq() {
+    if !exact {
+        // Membership was checked on the exact segment. If the event rounds
+        // to a decimal bound, use that spelling so the reported coordinate
+        // stays in the reported window.
+        for bound in bounds.into_iter().flatten() {
+            if bound.real == at {
+                return Ok(reported_bound(vcd, at, Some(bound)));
+            }
+        }
+    }
+    if at.fract() != 0.0 && exact {
         // A reduced binary fraction with denominator 2^k needs k decimal
         // places to spell its exact value, independent of its integer part.
         let binary = BigRational::from_float(at).expect("finite event time");
