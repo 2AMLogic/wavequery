@@ -79,8 +79,55 @@ fn validate_tolerances(abs: f64, rel: f64) -> Result<(), DiffError> {
     }
 }
 
+/// A modulus in power-of-two units. Keep these units until reporting so even
+/// magnitudes that round to the same subnormal or infinity can be compared.
+#[derive(Clone, Copy)]
+struct Magnitude {
+    scaled: f64,
+    multiplier: f64,
+}
+
+impl Magnitude {
+    fn norm(re: f64, im: f64) -> Self {
+        // Lift even the smallest subnormal into the normal range. For larger
+        // components, leave room for the modulus of a complex difference.
+        let multiplier = if re.abs().max(im.abs()) <= 1. {
+            (1_u64 << f64::MANTISSA_DIGITS) as f64
+        } else {
+            0.25
+        };
+        Self {
+            scaled: (re * multiplier).hypot(im * multiplier),
+            multiplier,
+        }
+    }
+
+    fn difference(a: Complex, b: Complex) -> Self {
+        let re = a.re - b.re;
+        let im = a.im - b.im;
+        if re.is_infinite() || im.is_infinite() {
+            let re = a.re * 0.25 - b.re * 0.25;
+            let im = a.im * 0.25 - b.im * 0.25;
+            Self {
+                scaled: re.hypot(im),
+                multiplier: 0.25,
+            }
+        } else {
+            Self::norm(re, im)
+        }
+    }
+
+    fn exceeds(self, other: Self) -> bool {
+        self.scaled > other.scaled * (self.multiplier / other.multiplier)
+    }
+
+    fn as_f64(self) -> f64 {
+        self.scaled / self.multiplier
+    }
+}
+
 struct ErrorAtPoint {
-    absolute: f64,
+    absolute: Magnitude,
     relative: f64,
     passes: bool,
 }
@@ -88,24 +135,22 @@ struct ErrorAtPoint {
 impl ErrorAtPoint {
     /// All components are finite. A real sample has an imaginary part of zero.
     fn between(a: Complex, b: Complex, abs_tol: f64, rel_tol: f64) -> Self {
-        fn norms(a: Complex, b: Complex) -> (f64, f64) {
-            let error = (a.re - b.re).hypot(a.im - b.im);
-            (error, a.re.hypot(a.im).max(b.re.hypot(b.im)))
-        }
-        let (absolute, scale) = norms(a, b);
-        // A difference or norm can exceed f64::MAX even for finite samples.
-        // Compare in common scaled units in that case, including the absolute tolerance.
-        let (error, scale, abs_tol) = if absolute.is_infinite() || scale.is_infinite() {
-            let quarter = |z: Complex| Complex::new(z.re * 0.25, z.im * 0.25);
-            let (error, scale) = norms(quarter(a), quarter(b));
-            (error, scale, abs_tol * 0.25)
-        } else {
-            (absolute, scale, abs_tol)
-        };
+        let absolute = Magnitude::difference(a, b);
+        let left = Magnitude::norm(a.re, a.im);
+        let right = Magnitude::norm(b.re, b.im);
+        let scale = if left.exceeds(right) { left } else { right };
+        // Express both tolerance terms in the error's units. Apply the unit
+        // conversion to the relative coefficient so a large norm can stay finite.
+        let conversion = absolute.multiplier / scale.multiplier;
+        let threshold = (rel_tol * conversion).mul_add(scale.scaled, abs_tol * absolute.multiplier);
         Self {
             absolute,
-            relative: if scale == 0.0 { 0.0 } else { error / scale },
-            passes: error <= abs_tol + rel_tol * scale,
+            relative: if scale.scaled == 0. {
+                0.
+            } else {
+                (absolute.scaled / scale.scaled) / conversion
+            },
+            passes: absolute.scaled <= threshold,
         }
     }
 }
@@ -124,5 +169,17 @@ mod tests {
         assert_eq!(error(0., 0., 0., 0.).relative, 0.);
         assert!(!error(f64::MAX, -f64::MAX, 0., 1.5).passes);
         assert_eq!(error(f64::MAX, -f64::MAX, 0., 2.).relative, 2.);
+    }
+
+    #[test]
+    fn subnormal_difference_uses_its_own_units_even_with_a_large_common_component() {
+        let tiny = f64::from_bits(1);
+        let a = Complex::new(1.5, 2. * tiny);
+        let b = Complex::new(1.5, 0.);
+        assert!(!ErrorAtPoint::between(a, b, 0., tiny).passes);
+        assert!(ErrorAtPoint::between(a, b, tiny, tiny).passes);
+
+        let diagonal = Complex::new(tiny, tiny);
+        assert!(!ErrorAtPoint::between(diagonal, Complex::new(0., 0.), tiny, 0.).passes);
     }
 }

@@ -16,6 +16,11 @@ fn trace(scale: &str, declarations: &str, changes: &str) -> Trace {
     parse_vcd(input.as_bytes()).unwrap()
 }
 
+fn ac(points: &str, n: usize) -> RawFile {
+    let input = format!("Title: complex response\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: 2\nNo. Points: {n}\nVariables:\n0 frequency frequency\n1 v(out) voltage\nValues:\n{points}\n");
+    RawFile::parse(input.as_bytes()).unwrap()
+}
+
 #[test]
 fn vcd_compares_physical_times_and_effective_values() {
     let a = trace("1ns", CLK, "0! #2 x! 1! #4 z! #6");
@@ -263,10 +268,6 @@ fn real_raw_fixtures_use_the_time_scale() {
 
 #[test]
 fn complex_diff_interpolates_components_on_uneven_frequency_grids() {
-    fn ac(points: &str, n: usize) -> RawFile {
-        let input = format!("Title: complex affine response\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: 2\nNo. Points: {n}\nVariables:\n0 frequency frequency\n1 v(out) voltage\nValues:\n{points}\n");
-        RawFile::parse(input.as_bytes()).unwrap()
-    }
     let a = ac("0 1,0\n2,-3\n1 9,0\n18,-27", 2);
     let b = ac("0 2,0\n4,-6\n1 3,0\n6,-9\n2 5,0\n10,-15\n3 8,0\n16,-24", 4);
     let opts = AnalogDiffOptions {
@@ -277,6 +278,74 @@ fn complex_diff_interpolates_components_on_uneven_frequency_grids() {
     let report = diff_raw_plots(&a.plots()[0], &b.plots()[0], "v(out)", &opts).unwrap();
     assert!(report.pass);
     assert_eq!((report.max_abs_error, report.worst_at), (0., 2.5));
+}
+
+#[test]
+fn subnormal_samples_respect_relative_tolerance() {
+    let tiny = f64::from_bits(1);
+    let samples = [tiny];
+    let a = Waveform::new(&[0.], &samples).unwrap();
+    let b = Waveform::new(&[0.], &[0.]).unwrap();
+    let decl = "$var real 1 ! analog $end";
+    let trace_a = trace("1fs", decl, &format!("r{tiny:e} ! #10"));
+    let trace_b = trace("1fs", decl, "r0 ! #10");
+    let ac_a = ac(&format!("0 1,0\n{tiny:e},{tiny:e}"), 1);
+    let ac_b = ac("0 1,0\n0,0", 1);
+
+    for (rel_tol, expected_pass) in [(0.75, false), (1., true)] {
+        let opts = AnalogDiffOptions {
+            rel_tol,
+            ..Default::default()
+        };
+        for report in [
+            diff_waveforms(&a, &b, &opts).unwrap(),
+            diff_raw_plots(&ac_a.plots()[0], &ac_b.plots()[0], "v(out)", &opts).unwrap(),
+        ] {
+            assert_eq!(report.pass, expected_pass);
+            assert_eq!(report.max_rel_error, 1.);
+            assert_eq!(report.total_mismatches, usize::from(!expected_pass));
+        }
+        let opts = VcdDiffOptions {
+            real_rel_tol: rel_tol,
+            ..Default::default()
+        };
+        let report = diff_vcd(&trace_a, &trace_b, &opts).unwrap();
+        assert_eq!(report.pass, expected_pass);
+        assert_eq!(report.total_mismatches, usize::from(!expected_pass));
+    }
+}
+
+#[test]
+fn overflowing_errors_retain_the_first_coordinate_of_the_largest_error() {
+    let max = f64::MAX;
+    let samples = [max; 3];
+    let a = Waveform::new(&[1., 2., 3.], &samples).unwrap();
+    let negatives = [-max / 2., -max, -max];
+    let b = Waveform::new(&[1., 2., 3.], &negatives).unwrap();
+    let ac_a = ac(
+        &format!("0 1,0\n0,{max:e}\n1 2,0\n0,{max:e}\n2 3,0\n0,{max:e}"),
+        3,
+    );
+    let half = max / 2.;
+    let ac_b = ac(
+        &format!("0 1,0\n0,-{half:e}\n1 2,0\n0,-{max:e}\n2 3,0\n0,-{max:e}"),
+        3,
+    );
+
+    for report in [
+        diff_waveforms(&a, &b, &Default::default()).unwrap(),
+        diff_raw_plots(
+            &ac_a.plots()[0],
+            &ac_b.plots()[0],
+            "v(out)",
+            &Default::default(),
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(report.max_abs_error, f64::INFINITY);
+        assert_eq!(report.worst_at, 2.);
+        assert_eq!(report.max_rel_error, 2.);
+    }
 }
 
 #[test]

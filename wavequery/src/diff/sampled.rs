@@ -1,4 +1,4 @@
-use super::{validate_tolerances, DiffError, ErrorAtPoint, Interval};
+use super::{validate_tolerances, DiffError, ErrorAtPoint, Interval, Magnitude};
 use crate::analog::{self, linear_at, Waveform};
 use crate::spice_raw::{Complex, Plot, Signal};
 
@@ -31,6 +31,7 @@ impl Default for AnalogDiffOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveformDiff {
     pub pass: bool,
+    /// Maximum absolute error, rounded to infinity on overflow.
     pub max_abs_error: f64,
     /// First coordinate attaining the maximum absolute error.
     pub worst_at: f64,
@@ -214,13 +215,15 @@ fn compare_grids(
         truncated: false,
     };
     let (mut a, mut b) = (a.peekable(), b.peekable());
+    let mut max_absolute = Magnitude::norm(0., 0.);
     let mut time = start;
     let mut open = None;
     loop {
         let (left, right) = values_at(time);
         let error = ErrorAtPoint::between(left, right, opts.abs_tol, opts.rel_tol);
-        if error.absolute > report.max_abs_error {
-            report.max_abs_error = error.absolute;
+        if error.absolute.exceeds(max_absolute) {
+            max_absolute = error.absolute;
+            report.max_abs_error = max_absolute.as_f64();
             report.worst_at = time;
         }
         report.max_rel_error = report.max_rel_error.max(error.relative);
