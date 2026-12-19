@@ -1,6 +1,6 @@
 //! The six verbs: what each asks of a file and how the answer is shaped.
 
-use crate::args::{SliceBound, Verb};
+use crate::args::{Bound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Sample};
 use crate::source::{in_scope, kind_name, Data, Raw, Source, Vcd};
@@ -48,8 +48,8 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
                 threshold: *threshold,
                 edge: *edge,
                 hysteresis: *hysteresis,
-                start: *start,
-                end: *end,
+                start: start.as_ref(),
+                end: end.as_ref(),
                 limit: *limit,
             },
         ),
@@ -58,7 +58,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             start,
             end,
             settling,
-        } => measure(source, signal, *start, *end, *settling),
+        } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
     }
 }
 
@@ -254,11 +254,11 @@ struct Crossings<'a> {
     hysteresis: Number,
     /// The ends of the sampled range unless given; `null` when the signal
     /// has no samples.
-    start: Option<Number>,
-    end: Option<Number>,
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
     limit: usize,
     /// Interpolated on the segment between two samples, in time order.
-    crossings: Vec<Number>,
+    crossings: Vec<Coordinate>,
     truncated: bool,
 }
 
@@ -267,8 +267,8 @@ struct Measure<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     signal: String,
-    start: Number,
-    end: Number,
+    start: Coordinate,
+    end: Coordinate,
     min: Number,
     max: Number,
     peak_to_peak: Number,
@@ -277,7 +277,7 @@ struct Measure<'a> {
     /// Present only when a target was given; `null` when the signal does
     /// not settle within the window.
     #[serde(skip_serializing_if = "Option::is_none")]
-    settling_time: Option<Option<Number>>,
+    settling_time: Option<Option<Coordinate>>,
 }
 
 fn info<'a>(source: &'a Source, limit: usize) -> Report<'a> {
@@ -399,8 +399,8 @@ fn signals<'a>(
 fn slice<'a>(
     source: &'a Source,
     names: &[String],
-    start: &SliceBound,
-    end: &SliceBound,
+    start: &Bound,
+    end: &Bound,
     max_events: usize,
 ) -> Result<Report<'a>, Diagnostic> {
     let slice = match &source.data {
@@ -643,8 +643,8 @@ struct Crossing<'a> {
     threshold: f64,
     edge: Edge,
     hysteresis: f64,
-    start: Option<f64>,
-    end: Option<f64>,
+    start: Option<&'a Bound>,
+    end: Option<&'a Bound>,
     limit: usize,
 }
 
@@ -662,35 +662,45 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
     let (time, value) = wave.parts();
     let waveform =
         Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let (start, end) = analog_bounds(source, start, end)?;
     let start = start.or_else(|| time.first().copied());
     let end = end.or_else(|| time.last().copied());
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
-    let search = waveform
+    let mut search = waveform
         .crossings(threshold)
         .edge(edge)
         .hysteresis(hysteresis)
         .iter()
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
-    let inside = |crossing: f64| {
-        start.is_none_or(|start| crossing >= start) && end.is_none_or(|end| crossing <= end)
-    };
-    let mut crossings: Vec<Number> = search
-        .filter(|crossing| inside(*crossing))
-        .take(limit.saturating_add(1))
-        .map(Number)
-        .collect();
-    let truncated = crossings.len() > limit;
-    crossings.truncate(limit);
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let mut crossings = Vec::new();
+    let mut truncated = false;
+    while let Some(hit) = search.next_crossing() {
+        let at = hit.time();
+        let inside = if vcd {
+            start.is_none_or(|t| !hit.compare_time(t).is_lt())
+                && end.is_none_or(|t| !hit.compare_time(t).is_gt())
+        } else {
+            start.is_none_or(|t| at >= t) && end.is_none_or(|t| at <= t)
+        };
+        if inside {
+            if crossings.len() == limit {
+                truncated = true;
+                break;
+            }
+            crossings.push(event_coordinate(vcd, hit, "crossing")?);
+        }
+    }
     Ok(Report::Crossings(Crossings {
         context: source.context(),
         signal,
         threshold: Number(threshold),
         edge: edge_name(edge),
         hysteresis: Number(hysteresis),
-        start: start.map(Number),
-        end: end.map(Number),
+        start: start.map(|t| analog_coordinate(vcd, t)),
+        end: end.map(|t| analog_coordinate(vcd, t)),
         limit,
         crossings,
         truncated,
@@ -700,11 +710,12 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
 fn measure<'a>(
     source: &'a Source,
     name: &str,
-    start: Option<f64>,
-    end: Option<f64>,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
     settling: Option<(f64, f64)>,
 ) -> Result<Report<'a>, Diagnostic> {
     let (signal, wave) = waveform(source, "measure", name)?;
+    let (start, end) = analog_bounds(source, start, end)?;
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
@@ -721,20 +732,22 @@ fn measure<'a>(
     let stats = waveform
         .stats(start, end)
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let vcd = matches!(source.data, Data::Vcd(_));
     let settling_time = match settling {
         Some((target, tolerance)) => Some(
             waveform
-                .settling_time(start, end, target, tolerance)
+                .settling_entry(start, end, target, tolerance)
                 .map_err(|error| analog_failure(&signal, &source.file, error))?
-                .map(Number),
+                .map(|entry| event_coordinate(vcd, entry, "settling time"))
+                .transpose()?,
         ),
         None => None,
     };
     Ok(Report::Measure(Measure {
         context: source.context(),
         signal,
-        start: Number(start),
-        end: Number(end),
+        start: analog_coordinate(vcd, start),
+        end: analog_coordinate(vcd, end),
         min: Number(stats.min),
         max: Number(stats.max),
         peak_to_peak: Number(stats.peak_to_peak),
@@ -742,6 +755,59 @@ fn measure<'a>(
         rms: Number(stats.rms),
         settling_time,
     }))
+}
+
+// At 2^52 ticks adjacent f64 values first become a whole tick apart.
+const UNIT_TICK_SPACING: f64 = (1u64 << 52) as f64;
+
+/// An exactly representable large VCD tick still needs integer serialization:
+/// the shortest round-trip decimal for an f64 can spell a different integer.
+fn analog_coordinate(vcd: bool, at: f64) -> Coordinate {
+    if vcd && (UNIT_TICK_SPACING..u64::MAX as f64).contains(&at) {
+        Coordinate::Tick(at as u64)
+    } else {
+        Coordinate::Real(at)
+    }
+}
+
+fn event_coordinate(
+    vcd: bool,
+    event: analog::EventTime,
+    name: &str,
+) -> Result<Coordinate, Diagnostic> {
+    let at = event.time();
+    if vcd && at >= UNIT_TICK_SPACING && !event.compare_time(at).is_eq() {
+        return Err(Code::CoordinatePrecision.with(format!(
+            "interpolated {name} near tick {at} cannot be represented exactly"
+        )));
+    }
+    Ok(analog_coordinate(vcd, at))
+}
+
+/// Validate VCD window bounds using the original CLI arguments. RAW uses the
+/// same floating-point coordinates as its native scale.
+fn analog_bounds(
+    source: &Source,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+) -> Result<(Option<f64>, Option<f64>), Diagnostic> {
+    if matches!(source.data, Data::Vcd(_)) {
+        if let (Some(start), Some(end)) = (start, end) {
+            if let (Some(a), Some(b)) = (start.exact_tick(), end.exact_tick()) {
+                window(a, b)?;
+            }
+            if start.collapses_with(end) {
+                return Err(Code::CoordinatePrecision
+                    .with("distinct VCD window bounds round to the same analog coordinate"));
+            }
+        }
+        Ok((
+            start.map(|t| t.analog_tick("start")).transpose()?,
+            end.map(|t| t.analog_tick("end")).transpose()?,
+        ))
+    } else {
+        Ok((start.map(|t| t.real), end.map(|t| t.real)))
+    }
 }
 
 /// The samples of a real signal against its axis: a VCD real variable at the

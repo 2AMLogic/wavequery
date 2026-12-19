@@ -291,7 +291,9 @@ fn numbered(items: &[usize]) -> String {
 
 /// `#n` selects the signal at index `n`; anything else is a name.
 fn number_of(name: &str) -> Option<Option<usize>> {
-    name.strip_prefix('#').map(|digits| digits.parse().ok())
+    name.strip_prefix('#')
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .map(|digits| digits.parse().ok())
 }
 
 impl Vcd {

@@ -26,8 +26,10 @@ accident. `wq --help` prints the synopsis.
   document reports, or `null` when the file has none. `slice` and
   `transitions` take whole ticks. `crossings` and `measure` take tick counts
   as numbers, because an interpolated time falls between ticks. Both analog
-  verbs report `coordinate_precision` if a sample tick cannot be represented
-  exactly as a floating-point number.
+  verbs report `coordinate_precision` when a sample tick or a window bound
+  loses precision during conversion. At and beyond 2^52 ticks, an
+  interpolated crossing or settling time must also be exactly representable.
+  Whole ticks in this range are written as JSON integers.
 - **Rawfile coordinates are the scale of the selected plot**: its first
   variable, `time` for a transient, the swept source for a DC sweep,
   `frequency` for AC. Every rawfile document names the plot and its scale. A
@@ -50,6 +52,8 @@ accident. `wq --help` prints the synopsis.
   such a name, or the shell reads its parentheses.
 - `#<n>` selects the signal at index `n` of the listing instead: the
   position of the declaration in a VCD, the variable's index in a rawfile.
+  The index uses ASCII decimal digits. Other spellings, such as `#sense`,
+  are matched as literal names.
 
 ### Values and limits
 
@@ -177,7 +181,7 @@ exits nonzero:
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, or a `measure` window leaves the sampled range |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
-| 1 | `coordinate_precision` | a VCD sample tick cannot be represented exactly for `crossings` or `measure` |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings` or `measure` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 

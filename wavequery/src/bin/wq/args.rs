@@ -1,6 +1,6 @@
 //! The command line: one verb, one file, and the options each verb takes.
 
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Code, Diagnostic};
 use crate::source::Format;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -85,8 +85,8 @@ pub enum Verb {
     },
     Slice {
         signals: Vec<String>,
-        start: SliceBound,
-        end: SliceBound,
+        start: Bound,
+        end: Bound,
         max_events: usize,
     },
     Transitions {
@@ -100,14 +100,14 @@ pub enum Verb {
         threshold: f64,
         edge: Edge,
         hysteresis: f64,
-        start: Option<f64>,
-        end: Option<f64>,
+        start: Option<Bound>,
+        end: Option<Bound>,
         limit: usize,
     },
     Measure {
         signal: String,
-        start: Option<f64>,
-        end: Option<f64>,
+        start: Option<Bound>,
+        end: Option<Bound>,
         settling: Option<(f64, f64)>,
     },
 }
@@ -280,8 +280,8 @@ fn slice(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signals" => signals = Some(list(flag, value)?),
-            "start" => start = Some(SliceBound::parse(flag, value)?),
-            "end" => end = Some(SliceBound::parse(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
             "max-events" => max_events = whole(flag, value)?,
             _ => return Err(unexpected("slice", flag)),
         }
@@ -296,12 +296,12 @@ fn slice(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 
 /// Keep the original decimal spelling for VCD and the rounded value for RAW.
 #[derive(Debug)]
-pub struct SliceBound {
+pub struct Bound {
     text: String,
     pub real: f64,
 }
 
-impl SliceBound {
+impl Bound {
     fn parse(flag: &str, text: &str) -> Result<Self, Diagnostic> {
         Ok(Self {
             text: text.to_owned(),
@@ -318,37 +318,61 @@ impl SliceBound {
         })
     }
 
-    fn exact_tick(&self) -> Option<u64> {
+    pub fn exact_tick(&self) -> Option<u64> {
         if let Ok(tick) = self.text.parse() {
             return Some(tick);
         }
-
-        // The argument is already a finite decimal. Retain support for whole
-        // ticks written with a decimal point or exponent without rounding.
-        let (mantissa, exponent) = self
-            .text
-            .split_once(['e', 'E'])
-            .unwrap_or((&self.text, "0"));
-        let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
-        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-        let digits = format!("{whole}{fraction}");
-        let significant = digits.trim_start_matches('0');
-        if significant.is_empty() {
-            return Some(0);
-        }
-        if mantissa.starts_with('-') {
-            return None;
-        }
-        let coefficient = significant.trim_end_matches('0');
-        let trailing = i64::try_from(significant.len() - coefficient.len()).ok()?;
-        let fractional = i64::try_from(fraction.len()).ok()?;
-        let zeros = exponent
-            .parse::<i64>()
-            .ok()?
-            .checked_add(trailing - fractional)?;
-        let factor = 10u64.checked_pow(zeros.try_into().ok()?)?;
-        coefficient.parse::<u64>().ok()?.checked_mul(factor)
+        let (digits, exponent) = decimal_parts(&self.text)?;
+        let factor = 10u64.checked_pow(exponent.try_into().ok()?)?;
+        digits.parse::<u64>().ok()?.checked_mul(factor)
     }
+
+    pub fn collapses_with(&self, other: &Self) -> bool {
+        self.real == other.real && decimal_parts(&self.text) != decimal_parts(&other.text)
+    }
+
+    /// Fractional tick queries use floating point. Check that the requested
+    /// decimal survives the conversion, including integers beyond 2^53.
+    pub fn analog_tick(&self, flag: &str) -> Result<f64, Diagnostic> {
+        let requested = decimal_parts(&self.text);
+        let survives = requested.as_ref().is_some_and(|(_, exponent)| {
+            // Round back to the requested decimal places. The smallest f64
+            // is 2^-1074, so 1074 places suffice even for its exact expansion.
+            let places = exponent.saturating_neg().clamp(0, 1074) as usize;
+            let represented = format!("{:.*}", places, self.real);
+            decimal_parts(&represented) == requested
+        });
+        if survives {
+            Ok(self.real)
+        } else {
+            Err(Code::CoordinatePrecision.with(format!(
+                "`--{flag}` tick {} loses precision in an analog query",
+                self.text
+            )))
+        }
+    }
+}
+
+/// A finite decimal as its signed significant digits times a power of ten.
+/// Equivalent spellings (including exponents and signed zero) compare equal.
+fn decimal_parts(text: &str) -> Option<(String, i64)> {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let unsigned = mantissa.trim_start_matches(['+', '-']);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(("0".to_owned(), 0));
+    }
+    let coefficient = significant.trim_end_matches('0');
+    let trailing = i64::try_from(significant.len() - coefficient.len()).ok()?;
+    let fractional = i64::try_from(fraction.len()).ok()?;
+    let exponent = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_add(trailing - fractional)?;
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    Some((format!("{sign}{coefficient}"), exponent))
 }
 
 fn transitions(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
@@ -387,8 +411,8 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
             "threshold" => threshold = Some(finite(flag, value)?),
             "edge" => edge = edge_value(flag, value)?,
             "hysteresis" => hysteresis = non_negative(flag, value)?,
-            "start" => start = Some(finite(flag, value)?),
-            "end" => end = Some(finite(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
             "limit" => limit = whole(flag, value)?,
             _ => return Err(unexpected("crossings", flag)),
         }
@@ -413,8 +437,8 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
-            "start" => start = Some(finite(flag, value)?),
-            "end" => end = Some(finite(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
             "settling-target" => target = Some(finite(flag, value)?),
             "settling-tol" => tolerance = Some(non_negative(flag, value)?),
             _ => return Err(unexpected("measure", flag)),
@@ -520,6 +544,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fractional_analog_bounds_retain_the_requested_decimal_precision() {
+        let bound = |text| Bound::parse("start", text).unwrap();
+        assert_eq!(bound("1.20").analog_tick("start"), Ok(1.2));
+        let exact = bound("1125899906842624.25");
+        assert_eq!(exact.analog_tick("start"), Ok((1u64 << 50) as f64 + 0.25));
+        assert!(!exact.collapses_with(&bound("112589990684262425e-2")));
+        assert!(exact.collapses_with(&bound("1125899906842624.2")));
+        assert!(bound("1e-1000").analog_tick("start").is_err());
+    }
+
+    #[test]
     fn slice_ticks_are_exact_whole_non_negative_counts_that_fit() {
         for (text, tick) in [
             ("0", 0),
@@ -530,10 +565,7 @@ mod tests {
             ("9.007199254740993e15", 9_007_199_254_740_993),
             ("18446744073709551615.0", u64::MAX),
         ] {
-            assert_eq!(
-                SliceBound::parse("start", text).unwrap().tick("start"),
-                Ok(tick)
-            );
+            assert_eq!(Bound::parse("start", text).unwrap().tick("start"), Ok(tick));
         }
         for text in [
             "-1",
@@ -545,7 +577,7 @@ mod tests {
             "18446744073709551616",
         ] {
             assert!(
-                SliceBound::parse("start", text)
+                Bound::parse("start", text)
                     .and_then(|bound| bound.tick("start"))
                     .is_err(),
                 "{text}"

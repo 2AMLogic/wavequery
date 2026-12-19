@@ -1978,6 +1978,131 @@ fn vcd_analog_queries_diagnose_unrepresentable_sample_ticks() {
     }
 }
 
+fn large_real_ramp() -> Scratch {
+    Scratch::write(
+        "large-real-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #9007199254740992 r0 ! #9007199254740994 r2 !",
+    )
+}
+
+#[test]
+fn vcd_analog_windows_diagnose_rounded_bounds() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    for args in [
+        vec!["measure", &path, "--signal", "q"],
+        vec!["crossings", &path, "--signal", "q", "--threshold", "1"],
+    ] {
+        for bound in [
+            "9007199254740993",
+            "9.007199254740993e15",
+            "9007199254740992.5",
+        ] {
+            err(
+                &with(&args, &["--start", bound, "--end", bound]),
+                1,
+                "coordinate_precision",
+            );
+        }
+        err(
+            &with(
+                &args,
+                &["--start", "9007199254740993", "--end", "9007199254740992"],
+            ),
+            1,
+            "invalid_window",
+        );
+    }
+}
+
+#[test]
+fn vcd_crossings_filter_before_rounding_the_timestamp() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    let args = ["crossings", &path, "--signal", "q", "--threshold", "1"];
+    for boundary in ["9007199254740992", "9007199254740994"] {
+        let (_, page) = ok(&with(
+            &args,
+            &["--start", boundary, "--end", boundary, "--limit", "0"],
+        ));
+        assert_eq!(page["truncated"], false);
+        assert_eq!(page["crossings"], json!([]));
+    }
+    err(&args, 1, "coordinate_precision");
+    let (_, page) = ok(&with(
+        &args,
+        &["--threshold", "2", "--start", "9007199254740994"],
+    ));
+    assert_eq!(page["crossings"], json!([9007199254740994u64]));
+
+    // On a falling segment the crossing at tick 2^53 + 3 rounds up to
+    // 2^53 + 4. The window starts there, strictly inside the segment.
+    let falling = Scratch::write(
+        "large-falling.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #9007199254740992 r8 ! #9007199254741000 r0 !",
+    );
+    let (_, page) = ok(&[
+        "crossings",
+        &falling.arg(),
+        "--signal",
+        "q",
+        "--threshold",
+        "5",
+        "--start",
+        "9007199254740996",
+    ]);
+    assert_eq!(page["crossings"], json!([]));
+}
+
+#[test]
+fn vcd_measure_checks_interpolated_settling_times_and_writes_exact_ticks() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    let args = ["measure", &path, "--signal", "q", "--settling-target", "2"];
+    err(
+        &with(&args, &["--settling-tol", "1"]),
+        1,
+        "coordinate_precision",
+    );
+    let (_, page) = ok(&with(&args, &["--settling-tol", "0"]));
+    assert_eq!(page["settling_time"], 9_007_199_254_740_994u64);
+
+    let tick = 999_999_999_999_999_872u64;
+    let file = Scratch::write(
+        "large-exact.vcd",
+        format!("$var real 64 ! q $end $enddefinitions $end #{tick} r2 !"),
+    );
+    let (_, page) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--start",
+        &tick.to_string(),
+    ]);
+    assert_eq!(page["start"], tick);
+    assert_eq!(page["end"], tick);
+}
+
+#[test]
+fn nonnumeric_hash_names_round_trip_from_the_listing() {
+    let raw = include_str!("fixtures/dc_ascii.raw").replace("v(in)", "#sense");
+    let raw = Scratch::write("hash-name.raw", raw);
+    let vcd = Scratch::write(
+        "hash-name.vcd",
+        "$var real 64 ! #+1 $end $enddefinitions $end r1 !",
+    );
+    for (file, index, expected_name) in [(raw, 1, "#sense"), (vcd, 0, "#+1")] {
+        let path = file.arg();
+        let (_, listing) = ok(&["signals", &path]);
+        let name = names(&listing)[index];
+        assert_eq!(name, expected_name);
+        let (_, by_name) = ok(&["measure", &path, "--signal", name]);
+        let (_, by_index) = ok(&["measure", &path, "--signal", &format!("#{index}")]);
+        assert_eq!(by_name, by_index);
+    }
+}
+
 #[test]
 fn slices_preserve_listing_indices_for_duplicate_names() {
     let vcd = Scratch::write(

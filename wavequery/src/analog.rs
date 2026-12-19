@@ -131,6 +131,20 @@ impl<'a> Waveform<'a> {
         target: f64,
         tolerance: f64,
     ) -> Result<Option<f64>, Error> {
+        Ok(self
+            .settling_entry(start, end, target, tolerance)?
+            .map(EventTime::time))
+    }
+
+    /// The same entry as [`Self::settling_time`], retaining its segment for
+    /// callers that need to check the precision of the timestamp.
+    pub fn settling_entry(
+        &self,
+        start: f64,
+        end: f64,
+        target: f64,
+        tolerance: f64,
+    ) -> Result<Option<EventTime>, Error> {
         self.check_window(start, end)?;
         if !target.is_finite() {
             return Err(Error::NonFiniteLevel(target));
@@ -144,7 +158,10 @@ impl<'a> Waveform<'a> {
             if self.in_band(corner, low, high) {
                 if settled.is_none() {
                     settled = Some(match previous {
-                        None => corner.time,
+                        None => EventTime {
+                            rounded: corner.time,
+                            segment: None,
+                        },
                         Some(from) => self.band_entry(from, corner, low, high),
                     });
                 }
@@ -177,12 +194,14 @@ impl<'a> Waveform<'a> {
     /// When the signal, out of band at `from` and in band at the corner
     /// `to`, entered the band. Both corners lie on the segment that ends at
     /// sample `to.next`.
-    fn band_entry(&self, from: f64, to: Corner, low: f64, high: f64) -> f64 {
+    fn band_entry(&self, from: f64, to: Corner, low: f64, high: f64) -> EventTime {
         let next = to.next;
         let (t0, t1) = (self.time[next - 1], self.time[next]);
         let (v0, v1) = (self.value[next - 1], self.value[next]);
         let edge = if v0 > v1 { high } else { low };
-        linear_at(edge, v0, v1, t0, t1).clamp(from, to.time)
+        let mut entry = EventTime::interpolate(t0, t1, v0, v1, edge);
+        entry.rounded = entry.rounded.clamp(from, to.time);
+        entry
     }
 
     /// The window must lie inside the sampled range, start first.
@@ -465,10 +484,81 @@ pub struct CrossingsIter<'a> {
     above: bool,
 }
 
-impl Iterator for CrossingsIter<'_> {
-    type Item = f64;
+/// An analog event time, with the original segment for interpolated events.
+#[derive(Clone, Copy, Debug)]
+pub struct EventTime {
+    rounded: f64,
+    segment: Option<LevelCrossing>,
+}
 
-    fn next(&mut self) -> Option<f64> {
+#[derive(Clone, Copy, Debug)]
+struct LevelCrossing {
+    t0: f64,
+    t1: f64,
+    v0: f64,
+    v1: f64,
+    level: f64,
+}
+
+impl EventTime {
+    fn interpolate(t0: f64, t1: f64, v0: f64, v1: f64, level: f64) -> Self {
+        Self {
+            rounded: linear_at(level, v0, v1, t0, t1),
+            segment: Some(LevelCrossing {
+                t0,
+                t1,
+                v0,
+                v1,
+                level,
+            }),
+        }
+    }
+
+    /// The timestamp rounded to floating point.
+    pub fn time(self) -> f64 {
+        self.rounded
+    }
+
+    /// Orders the event against a finite time on the original segment, before
+    /// rounding its timestamp. An event can round to a tick on either side.
+    pub fn compare_time(self, at: f64) -> Ordering {
+        let Some(LevelCrossing {
+            t0,
+            t1,
+            v0,
+            v1,
+            level,
+        }) = self.segment
+        else {
+            return self.rounded.partial_cmp(&at).expect("finite time");
+        };
+        if at < t0 {
+            return Ordering::Greater;
+        }
+        if at > t1 {
+            return Ordering::Less;
+        }
+        let order = if at == t0 {
+            v0.partial_cmp(&level)
+                .expect("finite samples and crossing level")
+        } else if at == t1 {
+            v1.partial_cmp(&level)
+                .expect("finite samples and crossing level")
+        } else {
+            compare_on_segment(at, (t0, t1, v0, v1), level)
+        };
+        if v0 < v1 {
+            order.reverse()
+        } else {
+            order
+        }
+    }
+}
+
+impl CrossingsIter<'_> {
+    /// Advances the same search as `next`, retaining the crossing's segment
+    /// for comparisons with window boundaries.
+    pub fn next_crossing(&mut self) -> Option<EventTime> {
         let (time, value) = (self.waveform.time, self.waveform.value);
         while let Some(&t1) = time.get(self.next + 1) {
             let i = self.next;
@@ -491,9 +581,17 @@ impl Iterator for CrossingsIter<'_> {
             } else {
                 self.above = false;
             }
-            return Some(linear_at(self.threshold, v0, v1, t0, t1));
+            return Some(EventTime::interpolate(t0, t1, v0, v1, self.threshold));
         }
         None
+    }
+}
+
+impl Iterator for CrossingsIter<'_> {
+    type Item = f64;
+
+    fn next(&mut self) -> Option<f64> {
+        self.next_crossing().map(EventTime::time)
     }
 }
 
