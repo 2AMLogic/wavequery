@@ -1,0 +1,2907 @@
+//! Declarative batch assertions over VCD traces and SPICE rawfile sweeps.
+//!
+//! A [`Manifest`] names the traces to check and an ordered list of named
+//! assertions. [`Manifest::run`] evaluates every assertion on every trace and
+//! returns a [`Report`] that serializes to one deterministic line of JSON, fit
+//! for a CI gate: `pass` is true only when no assertion failed, nothing kept
+//! an assertion from being evaluated, and at least one trace was found.
+//!
+//! # The manifest
+//!
+//! A manifest is JSON. Unknown keys and unknown check kinds are errors, so a
+//! misspelt field never passes unnoticed.
+//!
+//! ```json
+//! {
+//!   "targets": [
+//!     { "source": "files", "paths": ["regression/tt.vcd"] },
+//!     { "source": "directory", "path": "corners", "extensions": ["raw"] }
+//!   ],
+//!   "max_events": 16,
+//!   "max_counterexamples": 16,
+//!   "max_records": 1000,
+//!   "assertions": [
+//!     { "id": "reset_released", "kind": "equals", "signal": "top.rst_n", "expected": "1", "clock": "top.clk", "start": 26 },
+//!     { "id": "bus_known", "kind": "no_x_z", "signal": "top.bus", "start": 15 },
+//!     { "id": "vout_max", "kind": "bounds", "signal": "v(out)", "max": 1.05 },
+//!     { "id": "vout_settles", "kind": "settling", "signal": "v(out)", "target": 1.0, "tolerance": 0.02, "max_settle_time": 5e-6 },
+//!     { "id": "one_rise", "kind": "crossings", "signal": "v(out)", "threshold": 0.5, "edge": "rising", "max_count": 1 },
+//!     { "id": "clk_to_ack", "kind": "delay", "from": "v(in)", "from_threshold": 0.5, "to": "v(out)", "to_threshold": 0.5, "max": 1e-6 },
+//!     { "id": "quiet", "kind": "rms", "signal": "v(out)", "max": 0.6 },
+//!     { "id": "golden", "kind": "diff", "reference": "golden/tran.raw", "signals": ["v(out)"], "abs_tol": 1e-3 }
+//!   ]
+//! }
+//! ```
+//!
+//! - **Targets** are explicit files, or a directory swept non-recursively for
+//!   `*.vcd` and `*.raw` files (`extensions` narrows that). The format of a
+//!   file is read from its content, not its name. Every trace is checked once,
+//!   and a rawfile contributes one trace per plot.
+//! - **Digital checks** (`equals`, `no_x_z`) need a VCD trace. A VCD signal is
+//!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
+//!   a four-state literal; a short literal is extended on the left as in VCD.
+//! - **Analog checks** (`bounds`, `overshoot`, `settling`, `crossings`,
+//!   `delay`, `mean`, `rms`) need a real rawfile plot and measure with
+//!   [`crate::analog`]. `start` and `end` are coordinates on the plot's scale,
+//!   default to the whole sampled range, and must lie inside it.
+//! - **`diff`** compares each trace against a reference file with
+//!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
+//!   reference. `time_tol_fs` applies to VCD traces only.
+//! - `plot` restricts an assertion to one rawfile plot by index, or to every
+//!   plot with that `Plotname:`.
+//!
+//! # The report
+//!
+//! A report counts traces and checks, then lists one record per failure and
+//! per error, ordered by trace path, plot index and assertion order. A failure
+//! carries the violating coordinate, the bound and the measure, and a slice of
+//! the signal's samples around it. Three limits bound the output while the
+//! counts stay exact: `max_events` samples per slice, `max_counterexamples`
+//! per failing check, and `max_records` in the whole report. `truncated` says
+//! what was cut. For the manifest above, a corner whose output peaks too high
+//! reports:
+//!
+//! ```json
+//! {"pass":false,"total_traces":1,"total_assertions":1,"passed":0,"failed":1,"errored":0,"total_records":1,"truncated":false,"records":[
+//!   {"status":"failed","trace_path":"corners/tt.raw","plot_index":0,"assertion":"vout_max","signal":"v(out)",
+//!    "reason":"above_max","at":1.5e-6,"expected":1.05,"actual":1.2,
+//!    "window":{"start":1.4e-6,"end":1.6e-6},
+//!    "samples":[{"at":1.4e-6,"signal":"v(out)","value":1.1},{"at":1.5e-6,"signal":"v(out)","value":1.2}],
+//!    "truncated":false}]}
+//! ```
+//!
+//! An assertion that cannot be evaluated is an `errored` record with a
+//! `message` instead, and it keeps `pass` false as well.
+//!
+//! ```
+//! use wavequery::assert::Manifest;
+//! let manifest: Manifest = r#"{
+//!     "targets": [{"source": "files", "paths": ["regression/tt.vcd"]}],
+//!     "assertions": [{"id": "reset_released", "kind": "equals", "signal": "top.rst_n", "expected": "1", "times": [40]}]
+//! }"#.parse()?;
+//! assert_eq!(manifest.assertions.len(), 1);
+//! assert_eq!(manifest.max_events, 16);
+//! # Ok::<(), wavequery::assert::ManifestError>(())
+//! ```
+
+use crate::analog::{self, Waveform};
+use crate::diff::{
+    self, diff_raw_plots, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions, VcdMismatchKind,
+};
+use crate::model::{self, Declaration, Logic, SignalId, Value};
+use crate::spice_raw::{Plot, RawFile, Signal};
+use crate::vcd::parse_vcd;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// The default [`Manifest::max_events`].
+pub const DEFAULT_MAX_EVENTS: usize = 16;
+/// The default [`Manifest::max_counterexamples`].
+pub const DEFAULT_MAX_COUNTEREXAMPLES: usize = 16;
+/// The default [`Manifest::max_records`].
+pub const DEFAULT_MAX_RECORDS: usize = 1000;
+
+fn default_max_events() -> usize {
+    DEFAULT_MAX_EVENTS
+}
+
+fn default_max_counterexamples() -> usize {
+    DEFAULT_MAX_COUNTEREXAMPLES
+}
+
+fn default_max_records() -> usize {
+    DEFAULT_MAX_RECORDS
+}
+
+/// The traces to check and the assertions to check them with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Where the traces come from. A trace several targets name is checked
+    /// once.
+    pub targets: Vec<Target>,
+    /// The checks in the order a report lists them for each trace.
+    pub assertions: Vec<Assertion>,
+    /// The most samples one counterexample slice retains. At least 1.
+    #[serde(default = "default_max_events")]
+    pub max_events: usize,
+    /// The most counterexamples one failing check retains on one trace. At
+    /// least 1.
+    #[serde(default = "default_max_counterexamples")]
+    pub max_counterexamples: usize,
+    /// The most failure and error records one report retains. At least 1.
+    #[serde(default = "default_max_records")]
+    pub max_records: usize,
+}
+
+/// Where the traces of a manifest come from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Target {
+    /// The listed trace files.
+    Files {
+        /// A path each, relative to the working directory.
+        paths: Vec<PathBuf>,
+    },
+    /// Every trace file directly inside a directory. Subdirectories are not
+    /// entered.
+    Directory {
+        /// The directory, relative to the working directory.
+        path: PathBuf,
+        /// The file extensions to sweep, each without a dot and matched
+        /// without case. Both `vcd` and `raw` when absent.
+        #[serde(default)]
+        extensions: Option<Vec<String>>,
+    },
+}
+
+/// One named check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Assertion {
+    /// What names the check in a report. Unique within a manifest.
+    pub id: String,
+    /// The rawfile plots the check applies to; every plot, and a VCD trace,
+    /// when absent.
+    #[serde(default)]
+    pub plot: Option<PlotSelector>,
+    /// What to check.
+    #[serde(flatten)]
+    pub check: Check,
+}
+
+/// The rawfile plots an [`Assertion`] applies to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PlotSelector {
+    /// The plot at this index, in file order.
+    Index(usize),
+    /// Every plot whose `Plotname:` is this name.
+    Name(String),
+}
+
+/// The direction of an edge or a crossing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    /// A change to `1`, or a crossing upward through the threshold.
+    #[default]
+    Rising,
+    /// A change to `0`, or a crossing downward through the threshold.
+    Falling,
+    /// Both directions, in time order.
+    Either,
+}
+
+/// What one assertion checks. Digital checks need a VCD trace, analog checks
+/// a real rawfile plot, and `diff` reads both.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Check {
+    /// A signal equals `expected` at each sample time: every listed tick, or
+    /// the tick of each edge of a clock inside the window. The value is the
+    /// one in effect after every change at that tick.
+    Equals {
+        /// The signal, by its VCD path.
+        signal: String,
+        /// A four-state literal, such as `0`, `1` or `01xz`.
+        expected: String,
+        /// The ticks to sample at. Exactly one of `times` and `clock`.
+        #[serde(default)]
+        times: Option<Vec<u64>>,
+        /// A one-bit signal whose edges give the sample times. Exactly one of
+        /// `times` and `clock`.
+        #[serde(default)]
+        clock: Option<String>,
+        /// The clock edges to sample at. Rising when absent.
+        #[serde(default)]
+        edge: Option<Edge>,
+        /// The first tick of the window. Zero when absent.
+        #[serde(default)]
+        start: Option<u64>,
+        /// The last tick of the window. The last timestamp when absent.
+        #[serde(default)]
+        end: Option<u64>,
+    },
+    /// A signal holds no `x` or `z` bit, and is never without a value, over
+    /// the closed window.
+    #[serde(rename = "no_x_z")]
+    NoXz {
+        /// The signal, by its VCD path.
+        signal: String,
+        /// The first tick of the window. Zero when absent.
+        #[serde(default)]
+        start: Option<u64>,
+        /// The last tick of the window. The last timestamp when absent.
+        #[serde(default)]
+        end: Option<u64>,
+    },
+    /// A signal stays above `min` and below `max` over the window, its
+    /// interpolated edges included. At least one bound is named.
+    Bounds {
+        /// The rawfile variable, for example `v(out)`.
+        signal: String,
+        /// The least allowed value.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed value.
+        #[serde(default)]
+        max: Option<f64>,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// A signal departs from `target` by no more than `max` beyond the band
+    /// of `± tolerance` around it, on either side, over the window.
+    Overshoot {
+        /// The rawfile variable.
+        signal: String,
+        /// The level the signal settles at.
+        target: f64,
+        /// The half-width of the band around `target` that is in range.
+        #[serde(default)]
+        tolerance: f64,
+        /// The greatest allowed departure beyond the band.
+        max: f64,
+        /// The first coordinate of the window. The first sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// A signal stays within `tolerance` of `target` until the end of the
+    /// window, from a time no later than `max_settle_time` after `start`.
+    Settling {
+        /// The rawfile variable.
+        signal: String,
+        /// The level the signal settles at.
+        target: f64,
+        /// The half-width of the band around `target`.
+        tolerance: f64,
+        /// The latest allowed settling time, measured from `start`.
+        max_settle_time: f64,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// A signal crosses `threshold` a number of times inside the window that
+    /// lies between `min_count` and `max_count`. At least one is named.
+    Crossings {
+        /// The rawfile variable.
+        signal: String,
+        /// The level crossed, interpolated on the segment where it happens.
+        threshold: f64,
+        /// The crossings to count. Both directions when absent.
+        #[serde(default)]
+        edge: Option<Edge>,
+        /// Crossings within this deadband around `threshold` are ignored.
+        #[serde(default)]
+        hysteresis: f64,
+        /// The least allowed number of crossings.
+        #[serde(default)]
+        min_count: Option<usize>,
+        /// The greatest allowed number of crossings.
+        #[serde(default)]
+        max_count: Option<usize>,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// Each crossing of one signal inside the window is followed by a
+    /// crossing of another, inside the window, and the time between lies
+    /// between `min` and `max`. At least one bound is named.
+    Delay {
+        /// The rawfile variable that triggers.
+        from: String,
+        /// The level the trigger crosses.
+        from_threshold: f64,
+        /// The trigger crossings to take. Rising when absent.
+        #[serde(default)]
+        from_edge: Option<Edge>,
+        /// The rawfile variable that answers.
+        to: String,
+        /// The level the response crosses.
+        to_threshold: f64,
+        /// The response crossings to take. Rising when absent.
+        #[serde(default)]
+        to_edge: Option<Edge>,
+        /// The least allowed delay.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed delay.
+        #[serde(default)]
+        max: Option<f64>,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// The time-weighted mean of a signal over the window lies between `min`
+    /// and `max`. At least one bound is named.
+    Mean {
+        /// The rawfile variable.
+        signal: String,
+        /// The least allowed mean.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed mean.
+        #[serde(default)]
+        max: Option<f64>,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// The time-weighted root mean square of a signal over the window lies
+    /// between `min` and `max`. At least one bound is named.
+    Rms {
+        /// The rawfile variable.
+        signal: String,
+        /// The least allowed value.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed value.
+        #[serde(default)]
+        max: Option<f64>,
+        /// The first coordinate of the window, on the plot's scale. The first
+        /// sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+    },
+    /// A trace agrees with a reference file within the tolerances.
+    Diff {
+        /// The reference trace, relative to the working directory.
+        reference: PathBuf,
+        /// The signals to compare: VCD paths, or rawfile variables. Every
+        /// signal, or every variable beyond the scale, when absent.
+        #[serde(default)]
+        signals: Option<Vec<String>>,
+        /// Disagreements of a VCD trace no longer than this are ignored.
+        /// VCD traces only.
+        #[serde(default)]
+        time_tol_fs: Option<u64>,
+        /// The allowed absolute difference of a real value.
+        #[serde(default)]
+        abs_tol: f64,
+        /// The allowed difference relative to the larger of the two values.
+        #[serde(default)]
+        rel_tol: f64,
+    },
+}
+
+impl Check {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Equals { .. } => "equals",
+            Self::NoXz { .. } => "no_x_z",
+            Self::Bounds { .. } => "bounds",
+            Self::Overshoot { .. } => "overshoot",
+            Self::Settling { .. } => "settling",
+            Self::Crossings { .. } => "crossings",
+            Self::Delay { .. } => "delay",
+            Self::Mean { .. } => "mean",
+            Self::Rms { .. } => "rms",
+            Self::Diff { .. } => "diff",
+        }
+    }
+
+    /// The signal and the window an analog check names.
+    fn analog_subject(&self) -> Option<(&str, Option<f64>, Option<f64>)> {
+        let (signal, start, end) = match self {
+            Self::Bounds {
+                signal, start, end, ..
+            }
+            | Self::Overshoot {
+                signal, start, end, ..
+            }
+            | Self::Settling {
+                signal, start, end, ..
+            }
+            | Self::Crossings {
+                signal, start, end, ..
+            }
+            | Self::Mean {
+                signal, start, end, ..
+            }
+            | Self::Rms {
+                signal, start, end, ..
+            }
+            | Self::Delay {
+                from: signal,
+                start,
+                end,
+                ..
+            } => (signal, start, end),
+            Self::Equals { .. } | Self::NoXz { .. } | Self::Diff { .. } => return None,
+        };
+        Some((signal, *start, *end))
+    }
+
+    /// The first signal the check names.
+    fn signal(&self) -> Option<&str> {
+        match self {
+            Self::Equals { signal, .. }
+            | Self::NoXz { signal, .. }
+            | Self::Bounds { signal, .. }
+            | Self::Overshoot { signal, .. }
+            | Self::Settling { signal, .. }
+            | Self::Crossings { signal, .. }
+            | Self::Mean { signal, .. }
+            | Self::Rms { signal, .. } => Some(signal),
+            Self::Delay { from, .. } => Some(from),
+            Self::Diff { .. } => None,
+        }
+    }
+}
+
+/// Why a manifest cannot be used.
+#[derive(Debug)]
+pub enum ManifestError {
+    /// The manifest is not well-formed JSON or does not match the schema.
+    Json(serde_json::Error),
+    /// The manifest matches the schema but a value makes no sense.
+    Invalid(String),
+    /// The manifest file could not be read.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "invalid manifest: {error}"),
+            Self::Invalid(message) => write!(f, "invalid manifest: {message}"),
+            Self::Io(error) => write!(f, "cannot read manifest: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+impl FromStr for Manifest {
+    type Err = ManifestError;
+
+    fn from_str(json: &str) -> Result<Self, Self::Err> {
+        Self::from_json(json)
+    }
+}
+
+fn invalid(message: impl fmt::Display) -> ManifestError {
+    ManifestError::Invalid(message.to_string())
+}
+
+/// Two optional bounds of which at least one is named and which do not cross.
+fn bounds<T: PartialOrd + fmt::Display>(
+    id: &str,
+    low: Option<T>,
+    high: Option<T>,
+    low_name: &str,
+    high_name: &str,
+) -> Result<(), ManifestError> {
+    match (low, high) {
+        (None, None) => Err(invalid(format!(
+            "assertion `{id}` names at least one of `{low_name}` and `{high_name}`"
+        ))),
+        (Some(low), Some(high)) if low > high => Err(invalid(format!(
+            "assertion `{id}`: `{low_name}` {low} is above `{high_name}` {high}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn ordered<T: PartialOrd + fmt::Display>(
+    id: &str,
+    start: Option<T>,
+    end: Option<T>,
+) -> Result<(), ManifestError> {
+    match (start, end) {
+        (Some(start), Some(end)) if start > end => Err(invalid(format!(
+            "assertion `{id}`: `start` {start} is after `end` {end}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn nonnegative(id: &str, name: &str, value: f64) -> Result<(), ManifestError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "assertion `{id}`: `{name}` must be finite and nonnegative, not {value}"
+        )))
+    }
+}
+
+fn finite(id: &str, name: &str, value: f64) -> Result<(), ManifestError> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "assertion `{id}`: `{name}` must be a finite number"
+        )))
+    }
+}
+
+impl Manifest {
+    /// Parses and validates a manifest held in `json`.
+    pub fn from_json(json: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = serde_json::from_str(json).map_err(ManifestError::Json)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Reads, parses and validates the manifest file at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ManifestError> {
+        let text = std::fs::read_to_string(path).map_err(ManifestError::Io)?;
+        Self::from_json(&text)
+    }
+
+    /// Checks what the schema cannot express: that ids are unique, that a
+    /// window starts before it ends, that a check names what it needs and
+    /// that every number can be measured.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.targets.is_empty() {
+            return Err(invalid("a manifest names at least one target"));
+        }
+        if self.assertions.is_empty() {
+            return Err(invalid("a manifest holds at least one assertion"));
+        }
+        for (name, value) in [
+            ("max_events", self.max_events),
+            ("max_counterexamples", self.max_counterexamples),
+            ("max_records", self.max_records),
+        ] {
+            if value == 0 {
+                return Err(invalid(format!("{name} is at least 1")));
+            }
+        }
+        for target in &self.targets {
+            match target {
+                Target::Files { paths } if paths.is_empty() => {
+                    return Err(invalid("a files target lists at least one path"));
+                }
+                Target::Directory {
+                    extensions: Some(extensions),
+                    ..
+                } if extensions.is_empty() => {
+                    return Err(invalid("extensions lists at least one extension"));
+                }
+                _ => {}
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for assertion in &self.assertions {
+            let id = assertion.id.as_str();
+            if id.is_empty() {
+                return Err(invalid("an assertion id is not empty"));
+            }
+            if !ids.insert(id) {
+                return Err(invalid(format!("assertion id `{id}` is declared twice")));
+            }
+            self.validate_check(id, &assertion.check)?;
+        }
+        Ok(())
+    }
+
+    fn validate_check(&self, id: &str, check: &Check) -> Result<(), ManifestError> {
+        match check {
+            Check::Equals {
+                expected,
+                times,
+                clock,
+                start,
+                end,
+                ..
+            } => {
+                if expected.is_empty() || !expected.bytes().all(|b| b"01xXzZ".contains(&b)) {
+                    return Err(invalid(format!(
+                        "assertion `{id}`: `expected` {expected:?} is not a four-state literal of `0`, `1`, `x` and `z` digits"
+                    )));
+                }
+                match (times, clock) {
+                    (Some(times), None) if !times.is_empty() => {}
+                    (None, Some(_)) => {}
+                    (Some(_), None) => {
+                        return Err(invalid(format!(
+                            "assertion `{id}`: `times` lists at least one tick"
+                        )));
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "assertion `{id}`: `equals` names exactly one of `times` and `clock`"
+                        )));
+                    }
+                }
+                ordered(id, *start, *end)
+            }
+            Check::NoXz { start, end, .. } => ordered(id, *start, *end),
+            Check::Bounds {
+                min,
+                max,
+                start,
+                end,
+                ..
+            }
+            | Check::Mean {
+                min,
+                max,
+                start,
+                end,
+                ..
+            }
+            | Check::Rms {
+                min,
+                max,
+                start,
+                end,
+                ..
+            } => {
+                bounds(id, *min, *max, "min", "max")?;
+                if let Some(min) = min {
+                    finite(id, "min", *min)?;
+                }
+                if let Some(max) = max {
+                    finite(id, "max", *max)?;
+                }
+                ordered(id, *start, *end)
+            }
+            Check::Overshoot {
+                target,
+                tolerance,
+                max,
+                start,
+                end,
+                ..
+            } => {
+                finite(id, "target", *target)?;
+                nonnegative(id, "tolerance", *tolerance)?;
+                nonnegative(id, "max", *max)?;
+                ordered(id, *start, *end)
+            }
+            Check::Settling {
+                target,
+                tolerance,
+                max_settle_time,
+                start,
+                end,
+                ..
+            } => {
+                finite(id, "target", *target)?;
+                nonnegative(id, "tolerance", *tolerance)?;
+                nonnegative(id, "max_settle_time", *max_settle_time)?;
+                ordered(id, *start, *end)
+            }
+            Check::Crossings {
+                threshold,
+                hysteresis,
+                min_count,
+                max_count,
+                start,
+                end,
+                ..
+            } => {
+                finite(id, "threshold", *threshold)?;
+                nonnegative(id, "hysteresis", *hysteresis)?;
+                bounds(id, *min_count, *max_count, "min_count", "max_count")?;
+                ordered(id, *start, *end)
+            }
+            Check::Delay {
+                from_threshold,
+                to_threshold,
+                min,
+                max,
+                start,
+                end,
+                ..
+            } => {
+                finite(id, "from_threshold", *from_threshold)?;
+                finite(id, "to_threshold", *to_threshold)?;
+                bounds(id, *min, *max, "min", "max")?;
+                ordered(id, *start, *end)
+            }
+            Check::Diff {
+                abs_tol, rel_tol, ..
+            } => {
+                nonnegative(id, "abs_tol", *abs_tol)?;
+                nonnegative(id, "rel_tol", *rel_tol)
+            }
+        }
+    }
+
+    /// Evaluates every assertion on every trace the targets resolve to.
+    ///
+    /// Nothing makes this fail: a trace that cannot be read, an assertion that
+    /// cannot be evaluated and a manifest that names no trace are all recorded
+    /// in the report and make it fail.
+    pub fn run(&self) -> Report {
+        run(self)
+    }
+}
+
+/// The outcome of one run: exact counts and the records it retained.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Report {
+    /// No record was produced and at least one trace was found.
+    pub pass: bool,
+    /// The traces the targets resolved to, a rawfile counting one per plot.
+    /// A trace that could not be read counts.
+    pub total_traces: usize,
+    /// The checks that ran or were attempted, one per trace and assertion:
+    /// `passed + failed + errored`.
+    pub total_assertions: usize,
+    /// The checks that held.
+    pub passed: usize,
+    /// The checks that found a counterexample.
+    pub failed: usize,
+    /// The checks that could not be evaluated.
+    pub errored: usize,
+    /// Every failure and error the run produced, counted before the record
+    /// limit.
+    pub total_records: usize,
+    /// `total_records` exceeds the number of records retained.
+    pub truncated: bool,
+    /// The retained failures and errors, ordered by trace path, plot index
+    /// and assertion order.
+    pub records: Vec<Record>,
+}
+
+impl Report {
+    /// The report as one line of JSON in a fixed field order.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// One failure or one error, on one trace.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Record {
+    /// An assertion did not hold.
+    Failed(Failure),
+    /// An assertion could not be evaluated, or a trace could not be read.
+    Errored(Fault),
+}
+
+/// One counterexample: the coordinate where an assertion did not hold, what it
+/// expected and what it measured, and a slice of the signal around it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Failure {
+    /// The trace, as its target named it.
+    pub trace_path: String,
+    /// The plot of a rawfile. `None` for a VCD trace.
+    pub plot_index: Option<usize>,
+    /// The id of the assertion.
+    pub assertion: String,
+    /// The signal that did not hold.
+    pub signal: Option<String>,
+    /// What did not hold.
+    pub reason: Violation,
+    /// The coordinate of the counterexample.
+    pub at: Option<Time>,
+    /// The bound or the value the signal was held to.
+    pub expected: Option<Sample>,
+    /// What the signal did.
+    pub actual: Option<Sample>,
+    /// The closed window the slice samples.
+    pub window: Option<Window>,
+    /// The samples of the signal inside the window, at most `max_events`.
+    pub samples: Vec<Event>,
+    /// The window holds samples beyond the slice.
+    pub truncated: bool,
+}
+
+/// Why an assertion could not be evaluated.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Fault {
+    /// The trace, as its target named it. `None` when no trace is involved.
+    pub trace_path: Option<String>,
+    /// The plot of a rawfile.
+    pub plot_index: Option<usize>,
+    /// The id of the assertion. `None` when the trace itself is at fault.
+    pub assertion: Option<String>,
+    /// The signal the fault is about.
+    pub signal: Option<String>,
+    /// What went wrong.
+    pub reason: Problem,
+    /// What went wrong, in full.
+    pub message: String,
+}
+
+/// What did not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Violation {
+    /// A sampled value differs from the expected one.
+    ValueMismatch,
+    /// A signal holds an `x` or `z` bit, or has no value.
+    UnknownState,
+    /// A measure is below its least allowed value.
+    BelowMin,
+    /// A measure is above its greatest allowed value.
+    AboveMax,
+    /// A signal is out of band at the end of the window.
+    NeverSettled,
+    /// A signal settled later than allowed.
+    LateSettle,
+    /// Fewer crossings than allowed.
+    TooFewCrossings,
+    /// More crossings than allowed.
+    TooManyCrossings,
+    /// A trigger crossing has no response crossing in the window.
+    NoResponse,
+    /// A trace departs from its reference.
+    ReferenceMismatch,
+}
+
+/// What went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Problem {
+    /// A file or directory could not be read.
+    CannotRead,
+    /// A trace opens like neither format.
+    UnknownFormat,
+    /// A reader rejects the trace.
+    InvalidTrace,
+    /// No signal or variable has that name.
+    UnknownSignal,
+    /// Several signals have that name.
+    AmbiguousSignal,
+    /// The check does not apply to this signal or trace.
+    Unsupported,
+    /// A measurement needs a real plot, and this plot is complex.
+    ComplexSignal,
+    /// A rawfile has no such plot.
+    UnknownPlot,
+    /// A window does not lie inside what the trace holds.
+    InvalidWindow,
+    /// The samples are not a function of their scale.
+    InvalidWaveform,
+    /// A level or a width cannot be measured.
+    InvalidMeasurement,
+    /// Two traces cannot be compared.
+    DiffError,
+    /// A check found nothing to sample.
+    NoSamples,
+    /// The targets name no trace.
+    NoTraces,
+}
+
+/// A coordinate: a tick of a VCD trace, or a rawfile's scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Time {
+    /// A tick count of a VCD trace.
+    Tick(u64),
+    /// A coordinate on the scale of a rawfile plot.
+    Real(f64),
+}
+
+impl Time {
+    fn real(self) -> f64 {
+        match self {
+            Self::Tick(tick) => tick as f64,
+            Self::Real(at) => at,
+        }
+    }
+}
+
+impl Serialize for Time {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Tick(tick) => serializer.serialize_u64(tick),
+            Self::Real(at) => number(at, serializer),
+        }
+    }
+}
+
+/// A closed window on a trace.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Window {
+    /// The first coordinate of the window.
+    pub start: Time,
+    /// The last coordinate of the window.
+    pub end: Time,
+}
+
+/// A value: a four-state string at the declared width, a real number, a
+/// complex sample, or a count.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sample {
+    /// `0`, `1`, `x` and `z` digits, as [`crate::diff`] spells a VCD value.
+    Logic(String),
+    /// A real sample, or a real measure.
+    Real(f64),
+    /// A complex sample.
+    Complex(f64, f64),
+    /// A number of crossings, or a width.
+    Count(usize),
+}
+
+impl Serialize for Sample {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Logic(text) => serializer.serialize_str(text),
+            Self::Real(value) => number(*value, serializer),
+            Self::Count(count) => serializer.serialize_u64(*count as u64),
+            Self::Complex(re, im) => {
+                let mut parts = serializer.serialize_struct("Complex", 2)?;
+                parts.serialize_field("re", &Finite(*re))?;
+                parts.serialize_field("im", &Finite(*im))?;
+                parts.end()
+            }
+        }
+    }
+}
+
+/// A real number that JSON can always write.
+struct Finite(f64);
+
+impl Serialize for Finite {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        number(self.0, serializer)
+    }
+}
+
+/// A finite number is a JSON number. JSON cannot write anything else, so a
+/// value that is not finite is its name as a string.
+fn number<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if value.is_finite() {
+        serializer.serialize_f64(value)
+    } else if value.is_nan() {
+        serializer.serialize_str("NaN")
+    } else if value > 0.0 {
+        serializer.serialize_str("Infinity")
+    } else {
+        serializer.serialize_str("-Infinity")
+    }
+}
+
+/// One sample of a slice.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Event {
+    /// Where the sample sits.
+    pub at: Time,
+    /// The signal it belongs to.
+    pub signal: String,
+    /// The value of the signal.
+    pub value: Sample,
+}
+
+fn logic_text(value: &Value) -> Sample {
+    match value {
+        Value::Scalar(logic) => Sample::Logic(
+            match logic {
+                Logic::Zero => "0",
+                Logic::One => "1",
+                Logic::X => "x",
+                Logic::Z => "z",
+            }
+            .to_owned(),
+        ),
+        Value::Vector(bits) => Sample::Logic(bits.to_string()),
+        Value::Real(real) => Sample::Real(*real),
+    }
+}
+
+enum Loaded {
+    Vcd(model::Trace),
+    Raw(RawFile),
+}
+
+fn load(path: &Path) -> Result<Loaded, (Problem, String)> {
+    let shown = path.display().to_string();
+    let bytes = std::fs::read(path)
+        .map_err(|err| (Problem::CannotRead, format!("cannot read `{shown}`: {err}")))?;
+    let head = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    let rest = &bytes[head.unwrap_or(0)..];
+    if rest.starts_with(b"Title:") {
+        RawFile::parse(&bytes).map(Loaded::Raw).map_err(|err| {
+            (
+                Problem::InvalidTrace,
+                format!("`{shown}` is not a rawfile: {err}"),
+            )
+        })
+    } else if rest.starts_with(b"$") {
+        parse_vcd(&bytes[..]).map(Loaded::Vcd).map_err(|err| {
+            (
+                Problem::InvalidTrace,
+                format!("`{shown}` is not a VCD: {err}"),
+            )
+        })
+    } else {
+        Err((
+            Problem::UnknownFormat,
+            format!("`{shown}` opens like neither a VCD (`$`) nor a rawfile (`Title:`)"),
+        ))
+    }
+}
+
+fn sweep(dir: &Path, extensions: Option<&[String]>) -> std::io::Result<Vec<PathBuf>> {
+    let default = ["vcd", "raw"].map(str::to_owned);
+    let wanted: Vec<String> = extensions
+        .map(|list| {
+            list.iter()
+                .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_else(|| default.to_vec());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // A link is taken as it is named: reading it says what it is.
+        if !(entry.file_type()?.is_file() || entry.file_type()?.is_symlink()) {
+            continue;
+        }
+        let path = entry.path();
+        let extension = path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+        if extension.is_some_and(|ext| wanted.contains(&ext)) {
+            found.push(path);
+        }
+    }
+    found.sort_by(|a, b| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
+    Ok(found)
+}
+
+#[derive(Default)]
+struct References(BTreeMap<PathBuf, Result<Loaded, (Problem, String)>>);
+
+impl References {
+    fn load(manifest: &Manifest) -> Self {
+        let mut references = BTreeMap::new();
+        for assertion in &manifest.assertions {
+            if let Check::Diff { reference, .. } = &assertion.check {
+                references
+                    .entry(reference.clone())
+                    .or_insert_with(|| load(reference));
+            }
+        }
+        Self(references)
+    }
+
+    fn get(&self, path: &Path) -> Option<&Result<Loaded, (Problem, String)>> {
+        self.0.get(path)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    events: usize,
+    counterexamples: usize,
+}
+
+enum Outcome {
+    Pass,
+    Failed { kept: Vec<Failure>, omitted: usize },
+    Errored(Fault),
+}
+
+/// What a run counts before it is turned into a [`Report`].
+struct State {
+    max_records: usize,
+    total_traces: usize,
+    total_assertions: usize,
+    passed: usize,
+    failed: usize,
+    errored: usize,
+    total_records: usize,
+    records: Vec<Record>,
+}
+
+impl State {
+    fn push(&mut self, record: Record) {
+        self.total_records += 1;
+        if self.records.len() < self.max_records {
+            self.records.push(record);
+        }
+    }
+
+    fn record(&mut self, outcome: Outcome) {
+        self.total_assertions += 1;
+        match outcome {
+            Outcome::Pass => self.passed += 1,
+            Outcome::Failed { kept, omitted } => {
+                self.failed += 1;
+                self.total_records += omitted;
+                for failure in kept {
+                    self.push(Record::Failed(failure));
+                }
+            }
+            Outcome::Errored(fault) => {
+                self.errored += 1;
+                self.push(Record::Errored(fault));
+            }
+        }
+    }
+
+    fn unreadable(&mut self, path: &str, reason: Problem, message: String, assertions: usize) {
+        self.total_traces += 1;
+        self.total_assertions += assertions;
+        self.errored += assertions;
+        self.push(Record::Errored(Fault {
+            trace_path: Some(path.to_owned()),
+            plot_index: None,
+            assertion: None,
+            signal: None,
+            reason,
+            message,
+        }));
+    }
+
+    fn finish(self) -> Report {
+        Report {
+            pass: self.total_records == 0 && self.total_traces > 0,
+            total_traces: self.total_traces,
+            total_assertions: self.total_assertions,
+            passed: self.passed,
+            failed: self.failed,
+            errored: self.errored,
+            total_records: self.total_records,
+            truncated: self.total_records > self.records.len(),
+            records: self.records,
+        }
+    }
+}
+
+fn selected(selector: &PlotSelector, raw: &RawFile) -> Vec<bool> {
+    raw.plots()
+        .iter()
+        .enumerate()
+        .map(|(index, plot)| match selector {
+            PlotSelector::Index(i) => index == *i,
+            PlotSelector::Name(name) => plot.plotname() == name,
+        })
+        .collect()
+}
+
+/// What the targets of a manifest resolved to.
+enum Found {
+    /// A trace file.
+    Trace(PathBuf),
+    /// A directory that could not be swept, and why.
+    Unswept(PathBuf, std::io::Error),
+}
+
+impl Found {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Trace(path) | Self::Unswept(path, _) => path,
+        }
+    }
+}
+
+/// Evaluates a manifest. See [`Manifest::run`].
+fn run(manifest: &Manifest) -> Report {
+    let limits = Limits {
+        events: manifest.max_events,
+        counterexamples: manifest.max_counterexamples,
+    };
+    let mut state = State {
+        max_records: manifest.max_records,
+        total_traces: 0,
+        total_assertions: 0,
+        passed: 0,
+        failed: 0,
+        errored: 0,
+        total_records: 0,
+        records: Vec::new(),
+    };
+    let references = References::load(manifest);
+    let mut paths = Vec::new();
+    let mut unswept = Vec::new();
+    for target in &manifest.targets {
+        match target {
+            Target::Files { paths: listed } => paths.extend(listed.iter().cloned()),
+            Target::Directory { path, extensions } => match sweep(path, extensions.as_deref()) {
+                Ok(found) => paths.extend(found),
+                Err(err) => unswept.push((path.clone(), err)),
+            },
+        }
+    }
+    paths.sort_by(|a, b| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
+    paths.dedup();
+    if paths.is_empty() && unswept.is_empty() {
+        state.push(Record::Errored(Fault {
+            trace_path: None,
+            plot_index: None,
+            assertion: None,
+            signal: None,
+            reason: Problem::NoTraces,
+            message: "the targets name no trace: list trace files, or a directory that holds `.vcd` or `.raw` files directly inside it".to_owned(),
+        }));
+    }
+    // A directory that could not be swept is reported where its path falls.
+    let mut found: Vec<Found> = paths.into_iter().map(Found::Trace).collect();
+    found.extend(
+        unswept
+            .into_iter()
+            .map(|(path, err)| Found::Unswept(path, err)),
+    );
+    found.sort_by(|a, b| {
+        a.path()
+            .as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.path().as_os_str().as_encoded_bytes())
+    });
+    for entry in &found {
+        let path = entry.path();
+        if let Found::Unswept(path, err) = entry {
+            state.push(Record::Errored(Fault {
+                trace_path: Some(path.display().to_string()),
+                plot_index: None,
+                assertion: None,
+                signal: None,
+                reason: Problem::CannotRead,
+                message: format!("cannot read directory `{}`: {err}", path.display()),
+            }));
+            continue;
+        }
+        let name = path.display().to_string();
+        match load(path) {
+            Err((reason, message)) => {
+                state.unreadable(&name, reason, message, manifest.assertions.len())
+            }
+            Ok(Loaded::Vcd(trace)) => {
+                state.total_traces += 1;
+                for assertion in &manifest.assertions {
+                    state.record(evaluate(
+                        assertion,
+                        Unit::Vcd {
+                            path: &name,
+                            trace: &trace,
+                        },
+                        &references,
+                        limits,
+                    ));
+                }
+            }
+            Ok(Loaded::Raw(raw)) => {
+                state.total_traces += raw.plots().len();
+                let selection: Vec<Option<Vec<bool>>> = manifest
+                    .assertions
+                    .iter()
+                    .map(|assertion| assertion.plot.as_ref().map(|s| selected(s, &raw)))
+                    .collect();
+                for (assertion, mask) in manifest.assertions.iter().zip(&selection) {
+                    let none = matches!(mask, Some(mask) if !mask.iter().any(|&on| on));
+                    if let (true, Some(selector)) = (none, &assertion.plot) {
+                        state.record(Outcome::Errored(unknown_plot(
+                            selector,
+                            &assertion.id,
+                            &name,
+                            raw.plots().len(),
+                        )));
+                    }
+                }
+                for (index, plot) in raw.plots().iter().enumerate() {
+                    for (assertion, mask) in manifest.assertions.iter().zip(&selection) {
+                        if matches!(mask, Some(mask) if !mask[index]) {
+                            continue;
+                        }
+                        state.record(evaluate(
+                            assertion,
+                            Unit::Raw {
+                                path: &name,
+                                index,
+                                plot,
+                            },
+                            &references,
+                            limits,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    state.finish()
+}
+
+/// The fault for an assertion whose `plot` selector names no plot of the
+/// rawfile `name`, which holds `plots` plots.
+fn unknown_plot(selector: &PlotSelector, id: &str, name: &str, plots: usize) -> Fault {
+    let named = match selector {
+        PlotSelector::Index(index) => format!("at index {index}"),
+        PlotSelector::Name(name) => format!("named `{name}`"),
+    };
+    Fault {
+        trace_path: Some(name.to_owned()),
+        plot_index: None,
+        assertion: Some(id.to_owned()),
+        signal: None,
+        reason: Problem::UnknownPlot,
+        message: format!(
+            "no plot {named} in `{name}`, which holds {}",
+            plural(plots, "plot")
+        ),
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Unit<'a> {
+    Vcd {
+        path: &'a str,
+        trace: &'a model::Trace,
+    },
+    Raw {
+        path: &'a str,
+        index: usize,
+        plot: &'a Plot,
+    },
+}
+
+impl Unit<'_> {
+    fn frame<'a>(&'a self, assertion: &'a str, limits: Limits) -> Frame<'a> {
+        Frame {
+            path: match self {
+                Self::Vcd { path, .. } | Self::Raw { path, .. } => path,
+            },
+            plot: match self {
+                Self::Vcd { .. } => None,
+                Self::Raw { index, .. } => Some(*index),
+            },
+            assertion,
+            limits,
+        }
+    }
+}
+
+/// Where a check runs: one assertion on one trace.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    path: &'a str,
+    plot: Option<usize>,
+    assertion: &'a str,
+    limits: Limits,
+}
+
+impl Frame<'_> {
+    /// The trace for a message: the plot of a rawfile, or a VCD file.
+    fn place(&self) -> String {
+        match self.plot {
+            Some(index) => format!("plot {index} of `{}`", self.path),
+            None => format!("`{}`", self.path),
+        }
+    }
+
+    fn fault(&self, signal: Option<&str>, reason: Problem, message: impl fmt::Display) -> Fault {
+        Fault {
+            trace_path: Some(self.path.to_owned()),
+            plot_index: self.plot,
+            assertion: Some(self.assertion.to_owned()),
+            signal: signal.map(str::to_owned),
+            reason,
+            message: message.to_string(),
+        }
+    }
+
+    /// A counterexample with only its subject filled in.
+    fn failure(&self, signal: &str, reason: Violation) -> Failure {
+        Failure {
+            trace_path: self.path.to_owned(),
+            plot_index: self.plot,
+            assertion: self.assertion.to_owned(),
+            signal: Some(signal.to_owned()),
+            reason,
+            at: None,
+            expected: None,
+            actual: None,
+            window: None,
+            samples: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn finish(&self, mut failures: Vec<Failure>) -> Outcome {
+        let omitted = failures.len().saturating_sub(self.limits.counterexamples);
+        failures.truncate(self.limits.counterexamples);
+        if failures.is_empty() {
+            Outcome::Pass
+        } else {
+            Outcome::Failed {
+                kept: failures,
+                omitted,
+            }
+        }
+    }
+}
+
+/// A check that reached an evaluator it does not belong to.
+fn misrouted(frame: &Frame) -> Outcome {
+    Outcome::Errored(frame.fault(
+        None,
+        Problem::Unsupported,
+        "the check does not belong to this evaluator",
+    ))
+}
+
+fn evaluate(
+    assertion: &Assertion,
+    unit: Unit<'_>,
+    references: &References,
+    limits: Limits,
+) -> Outcome {
+    let frame = unit.frame(&assertion.id, limits);
+    let check = &assertion.check;
+    let four_state = matches!(check, Check::Equals { .. } | Check::NoXz { .. });
+    match unit {
+        Unit::Vcd { trace, .. } => {
+            if assertion.plot.is_some() {
+                return Outcome::Errored(frame.fault(
+                    None,
+                    Problem::Unsupported,
+                    format!(
+                        "`plot` selects a rawfile plot; `{}` is a VCD trace",
+                        frame.path
+                    ),
+                ));
+            }
+            match check {
+                Check::Diff { .. } => reference_diff(&frame, check, unit, references),
+                Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
+                _ => Outcome::Errored(frame.fault(
+                    check.signal(),
+                    Problem::Unsupported,
+                    format!(
+                        "`{}` is an analog measurement and needs a real rawfile plot; `{}` is a VCD trace",
+                        check.name(),
+                        frame.path
+                    ),
+                )),
+            }
+        }
+        Unit::Raw { plot, .. } => match check {
+            Check::Diff { .. } => reference_diff(&frame, check, unit, references),
+            _ if four_state => Outcome::Errored(frame.fault(
+                check.signal(),
+                Problem::Unsupported,
+                format!(
+                    "`{}` is a four-state check and needs a VCD trace; {} is a rawfile plot",
+                    check.name(),
+                    frame.place()
+                ),
+            )),
+            _ => analog(&frame, plot, check),
+        },
+    }
+}
+
+/// A four-state check on one signal of one VCD trace.
+struct Digital<'a, 'f> {
+    frame: &'a Frame<'f>,
+    trace: &'a model::Trace,
+    signal: &'a str,
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+impl<'a, 'f> Digital<'a, 'f> {
+    fn declaration(&self) -> Result<&Declaration, Fault> {
+        digital_signal(self.frame, self.trace, self.signal)
+    }
+
+    fn window(&self) -> Result<(u64, u64), Fault> {
+        vcd_window(self.frame, self.trace, self.signal, self.start, self.end)
+    }
+
+    fn slice(&self, signal: SignalId, from: u64, to: u64) -> (Vec<Event>, bool) {
+        vcd_slice(
+            self.trace,
+            signal,
+            self.signal,
+            from,
+            to,
+            self.frame.limits.events,
+        )
+    }
+
+    fn equals(
+        &self,
+        expected: &str,
+        times: Option<&[u64]>,
+        clock: Option<&str>,
+        edge: Edge,
+    ) -> Outcome {
+        let declaration = match self.declaration() {
+            Ok(declaration) => declaration,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let Some(expected) = expected_value(expected, declaration.width) else {
+            return Outcome::Errored(self.frame.fault(
+                Some(self.signal),
+                Problem::Unsupported,
+                format!(
+                    "`expected` {expected:?} does not fit `{}`, which is {} wide",
+                    self.signal,
+                    plural(declaration.width, "bit")
+                ),
+            ));
+        };
+        let ticks = match self.sample_ticks(times, clock, edge) {
+            Ok(ticks) => ticks,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let empty: &[model::Transition] = &[];
+        let changes = self.trace.transitions(declaration.signal).unwrap_or(empty);
+        let mut failures = Vec::new();
+        for tick in ticks {
+            let actual = self.trace.value_at(declaration.signal, tick);
+            if actual == Some(&expected) {
+                continue;
+            }
+            let mut failure = self.frame.failure(self.signal, Violation::ValueMismatch);
+            failure.at = Some(Time::Tick(tick));
+            failure.expected = Some(logic_text(&expected));
+            failure.actual = actual.map(logic_text);
+            // The wrong value held from its last change at or before the tick.
+            let since = changes
+                .partition_point(|change| change.time <= tick)
+                .checked_sub(1)
+                .map_or(tick, |index| changes[index].time);
+            failure.window = Some(Window {
+                start: Time::Tick(since),
+                end: Time::Tick(tick),
+            });
+            let (samples, truncated) = self.slice(declaration.signal, since, tick);
+            failure.samples = samples;
+            failure.truncated = truncated;
+            failures.push(failure);
+        }
+        self.frame.finish(failures)
+    }
+
+    /// The ticks to sample at, each inside what the trace holds.
+    fn sample_ticks(
+        &self,
+        times: Option<&[u64]>,
+        clock: Option<&str>,
+        edge: Edge,
+    ) -> Result<Vec<u64>, Fault> {
+        match (times, clock) {
+            (Some(ticks), None) if !ticks.is_empty() => {
+                ticks_within(self.frame, self.trace, self.signal, ticks).map(|ticks| ticks.to_vec())
+            }
+            (None, Some(name)) => {
+                let hand = digital_signal(self.frame, self.trace, name)?;
+                if hand.width != 1 {
+                    return Err(self.frame.fault(
+                        Some(name),
+                        Problem::Unsupported,
+                        format!(
+                            "`{name}` is {} wide; a clock is a one-bit signal",
+                            plural(hand.width, "bit")
+                        ),
+                    ));
+                }
+                let (start, end) = self.window()?;
+                let ticks = edges(self.trace, hand.signal, edge, start, end);
+                if ticks.is_empty() {
+                    return Err(self.frame.fault(
+                        Some(name),
+                        Problem::NoSamples,
+                        format!(
+                            "`{name}` has no {} edge in [{start}, {end}] to sample at",
+                            edge_name(edge)
+                        ),
+                    ));
+                }
+                Ok(ticks)
+            }
+            (Some(_), None) => Err(self.frame.fault(
+                Some(self.signal),
+                Problem::NoSamples,
+                "`times` lists no tick to sample at",
+            )),
+            _ => Err(self.frame.fault(
+                Some(self.signal),
+                Problem::Unsupported,
+                "`equals` names exactly one of `times` and `clock`",
+            )),
+        }
+    }
+
+    fn unknown_states(&self) -> Outcome {
+        let declaration = match self.declaration() {
+            Ok(declaration) => declaration,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let (start, end) = match self.window() {
+            Ok(window) => window,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let signal = declaration.signal;
+        let unknown = |value: Option<&Value>| match value {
+            None => true,
+            Some(Value::Scalar(logic)) => matches!(logic, Logic::X | Logic::Z),
+            Some(Value::Vector(bits)) => {
+                (0..bits.width()).any(|bit| matches!(bits.bit(bit), Some(Logic::X | Logic::Z)))
+            }
+            Some(Value::Real(_)) => false,
+        };
+        let value_at = |tick| self.trace.value_at(signal, tick);
+        let mut runs = Vec::new();
+        let mut open = unknown(value_at(start)).then_some((start, value_at(start)));
+        for change in self
+            .trace
+            .transitions(signal)
+            .into_iter()
+            .flatten()
+            .filter(|change| start < change.time && change.time <= end)
+        {
+            if let Some(run) = open.take() {
+                runs.push((run.0, change.time, run.1));
+            }
+            if unknown(Some(&change.value)) {
+                open = Some((change.time, Some(&change.value)));
+            }
+        }
+        if let Some(run) = open {
+            runs.push((run.0, end, run.1));
+        }
+        let failures = runs
+            .into_iter()
+            .map(|(from, to, value)| {
+                let mut failure = self.frame.failure(self.signal, Violation::UnknownState);
+                failure.at = Some(Time::Tick(from));
+                failure.actual = value.map(logic_text);
+                failure.window = Some(Window {
+                    start: Time::Tick(from),
+                    end: Time::Tick(to),
+                });
+                let (samples, truncated) = self.slice(signal, from, to);
+                failure.samples = samples;
+                failure.truncated = truncated;
+                failure
+            })
+            .collect();
+        self.frame.finish(failures)
+    }
+}
+
+fn four_state_check(frame: &Frame, trace: &model::Trace, check: &Check) -> Outcome {
+    match check {
+        Check::Equals {
+            signal,
+            expected,
+            times,
+            clock,
+            edge,
+            start,
+            end,
+        } => Digital {
+            frame,
+            trace,
+            signal,
+            start: *start,
+            end: *end,
+        }
+        .equals(
+            expected,
+            times.as_deref(),
+            clock.as_deref(),
+            edge.unwrap_or_default(),
+        ),
+        Check::NoXz { signal, start, end } => Digital {
+            frame,
+            trace,
+            signal,
+            start: *start,
+            end: *end,
+        }
+        .unknown_states(),
+        _ => misrouted(frame),
+    }
+}
+
+fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Rising => "rising",
+        Edge::Falling => "falling",
+        Edge::Either => "rising or falling",
+    }
+}
+
+fn ticks_within<'t>(
+    frame: &Frame,
+    trace: &model::Trace,
+    signal: &str,
+    ticks: &'t [u64],
+) -> Result<&'t [u64], Fault> {
+    for &tick in ticks {
+        if tick > trace.end_time {
+            return Err(frame.fault(
+                Some(signal),
+                Problem::InvalidWindow,
+                format!(
+                    "tick {tick} is past the last timestamp {} of `{}`",
+                    trace.end_time, frame.path
+                ),
+            ));
+        }
+    }
+    Ok(ticks)
+}
+
+/// The ticks at which a one-bit signal changes in `edge`, inside the window.
+fn edges(trace: &model::Trace, clock: SignalId, edge: Edge, start: u64, end: u64) -> Vec<u64> {
+    let empty: &[model::Transition] = &[];
+    let changes = trace.transitions(clock).unwrap_or(empty);
+    changes
+        .windows(2)
+        .filter_map(|pair| {
+            let (before, after) = (&pair[0].value, &pair[1].value);
+            let hit = match edge {
+                Edge::Rising => after == &Value::Scalar(Logic::One),
+                Edge::Falling => after == &Value::Scalar(Logic::Zero),
+                Edge::Either => matches!(after, Value::Scalar(Logic::Zero | Logic::One)),
+            };
+            (hit && before != after && start <= pair[1].time && pair[1].time <= end)
+                .then_some(pair[1].time)
+        })
+        .collect()
+}
+
+fn find_declaration<'a>(trace: &'a model::Trace, name: &str) -> Result<&'a Declaration, Problem> {
+    let mut found = None;
+    for declaration in trace.declarations() {
+        if diff::path(trace, declaration) != name {
+            continue;
+        }
+        match found {
+            None => found = Some(declaration),
+            Some(first) if first.signal != declaration.signal => {
+                return Err(Problem::AmbiguousSignal);
+            }
+            Some(_) => {}
+        }
+    }
+    found.ok_or(Problem::UnknownSignal)
+}
+
+fn digital_signal<'a>(
+    frame: &Frame,
+    trace: &'a model::Trace,
+    name: &str,
+) -> Result<&'a Declaration, Fault> {
+    let found = find_declaration(trace, name);
+    let unknown = |reason| {
+        frame.fault(
+            Some(name),
+            reason,
+            match reason {
+                Problem::AmbiguousSignal => {
+                    format!("several VCD signals are named `{name}` in `{}`", frame.path)
+                }
+                _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
+            },
+        )
+    };
+    let declaration = match found {
+        Ok(declaration) => declaration,
+        Err(Problem::UnknownSignal) => return Err(unknown(Problem::UnknownSignal)),
+        Err(_) => return Err(unknown(Problem::AmbiguousSignal)),
+    };
+    if declaration.kind.is_real() {
+        Err(frame.fault(
+            Some(name),
+            Problem::Unsupported,
+            format!("`{name}` is a real variable; a four-state check needs a digital signal"),
+        ))
+    } else {
+        Ok(declaration)
+    }
+}
+
+/// The value a four-state literal stands for on a signal `width` bits wide.
+fn expected_value(literal: &str, width: usize) -> Option<Value> {
+    let digits = literal.as_bytes();
+    if digits.len() == 1 && width == 1 {
+        Logic::parse(digits[0]).map(Value::Scalar)
+    } else if !digits.is_empty() && digits.len() <= width {
+        model::PackedVector::parse(digits, width).map(Value::Vector)
+    } else {
+        None
+    }
+}
+
+fn vcd_window(
+    frame: &Frame,
+    trace: &model::Trace,
+    signal: &str,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> Result<(u64, u64), Fault> {
+    let (start, end) = (start.unwrap_or(0), end.unwrap_or(trace.end_time));
+    if start <= end && end <= trace.end_time {
+        Ok((start, end))
+    } else {
+        Err(frame.fault(
+            Some(signal),
+            Problem::InvalidWindow,
+            format!(
+                "window [{start}, {end}] does not lie inside [0, {}], the ticks `{}` holds",
+                trace.end_time, frame.path
+            ),
+        ))
+    }
+}
+
+fn vcd_slice(
+    trace: &model::Trace,
+    signal: SignalId,
+    name: &str,
+    start: u64,
+    end: u64,
+    max_events: usize,
+) -> (Vec<Event>, bool) {
+    let empty: &[model::Transition] = &[];
+    let changes = trace.transitions(signal).unwrap_or(empty);
+    let first = changes.partition_point(|change| change.time < start);
+    let last = changes.partition_point(|change| change.time <= end);
+    let kept = (last - first).min(max_events);
+    let samples = changes[first..first + kept]
+        .iter()
+        .map(|change| Event {
+            at: Time::Tick(change.time),
+            signal: name.to_owned(),
+            value: logic_text(&change.value),
+        })
+        .collect();
+    (samples, last - first > kept)
+}
+
+/// The samples of a signal inside `[start, end]`, the first `max_events` of
+/// them, and whether the window holds more.
+fn sample_slice(
+    time: &[f64],
+    name: &str,
+    start: f64,
+    end: f64,
+    max_events: usize,
+    value: impl Fn(usize) -> Sample,
+) -> (Vec<Event>, bool) {
+    let first = time.partition_point(|&t| t < start);
+    let last = time.partition_point(|&t| t <= end);
+    let kept = (last - first).min(max_events);
+    let samples = (first..first + kept)
+        .map(|index| Event {
+            at: Time::Real(time[index]),
+            signal: name.to_owned(),
+            value: value(index),
+        })
+        .collect();
+    (samples, last - first > kept)
+}
+
+/// A level crossed in one direction.
+#[derive(Clone, Copy)]
+struct Search {
+    threshold: f64,
+    edge: Edge,
+}
+
+impl From<Edge> for analog::Edge {
+    fn from(edge: Edge) -> Self {
+        match edge {
+            Edge::Rising => Self::Rising,
+            Edge::Falling => Self::Falling,
+            Edge::Either => Self::Either,
+        }
+    }
+}
+
+/// A real variable of a plot, linear between its samples.
+struct Real<'a> {
+    time: &'a [f64],
+    value: &'a [f64],
+    wave: Waveform<'a>,
+    name: String,
+}
+
+impl<'a> Real<'a> {
+    fn load(frame: &Frame, plot: &'a Plot, name: &str) -> Result<Self, Fault> {
+        if plot.is_complex() {
+            return Err(frame.fault(
+                Some(name),
+                Problem::ComplexSignal,
+                format!(
+                    "{} is complex, so `{name}` has no real samples to measure",
+                    frame.place()
+                ),
+            ));
+        }
+        let Some(signal) = plot.signal(name) else {
+            return Err(frame.fault(
+                Some(name),
+                Problem::UnknownSignal,
+                format!("no variable named `{name}` in {}", frame.place()),
+            ));
+        };
+        let (Signal::Real(time), Signal::Real(value)) = (plot.scale(), signal) else {
+            return Err(frame.fault(
+                Some(name),
+                Problem::InvalidWaveform,
+                format!("the samples of `{name}` in {} are not real", frame.place()),
+            ));
+        };
+        let wave = Waveform::new(time, value).map_err(|err| measurement_fault(frame, name, err))?;
+        Ok(Self {
+            time,
+            value,
+            wave,
+            name: name.to_owned(),
+        })
+    }
+
+    /// The window asked for, which must lie inside the sampled range.
+    fn window(&self, frame: &Frame, start: Option<f64>, end: Option<f64>) -> Result<Span, Fault> {
+        let Some(&first) = self.time.first() else {
+            return Err(frame.fault(
+                Some(&self.name),
+                Problem::InvalidWindow,
+                format!("`{}` has no samples in {}", self.name, frame.place()),
+            ));
+        };
+        let last = self.time[self.time.len() - 1];
+        let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
+        if first <= start && start <= end && end <= last {
+            Ok((start, end))
+        } else {
+            Err(frame.fault(
+                Some(&self.name),
+                Problem::InvalidWindow,
+                format!(
+                    "window [{start}, {end}] does not lie inside [{first}, {last}], the sampled range of `{}` in {}",
+                    self.name,
+                    frame.place()
+                ),
+            ))
+        }
+    }
+
+    fn slice(&self, (start, end): Span, max_events: usize) -> (Vec<Event>, bool) {
+        let value = self.value;
+        sample_slice(self.time, &self.name, start, end, max_events, |index| {
+            Sample::Real(value[index])
+        })
+    }
+
+    /// The first coordinate of the window at which the signal equals `level`.
+    fn attains(&self, (start, end): Span, level: f64) -> Option<f64> {
+        std::iter::once(start)
+            .chain(self.time.iter().copied().filter(|&t| start < t && t < end))
+            .chain(std::iter::once(end))
+            .find(|&t| self.wave.value_at(t) == Some(level))
+    }
+
+    /// The part of the window around `at` that shows the samples on both
+    /// sides of it.
+    fn around(&self, at: f64, (start, end): Span) -> Window {
+        let next = self.time.partition_point(|&t| t <= at);
+        let before = self.time[..next].iter().rev().find(|&&t| t < at);
+        Window {
+            start: Time::Real(before.copied().unwrap_or(at).max(start)),
+            end: Time::Real(self.time.get(next).copied().unwrap_or(at).min(end)),
+        }
+    }
+
+    fn crossings(&self, search: &Search, (start, end): Span) -> Result<Vec<f64>, analog::Error> {
+        let found = self
+            .wave
+            .crossings(search.threshold)
+            .edge(search.edge.into())
+            .iter()?;
+        Ok(found.filter(|&t| start <= t && t <= end).collect())
+    }
+}
+
+/// A closed window on the scale of a plot.
+type Span = (f64, f64);
+
+fn measurement_fault(frame: &Frame, name: &str, err: analog::Error) -> Fault {
+    let reason = match err {
+        analog::Error::Window { .. } => Problem::InvalidWindow,
+        analog::Error::NegativeWidth(_) | analog::Error::NonFiniteLevel(_) => {
+            Problem::InvalidMeasurement
+        }
+        analog::Error::LengthMismatch { .. }
+        | analog::Error::NonFiniteSample(_)
+        | analog::Error::NonIncreasingTime(_) => Problem::InvalidWaveform,
+    };
+    frame.fault(Some(name), reason, err)
+}
+
+/// An analog check on one signal of one real plot.
+struct Analog<'a, 'f> {
+    frame: &'a Frame<'f>,
+    plot: &'a Plot,
+    signal: &'a str,
+    start: Option<f64>,
+    end: Option<f64>,
+}
+
+impl<'a, 'f> Analog<'a, 'f> {
+    fn new(
+        frame: &'a Frame<'f>,
+        plot: &'a Plot,
+        signal: &'a str,
+        start: Option<f64>,
+        end: Option<f64>,
+    ) -> Self {
+        Self {
+            frame,
+            plot,
+            signal,
+            start,
+            end,
+        }
+    }
+
+    fn load(&self) -> Result<Real<'_>, Fault> {
+        Real::load(self.frame, self.plot, self.signal)
+    }
+
+    /// The signal, its window and its statistics over the window.
+    fn over(&self) -> Result<(Real<'_>, Span, analog::Stats), Fault> {
+        let real = self.load()?;
+        let span = real.window(self.frame, self.start, self.end)?;
+        let stats = real
+            .wave
+            .stats(span.0, span.1)
+            .map_err(|err| measurement_fault(self.frame, &real.name, err))?;
+        Ok((real, span, stats))
+    }
+
+    /// A counterexample over the whole window, which no one coordinate shows.
+    fn whole(
+        &self,
+        real: &Real<'_>,
+        (start, end): Span,
+        reason: Violation,
+        expected: Option<f64>,
+        actual: f64,
+    ) -> Failure {
+        let mut failure = self.frame.failure(&real.name, reason);
+        failure.expected = expected.map(Sample::Real);
+        failure.actual = Some(Sample::Real(actual));
+        failure.window = Some(Window {
+            start: Time::Real(start),
+            end: Time::Real(end),
+        });
+        let (samples, truncated) = real.slice((start, end), self.frame.limits.events);
+        failure.samples = samples;
+        failure.truncated = truncated;
+        failure
+    }
+
+    /// A counterexample at one coordinate, shown with the samples around it.
+    fn zoom(
+        &self,
+        real: &Real<'_>,
+        span: Span,
+        at: Option<f64>,
+        reason: Violation,
+        expected: f64,
+        actual: f64,
+    ) -> Failure {
+        let mut failure = self.frame.failure(&real.name, reason);
+        failure.expected = Some(Sample::Real(expected));
+        failure.actual = Some(Sample::Real(actual));
+        if let Some(at) = at {
+            failure.at = Some(Time::Real(at));
+            let window = real.around(at, span);
+            let (samples, truncated) = real.slice(
+                (window.start.real(), window.end.real()),
+                self.frame.limits.events,
+            );
+            failure.window = Some(window);
+            failure.samples = samples;
+            failure.truncated = truncated;
+        }
+        failure
+    }
+
+    fn statistic(&self, statistic: Statistic, min: Option<f64>, max: Option<f64>) -> Outcome {
+        let (real, span, stats) = match self.over() {
+            Ok(measured) => measured,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        // The bound that `measure` violates, if any: `low` asks for below it.
+        let violated = |measure: f64, bound: Option<f64>, low: bool| {
+            bound.filter(|&bound| {
+                if low {
+                    measure < bound
+                } else {
+                    measure > bound
+                }
+            })
+        };
+        let mut failures: Vec<(Option<f64>, Failure)> = Vec::new();
+        match statistic {
+            Statistic::Bounds => {
+                if let Some(bound) = violated(stats.min, min, true) {
+                    let at = real.attains(span, stats.min);
+                    failures.push((
+                        at,
+                        self.zoom(&real, span, at, Violation::BelowMin, bound, stats.min),
+                    ));
+                }
+                if let Some(bound) = violated(stats.max, max, false) {
+                    let at = real.attains(span, stats.max);
+                    failures.push((
+                        at,
+                        self.zoom(&real, span, at, Violation::AboveMax, bound, stats.max),
+                    ));
+                }
+            }
+            Statistic::Mean | Statistic::Rms => {
+                let measure = match statistic {
+                    Statistic::Mean => stats.mean,
+                    _ => stats.rms,
+                };
+                if let Some(bound) = violated(measure, min, true) {
+                    failures.push((
+                        None,
+                        self.whole(&real, span, Violation::BelowMin, Some(bound), measure),
+                    ));
+                }
+                if let Some(bound) = violated(measure, max, false) {
+                    failures.push((
+                        None,
+                        self.whole(&real, span, Violation::AboveMax, Some(bound), measure),
+                    ));
+                }
+            }
+        }
+        failures.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.frame
+            .finish(failures.into_iter().map(|(_, failure)| failure).collect())
+    }
+
+    fn overshoot(&self, target: f64, tolerance: f64, max: f64) -> Outcome {
+        let (real, span, stats) = match self.over() {
+            Ok(measured) => measured,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let above = stats.max - (target + tolerance);
+        let below = (target - tolerance) - stats.min;
+        let (excursion, level) = if above >= below {
+            (above, stats.max)
+        } else {
+            (below, stats.min)
+        };
+        if excursion <= max {
+            return Outcome::Pass;
+        }
+        let at = real.attains(span, level);
+        let failure = self.zoom(&real, span, at, Violation::AboveMax, max, excursion);
+        self.frame.finish(vec![failure])
+    }
+
+    fn settling(&self, target: f64, tolerance: f64, max_settle_time: f64) -> Outcome {
+        let (real, span, _) = match self.over() {
+            Ok(measured) => measured,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let settled = real
+            .wave
+            .settling_time(span.0, span.1, target, tolerance)
+            .map_err(|err| measurement_fault(self.frame, &real.name, err));
+        match settled {
+            Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
+            Ok(Some(at)) => {
+                let mut failure = self.frame.failure(&real.name, Violation::LateSettle);
+                failure.at = Some(Time::Real(at));
+                failure.expected = Some(Sample::Real(max_settle_time));
+                failure.actual = Some(Sample::Real(at - span.0));
+                failure.window = Some(Window {
+                    start: Time::Real(span.0),
+                    end: Time::Real(at),
+                });
+                let (samples, truncated) = real.slice((span.0, at), self.frame.limits.events);
+                failure.samples = samples;
+                failure.truncated = truncated;
+                self.frame.finish(vec![failure])
+            }
+            Ok(None) => {
+                let at_end = real.wave.value_at(span.1).unwrap_or(f64::NAN);
+                let failure = self.whole(&real, span, Violation::NeverSettled, None, at_end);
+                self.frame.finish(vec![failure])
+            }
+            Err(fault) => Outcome::Errored(fault),
+        }
+    }
+
+    fn crossing_count(
+        &self,
+        search: Search,
+        hysteresis: f64,
+        min_count: Option<usize>,
+        max_count: Option<usize>,
+    ) -> Outcome {
+        let real = match self.load() {
+            Ok(real) => real,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let span = match real.window(self.frame, self.start, self.end) {
+            Ok(span) => span,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let hits = match real
+            .wave
+            .crossings(search.threshold)
+            .edge(search.edge.into())
+            .hysteresis(hysteresis)
+            .iter()
+        {
+            Ok(found) => found
+                .filter(|&t| span.0 <= t && t <= span.1)
+                .collect::<Vec<_>>(),
+            Err(err) => return Outcome::Errored(measurement_fault(self.frame, &real.name, err)),
+        };
+        let count = hits.len();
+        let counted = |reason: Violation, bound: usize| {
+            let mut failure = self.frame.failure(&real.name, reason);
+            failure.expected = Some(Sample::Count(bound));
+            failure.actual = Some(Sample::Count(count));
+            failure.window = Some(Window {
+                start: Time::Real(span.0),
+                end: Time::Real(span.1),
+            });
+            let (samples, truncated) = real.slice(span, self.frame.limits.events);
+            failure.samples = samples;
+            failure.truncated = truncated;
+            failure
+        };
+        let mut failures = Vec::new();
+        if let Some(min) = min_count.filter(|&min| count < min) {
+            failures.push(counted(Violation::TooFewCrossings, min));
+        }
+        if let Some(max) = max_count.filter(|&max| count > max) {
+            // The first crossing beyond the bound.
+            let mut failure = counted(Violation::TooManyCrossings, max);
+            failure.at = Some(Time::Real(hits[max]));
+            failures.push(failure);
+        }
+        self.frame.finish(failures)
+    }
+
+    fn delay(
+        &self,
+        from: Search,
+        to: (&str, Search),
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> Outcome {
+        let trigger = match self.load() {
+            Ok(real) => real,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let response = match Real::load(self.frame, self.plot, to.0) {
+            Ok(real) => real,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let span = match trigger.window(self.frame, self.start, self.end) {
+            Ok(span) => span,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let found = |real: &Real<'_>, search: &Search| {
+            real.crossings(search, span)
+                .map_err(|err| measurement_fault(self.frame, &real.name, err))
+        };
+        let triggers = match found(&trigger, &from) {
+            Ok(found) => found,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let responses = match found(&response, &to.1) {
+            Ok(found) => found,
+            Err(fault) => return Outcome::Errored(fault),
+        };
+        let mut failures = Vec::new();
+        let mut next = 0;
+        for &start in &triggers {
+            // The first response at or after the trigger that no earlier
+            // trigger has taken.
+            let found = responses[next..]
+                .iter()
+                .position(|&t| t >= start)
+                .map(|index| next + index);
+            let Some(index) = found else {
+                failures.push(self.unanswered(&trigger, start));
+                continue;
+            };
+            next = index + 1;
+            let end = responses[index];
+            let measured = end - start;
+            let violated = |bound: Option<f64>, low: bool| {
+                bound.filter(|&bound| {
+                    if low {
+                        measured < bound
+                    } else {
+                        measured > bound
+                    }
+                })
+            };
+            for (bound, reason) in [
+                (violated(min, true), Violation::BelowMin),
+                (violated(max, false), Violation::AboveMax),
+            ] {
+                let Some(bound) = bound else {
+                    continue;
+                };
+                let mut failure = self.frame.failure(&trigger.name, reason);
+                failure.at = Some(Time::Real(start));
+                failure.expected = Some(Sample::Real(bound));
+                failure.actual = Some(Sample::Real(measured));
+                failure.window = Some(Window {
+                    start: Time::Real(start),
+                    end: Time::Real(end),
+                });
+                let (samples, truncated) =
+                    pair_slice(&trigger, &response, (start, end), self.frame.limits.events);
+                failure.samples = samples;
+                failure.truncated = truncated;
+                failures.push(failure);
+            }
+        }
+        self.frame.finish(failures)
+    }
+
+    /// A trigger crossing that no response crossing follows inside the window.
+    fn unanswered(&self, trigger: &Real<'_>, at: f64) -> Failure {
+        let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
+        failure.at = Some(Time::Real(at));
+        failure.window = Some(Window {
+            start: Time::Real(at),
+            end: Time::Real(at),
+        });
+        let (samples, truncated) = trigger.slice((at, at), self.frame.limits.events);
+        failure.samples = samples;
+        failure.truncated = truncated;
+        failure
+    }
+}
+
+/// The samples of two signals inside a window, in time order, the first
+/// signal first where two share a coordinate.
+fn pair_slice(
+    first: &Real<'_>,
+    second: &Real<'_>,
+    span: Span,
+    max_events: usize,
+) -> (Vec<Event>, bool) {
+    let (mut events, mut more) = first.slice(span, max_events + 1);
+    let (other, other_more) = second.slice(span, max_events + 1);
+    events.extend(other);
+    more |= other_more;
+    events.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
+    let truncated = more || events.len() > max_events;
+    events.truncate(max_events);
+    (events, truncated)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Statistic {
+    Bounds,
+    Mean,
+    Rms,
+}
+
+fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
+    let Some((signal, start, end)) = check.analog_subject() else {
+        return misrouted(frame);
+    };
+    let analog = Analog::new(frame, plot, signal, start, end);
+    let rising = |edge: &Option<Edge>| edge.unwrap_or_default();
+    let either = |edge: &Option<Edge>| edge.unwrap_or(Edge::Either);
+    match check {
+        Check::Bounds { min, max, .. } => analog.statistic(Statistic::Bounds, *min, *max),
+        Check::Mean { min, max, .. } => analog.statistic(Statistic::Mean, *min, *max),
+        Check::Rms { min, max, .. } => analog.statistic(Statistic::Rms, *min, *max),
+        Check::Overshoot {
+            target,
+            tolerance,
+            max,
+            ..
+        } => analog.overshoot(*target, *tolerance, *max),
+        Check::Settling {
+            target,
+            tolerance,
+            max_settle_time,
+            ..
+        } => analog.settling(*target, *tolerance, *max_settle_time),
+        Check::Crossings {
+            threshold,
+            edge,
+            hysteresis,
+            min_count,
+            max_count,
+            ..
+        } => analog.crossing_count(
+            Search {
+                threshold: *threshold,
+                edge: either(edge),
+            },
+            *hysteresis,
+            *min_count,
+            *max_count,
+        ),
+        Check::Delay {
+            from_threshold,
+            from_edge,
+            to,
+            to_threshold,
+            to_edge,
+            min,
+            max,
+            ..
+        } => analog.delay(
+            Search {
+                threshold: *from_threshold,
+                edge: rising(from_edge),
+            },
+            (
+                to,
+                Search {
+                    threshold: *to_threshold,
+                    edge: rising(to_edge),
+                },
+            ),
+            *min,
+            *max,
+        ),
+        _ => misrouted(frame),
+    }
+}
+
+/// A reference file and the tolerances a trace is held to.
+struct Diff<'a> {
+    reference: &'a Path,
+    signals: Option<&'a [String]>,
+    time_tol_fs: Option<u64>,
+    abs_tol: f64,
+    rel_tol: f64,
+}
+
+impl<'a> Diff<'a> {
+    fn of(check: &'a Check) -> Option<Self> {
+        let Check::Diff {
+            reference,
+            signals,
+            time_tol_fs,
+            abs_tol,
+            rel_tol,
+        } = check
+        else {
+            return None;
+        };
+        Some(Self {
+            reference,
+            signals: signals.as_deref(),
+            time_tol_fs: *time_tol_fs,
+            abs_tol: *abs_tol,
+            rel_tol: *rel_tol,
+        })
+    }
+}
+
+fn reference_diff(
+    frame: &Frame,
+    check: &Check,
+    unit: Unit<'_>,
+    references: &References,
+) -> Outcome {
+    let Some(diff) = Diff::of(check) else {
+        return misrouted(frame);
+    };
+    let reference = match references.get(diff.reference) {
+        Some(Ok(reference)) => reference,
+        Some(Err((reason, message))) => {
+            return Outcome::Errored(frame.fault(None, *reason, message))
+        }
+        None => {
+            return Outcome::Errored(frame.fault(
+                None,
+                Problem::CannotRead,
+                format!("cannot read the reference `{}`", diff.reference.display()),
+            ));
+        }
+    };
+    let kind = |unit: &Unit<'_>| match unit {
+        Unit::Vcd { .. } => "VCD trace",
+        Unit::Raw { .. } => "rawfile plot",
+    };
+    match (reference, unit) {
+        (Loaded::Vcd(reference), Unit::Vcd { trace, .. }) => {
+            diff_vcd_traces(frame, &diff, reference, trace)
+        }
+        (Loaded::Raw(reference), Unit::Raw { index, plot, .. }) => {
+            diff_raw(frame, &diff, reference, index, plot)
+        }
+        (reference, _) => Outcome::Errored(frame.fault(
+            None,
+            Problem::Unsupported,
+            format!(
+                "the reference `{}` is a {}, and {} is a {}",
+                diff.reference.display(),
+                match reference {
+                    Loaded::Vcd(_) => "VCD trace",
+                    Loaded::Raw(_) => "rawfile",
+                },
+                frame.place(),
+                kind(&unit)
+            ),
+        )),
+    }
+}
+
+fn diff_vcd_traces(
+    frame: &Frame,
+    diff: &Diff,
+    reference: &model::Trace,
+    candidate: &model::Trace,
+) -> Outcome {
+    let options = VcdDiffOptions {
+        time_tol_fs: diff.time_tol_fs.unwrap_or(0),
+        real_abs_tol: diff.abs_tol,
+        real_rel_tol: diff.rel_tol,
+        max_mismatches: frame.limits.counterexamples,
+        signals: diff.signals.map(|signals| signals.to_vec()),
+    };
+    let report = match diff_vcd(reference, candidate, &options) {
+        Ok(report) => report,
+        Err(err) => return Outcome::Errored(diff_fault(frame, err)),
+    };
+    let failures = report
+        .mismatches
+        .iter()
+        .map(|mismatch| {
+            let mut failure = frame.failure(&mismatch.signal, Violation::ReferenceMismatch);
+            if let VcdMismatchKind::Width { expected, actual } = mismatch.kind {
+                failure.expected = Some(Sample::Count(expected));
+                failure.actual = Some(Sample::Count(actual));
+            }
+            if let Some(interval) = mismatch.window {
+                // A mismatch window is in femtoseconds; slices are in ticks.
+                let ticks = |trace: &model::Trace| {
+                    u64::try_from(interval.start / tick(trace)).unwrap_or(u64::MAX)
+                };
+                let (start, end) = (
+                    ticks(candidate),
+                    u64::try_from(interval.end / tick(candidate)).unwrap_or(u64::MAX),
+                );
+                failure.at = Some(Time::Tick(start));
+                failure.window = Some(Window {
+                    start: Time::Tick(start),
+                    end: Time::Tick(end),
+                });
+                let reference_start = ticks(reference);
+                let value = |trace: &model::Trace, at| {
+                    find_declaration(trace, &mismatch.signal)
+                        .ok()
+                        .and_then(|declaration| trace.value_at(declaration.signal, at))
+                        .map(logic_text)
+                };
+                failure.expected = value(reference, reference_start).or(failure.expected);
+                failure.actual = value(candidate, start);
+                if let Ok(declaration) = find_declaration(candidate, &mismatch.signal) {
+                    let (samples, truncated) = vcd_slice(
+                        candidate,
+                        declaration.signal,
+                        &mismatch.signal,
+                        start,
+                        end,
+                        frame.limits.events,
+                    );
+                    failure.samples = samples;
+                    failure.truncated = truncated;
+                }
+            }
+            failure
+        })
+        .collect();
+    frame.finish(failures)
+}
+
+/// One tick of a VCD trace, in femtoseconds.
+fn tick(trace: &model::Trace) -> u128 {
+    diff::tick_fs(trace).unwrap_or(1)
+}
+
+fn diff_raw(frame: &Frame, diff: &Diff, reference: &RawFile, index: usize, plot: &Plot) -> Outcome {
+    if diff.time_tol_fs.is_some() {
+        return Outcome::Errored(frame.fault(
+            None,
+            Problem::Unsupported,
+            format!(
+                "`time_tol_fs` applies to VCD traces; {} is compared on its shared scale",
+                frame.place()
+            ),
+        ));
+    }
+    let Some(reference_plot) = reference.plot(index) else {
+        return Outcome::Errored(frame.fault(
+            None,
+            Problem::UnknownPlot,
+            format!(
+                "the reference `{}` holds {}, so none pairs with {}",
+                diff.reference.display(),
+                plural(reference.plots().len(), "plot"),
+                frame.place()
+            ),
+        ));
+    };
+    let every = || {
+        plot.variables()
+            .iter()
+            .skip(1)
+            .map(|variable| variable.name())
+    };
+    let names: Vec<&str> = match diff.signals {
+        Some(signals) => signals.iter().map(String::as_str).collect(),
+        None => every().collect(),
+    };
+    if names.is_empty() {
+        return Outcome::Errored(frame.fault(
+            None,
+            Problem::Unsupported,
+            format!(
+                "{} holds no variable beyond its scale to compare",
+                frame.place()
+            ),
+        ));
+    }
+    let options = AnalogDiffOptions {
+        abs_tol: diff.abs_tol,
+        rel_tol: diff.rel_tol,
+        start: None,
+        end: None,
+        max_mismatches: frame.limits.counterexamples,
+    };
+    let mut failures = Vec::new();
+    for name in names {
+        let report = match diff_raw_plots(reference_plot, plot, name, &options) {
+            Ok(report) => report,
+            Err(err) => return Outcome::Errored(diff_fault(frame, err)),
+        };
+        let (reference_wave, candidate_wave) =
+            (real_wave(reference_plot, name), real_wave(plot, name));
+        for interval in &report.mismatches {
+            let mut failure = frame.failure(name, Violation::ReferenceMismatch);
+            failure.at = Some(Time::Real(interval.start));
+            failure.window = Some(Window {
+                start: Time::Real(interval.start),
+                end: Time::Real(interval.end),
+            });
+            if let (Some(reference), Some(candidate)) = (&reference_wave, &candidate_wave) {
+                failure.expected = reference.value_at(interval.start).map(Sample::Real);
+                failure.actual = candidate.value_at(interval.start).map(Sample::Real);
+            }
+            let (samples, truncated) = raw_slice(
+                plot,
+                name,
+                (interval.start, interval.end),
+                frame.limits.events,
+            );
+            failure.samples = samples;
+            failure.truncated = truncated;
+            failures.push(failure);
+        }
+    }
+    frame.finish(failures)
+}
+
+/// The real variable `name` of a real plot, for reading the value it holds at
+/// a coordinate. `None` for a complex plot.
+fn real_wave<'p>(plot: &'p Plot, name: &str) -> Option<Waveform<'p>> {
+    match (plot.scale(), plot.signal(name)) {
+        (Signal::Real(time), Some(Signal::Real(value))) => Waveform::new(time, value).ok(),
+        _ => None,
+    }
+}
+
+/// The samples of a real or complex rawfile variable inside a window, on the
+/// real part of the plot's scale.
+fn raw_slice(plot: &Plot, name: &str, span: Span, max_events: usize) -> (Vec<Event>, bool) {
+    let Some(signal) = plot.signal(name) else {
+        return (Vec::new(), false);
+    };
+    match (plot.scale(), signal) {
+        (Signal::Real(time), Signal::Real(value)) => {
+            sample_slice(time, name, span.0, span.1, max_events, |index| {
+                Sample::Real(value[index])
+            })
+        }
+        (Signal::Complex(frequency), Signal::Complex(value)) => {
+            let time: Vec<f64> = frequency.iter().map(|sample| sample.re).collect();
+            sample_slice(&time, name, span.0, span.1, max_events, |index| {
+                Sample::Complex(value[index].re, value[index].im)
+            })
+        }
+        _ => (Vec::new(), false),
+    }
+}
+
+fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
+    let (signal, reason) = match &err {
+        DiffError::UnknownSignal(name) => (Some(name.clone()), Problem::UnknownSignal),
+        DiffError::AmbiguousSignal(name) => (Some(name.clone()), Problem::AmbiguousSignal),
+        DiffError::MissingTimescale => (None, Problem::Unsupported),
+        DiffError::InvalidTolerance => (None, Problem::InvalidMeasurement),
+        DiffError::InvalidSamples(_) => (None, Problem::InvalidWaveform),
+        DiffError::NoOverlap | DiffError::KindMismatch | DiffError::InvalidWindow => {
+            (None, Problem::DiffError)
+        }
+    };
+    frame.fault(signal.as_deref(), reason, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_json_cannot_write_is_its_name() {
+        assert_eq!(
+            serde_json::to_string(&Finite(f64::NAN)).unwrap(),
+            r#""NaN""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Finite(f64::INFINITY)).unwrap(),
+            r#""Infinity""#
+        );
+        assert_eq!(
+            serde_json::to_string(&Finite(f64::NEG_INFINITY)).unwrap(),
+            r#""-Infinity""#
+        );
+        assert_eq!(serde_json::to_string(&Finite(-0.5)).unwrap(), "-0.5");
+        assert_eq!(
+            serde_json::to_string(&Sample::Complex(f64::INFINITY, 0.0)).unwrap(),
+            r#"{"re":"Infinity","im":0.0}"#
+        );
+    }
+
+    #[test]
+    fn a_short_literal_stands_for_the_extended_value() {
+        let short = expected_value("1xz", 8).unwrap();
+        assert_eq!(short, expected_value("000001xz", 8).unwrap());
+        assert_eq!(logic_text(&short), Sample::Logic("000001xz".into()));
+        let unknown = expected_value("x1xz", 8).unwrap();
+        assert_eq!(logic_text(&unknown), Sample::Logic("xxxxx1xz".into()));
+        assert_eq!(
+            logic_text(&expected_value("1", 1).unwrap()),
+            Sample::Logic("1".into())
+        );
+        for (literal, width) in [("01", 1), ("01010", 4), ("", 4)] {
+            assert_eq!(expected_value(literal, width), None, "{literal:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_shows_the_sample_either_side_of_a_violation() {
+        let time = [0.0, 1.0, 3.0, 4.0];
+        let value = [0.0, 5.0, -5.0, 0.0];
+        let real = Real {
+            time: &time,
+            value: &value,
+            wave: Waveform::new(&time, &value).unwrap(),
+            name: "v(out)".to_owned(),
+        };
+        let span = (0.0, 4.0);
+        assert_eq!(real.attains(span, 5.0), Some(1.0));
+        assert_eq!(real.attains(span, -5.0), Some(3.0));
+        assert_eq!(
+            real.around(1.0, span),
+            Window {
+                start: Time::Real(0.0),
+                end: Time::Real(3.0)
+            }
+        );
+        assert_eq!(
+            real.around(4.0, span),
+            Window {
+                start: Time::Real(3.0),
+                end: Time::Real(4.0)
+            }
+        );
+        let clipped = (1.5, 3.5);
+        assert_eq!(real.attains(clipped, 2.5), Some(1.5));
+        assert_eq!(
+            real.around(1.5, clipped),
+            Window {
+                start: Time::Real(1.5),
+                end: Time::Real(3.0)
+            }
+        );
+    }
+
+    #[test]
+    fn extensions_match_without_case_or_dot_and_subdirectories_are_left_alone() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wavequery-assert-sweep-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("d.raw")).unwrap();
+        for name in ["B.RAW", "a.raw", "c.txt"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let found = sweep(&dir, Some(&[".RaW".to_owned()])).unwrap();
+        let names: Vec<_> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Upper case sorts before lower case in byte order.
+        assert_eq!(names, ["B.RAW", "a.raw"]);
+    }
+}

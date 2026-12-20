@@ -65,7 +65,7 @@ pub struct VcdDiff {
     pub truncated: bool,
 }
 
-fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
+pub(crate) fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
     let scale = trace.timescale.ok_or(DiffError::MissingTimescale)?;
     let unit = match scale.unit {
         TimeUnit::S => 1_000_000_000_000_000,
@@ -78,7 +78,7 @@ fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
     Ok(u128::from(scale.magnitude) * unit)
 }
 
-fn path(trace: &Trace, decl: &Declaration) -> String {
+pub(crate) fn path(trace: &Trace, decl: &Declaration) -> String {
     let mut names = vec![decl.reference.as_str()];
     let mut parent = decl.scope;
     while let Some(index) = parent {

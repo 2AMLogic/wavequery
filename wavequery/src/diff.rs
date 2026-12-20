@@ -23,6 +23,7 @@ mod vcd;
 
 pub use sampled::{diff_raw_plots, diff_waveforms, AnalogDiffOptions, WaveformDiff};
 pub use vcd::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
+pub(crate) use vcd::{path, tick_fs};
 
 use crate::{analog, spice_raw::Complex};
 use std::fmt;
