@@ -871,7 +871,8 @@ pub struct Failure {
     pub actual: Option<Sample>,
     /// The closed window the slice samples.
     pub window: Option<Window>,
-    /// Waveform samples inside the window, at most `max_events`. Analog
+    /// Waveform samples inside the window, at most `max_events`. An `equals` or
+    /// `no_x_z` slice includes a value held at its start. Analog
     /// measurements may include interpolated values at the reported events.
     /// Those event values take priority over surrounding samples.
     pub samples: Vec<Event>,
@@ -1190,6 +1191,15 @@ struct State {
 }
 
 impl State {
+    fn limits(&self, manifest: &Manifest) -> Limits {
+        Limits {
+            events: manifest.max_events,
+            counterexamples: manifest
+                .max_counterexamples
+                .min(self.max_records - self.records.len()),
+        }
+    }
+
     fn push(&mut self, record: Record) {
         self.total_records += 1;
         if self.records.len() < self.max_records {
@@ -1273,10 +1283,6 @@ impl Found {
 
 /// Evaluates a manifest. See [`Manifest::run`].
 fn run(manifest: &Manifest) -> Report {
-    let limits = Limits {
-        events: manifest.max_events,
-        counterexamples: manifest.max_counterexamples,
-    };
     let mut state = State {
         max_records: manifest.max_records.max(1),
         total_traces: 0,
@@ -1370,7 +1376,7 @@ fn run(manifest: &Manifest) -> Report {
                             trace: &trace,
                         },
                         &references,
-                        limits,
+                        state.limits(manifest),
                     ));
                 }
             }
@@ -1405,7 +1411,7 @@ fn run(manifest: &Manifest) -> Report {
                                 plot,
                             },
                             &references,
-                            limits,
+                            state.limits(manifest),
                         ));
                     }
                 }
@@ -1572,10 +1578,38 @@ impl Frame<'_> {
         }
     }
 
-    fn finish(&self, mut failures: Vec<Failure>) -> Outcome {
-        let total = failures.len();
-        failures.truncate(self.limits.counterexamples);
-        Outcome::from_failures(total, failures)
+    fn failures(&self) -> Failures {
+        Failures {
+            limit: self.limits.counterexamples,
+            total: 0,
+            kept: Vec::new(),
+        }
+    }
+
+    fn one_failure(&self, evidence: impl FnOnce() -> Failure) -> Outcome {
+        let mut failures = self.failures();
+        failures.record(evidence);
+        failures.finish()
+    }
+}
+
+/// Count every violation, but build evidence only for retained records.
+struct Failures {
+    limit: usize,
+    total: usize,
+    kept: Vec<Failure>,
+}
+
+impl Failures {
+    fn record(&mut self, evidence: impl FnOnce() -> Failure) {
+        self.total += 1;
+        if self.kept.len() < self.limit {
+            self.kept.push(evidence());
+        }
+    }
+
+    fn finish(self) -> Outcome {
+        Outcome::from_failures(self.total, self.kept)
     }
 }
 
@@ -1671,14 +1705,17 @@ impl<'a, 'f> Digital<'a, 'f> {
     }
 
     fn slice(&self, signal: SignalId, from: u64, to: u64) -> (Vec<Event>, bool) {
-        vcd_slice(
-            self.trace,
-            signal,
+        let changes = self.trace.transitions(signal).unwrap_or_default();
+        // Include the value already in effect at the start of the window.
+        let first = changes
+            .partition_point(|change| change.time <= from)
+            .saturating_sub(1);
+        let last = changes.partition_point(|change| change.time <= to);
+        vcd_events(
+            &changes[first..last],
             self.signal,
-            from,
-            to,
             self.frame.limits.events,
-            Time::Tick,
+            |tick| Time::Tick(tick.max(from)),
         )
     }
 
@@ -1710,31 +1747,33 @@ impl<'a, 'f> Digital<'a, 'f> {
         };
         let empty: &[model::Transition] = &[];
         let changes = self.trace.transitions(declaration.signal).unwrap_or(empty);
-        let mut failures = Vec::new();
+        let mut failures = self.frame.failures();
         for tick in ticks {
             let actual = self.trace.value_at(declaration.signal, tick);
             if actual == Some(&expected) {
                 continue;
             }
-            let mut failure = self.frame.failure(self.signal, Violation::ValueMismatch);
-            failure.at = Some(Time::Tick(tick));
-            failure.expected = Some(logic_text(&expected));
-            failure.actual = actual.map(logic_text);
-            // The wrong value held from its last change at or before the tick.
-            let since = changes
-                .partition_point(|change| change.time <= tick)
-                .checked_sub(1)
-                .map_or(tick, |index| changes[index].time);
-            failure.window = Some(Window {
-                start: Time::Tick(since),
-                end: Time::Tick(tick),
+            failures.record(|| {
+                let mut failure = self.frame.failure(self.signal, Violation::ValueMismatch);
+                failure.at = Some(Time::Tick(tick));
+                failure.expected = Some(logic_text(&expected));
+                failure.actual = actual.map(logic_text);
+                // The wrong value held from its last change at or before the tick.
+                let since = changes
+                    .partition_point(|change| change.time <= tick)
+                    .checked_sub(1)
+                    .map_or(tick, |index| changes[index].time);
+                failure.window = Some(Window {
+                    start: Time::Tick(since),
+                    end: Time::Tick(tick),
+                });
+                let (samples, truncated) = self.slice(declaration.signal, since, tick);
+                failure.samples = samples;
+                failure.truncated = truncated;
+                failure
             });
-            let (samples, truncated) = self.slice(declaration.signal, since, tick);
-            failure.samples = samples;
-            failure.truncated = truncated;
-            failures.push(failure);
         }
-        self.frame.finish(failures)
+        failures.finish()
     }
 
     /// The ticks to sample at, each inside what the trace holds.
@@ -1806,28 +1845,9 @@ impl<'a, 'f> Digital<'a, 'f> {
             Some(Value::Real(_)) => false,
         };
         let initial = self.trace.value_at(signal, start);
-        let mut runs = Vec::new();
-        let mut open = unknown(initial).then_some((start, initial));
-        let changes = self.trace.transitions(signal).unwrap_or_default();
-        let first = changes.partition_point(|change| change.time <= start);
-        let last = changes.partition_point(|change| change.time <= end);
-        for change in effective_changes(&changes[first..last]) {
-            if open.is_some_and(|(_, value)| value == Some(&change.value)) {
-                continue;
-            }
-            if let Some(run) = open.take() {
-                runs.push((run.0, change.time, run.1));
-            }
-            if unknown(Some(&change.value)) {
-                open = Some((change.time, Some(&change.value)));
-            }
-        }
-        if let Some(run) = open {
-            runs.push((run.0, end, run.1));
-        }
-        let failures = runs
-            .into_iter()
-            .map(|(from, to, value)| {
+        let mut failures = self.frame.failures();
+        let mut record_run = |from, to, value: Option<&Value>| {
+            failures.record(|| {
                 let mut failure = self.frame.failure(self.signal, Violation::UnknownState);
                 failure.at = Some(Time::Tick(from));
                 failure.actual = value.map(logic_text);
@@ -1839,9 +1859,27 @@ impl<'a, 'f> Digital<'a, 'f> {
                 failure.samples = samples;
                 failure.truncated = truncated;
                 failure
-            })
-            .collect();
-        self.frame.finish(failures)
+            });
+        };
+        let mut open = unknown(initial).then_some((start, initial));
+        let changes = self.trace.transitions(signal).unwrap_or_default();
+        let first = changes.partition_point(|change| change.time <= start);
+        let last = changes.partition_point(|change| change.time <= end);
+        for change in effective_changes(&changes[first..last]) {
+            if open.is_some_and(|(_, value)| value == Some(&change.value)) {
+                continue;
+            }
+            if let Some(run) = open.take() {
+                record_run(run.0, change.time, run.1);
+            }
+            if unknown(Some(&change.value)) {
+                open = Some((change.time, Some(&change.value)));
+            }
+        }
+        if let Some(run) = open {
+            record_run(run.0, end, run.1);
+        }
+        failures.finish()
     }
 }
 
@@ -2040,7 +2078,16 @@ fn vcd_slice(
     let changes = trace.transitions(signal).unwrap_or_default();
     let first = changes.partition_point(|change| change.time < start);
     let last = changes.partition_point(|change| change.time <= end);
-    let mut changes = effective_changes(&changes[first..last]);
+    vcd_events(&changes[first..last], name, max_events, coordinate)
+}
+
+fn vcd_events(
+    changes: &[model::Transition],
+    name: &str,
+    max_events: usize,
+    coordinate: impl Fn(u64) -> Time,
+) -> (Vec<Event>, bool) {
+    let mut changes = effective_changes(changes);
     let samples = changes
         .by_ref()
         .take(max_events)
@@ -2332,56 +2379,34 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
-        // The bound that `measure` violates, if any: `low` asks for below it.
-        let violated = |measure: f64, bound: Option<f64>, low: bool| {
-            bound.filter(|&bound| {
-                if low {
-                    measure < bound
-                } else {
-                    measure > bound
-                }
-            })
+        let (low, high) = match statistic {
+            Statistic::Bounds => (stats.min, stats.max),
+            Statistic::Mean => (stats.mean, stats.mean),
+            Statistic::Rms => (stats.rms, stats.rms),
         };
-        let mut failures: Vec<(Option<f64>, Failure)> = Vec::new();
-        match statistic {
-            Statistic::Bounds => {
-                if let Some(bound) = violated(stats.min, min, true) {
-                    let at = real.attains(span, stats.min);
-                    failures.push((
-                        at,
-                        self.zoom(&real, span, at, Violation::BelowMin, bound, stats.min),
-                    ));
-                }
-                if let Some(bound) = violated(stats.max, max, false) {
-                    let at = real.attains(span, stats.max);
-                    failures.push((
-                        at,
-                        self.zoom(&real, span, at, Violation::AboveMax, bound, stats.max),
-                    ));
-                }
-            }
-            Statistic::Mean | Statistic::Rms => {
-                let measure = match statistic {
-                    Statistic::Mean => stats.mean,
-                    _ => stats.rms,
+        let mut violations = Vec::new();
+        for (reason, bound, measure) in [
+            (Violation::BelowMin, min.filter(|&min| low < min), low),
+            (Violation::AboveMax, max.filter(|&max| high > max), high),
+        ] {
+            if let Some(bound) = bound {
+                let at = if statistic == Statistic::Bounds {
+                    real.attains(span, measure)
+                } else {
+                    None
                 };
-                if let Some(bound) = violated(measure, min, true) {
-                    failures.push((
-                        None,
-                        self.whole(&real, span, Violation::BelowMin, Some(bound), measure),
-                    ));
-                }
-                if let Some(bound) = violated(measure, max, false) {
-                    failures.push((
-                        None,
-                        self.whole(&real, span, Violation::AboveMax, Some(bound), measure),
-                    ));
-                }
+                violations.push((at, reason, bound, measure));
             }
         }
-        failures.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        self.frame
-            .finish(failures.into_iter().map(|(_, failure)| failure).collect())
+        violations.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut failures = self.frame.failures();
+        for (at, reason, bound, measure) in violations {
+            failures.record(|| match statistic {
+                Statistic::Bounds => self.zoom(&real, span, at, reason, bound, measure),
+                _ => self.whole(&real, span, reason, Some(bound), measure),
+            });
+        }
+        failures.finish()
     }
 
     fn overshoot(&self, target: f64, tolerance: f64, max: f64) -> Outcome {
@@ -2399,9 +2424,10 @@ impl<'a, 'f> Analog<'a, 'f> {
         if excursion <= max {
             return Outcome::Pass;
         }
-        let at = real.attains(span, level);
-        let failure = self.zoom(&real, span, at, Violation::AboveMax, max, excursion);
-        self.frame.finish(vec![failure])
+        self.frame.one_failure(|| {
+            let at = real.attains(span, level);
+            self.zoom(&real, span, at, Violation::AboveMax, max, excursion)
+        })
     }
 
     fn settling(&self, target: f64, tolerance: f64, max_settle_time: f64) -> Outcome {
@@ -2415,23 +2441,22 @@ impl<'a, 'f> Analog<'a, 'f> {
             .map_err(|err| measurement_fault(self.frame, &real.name, err));
         match settled {
             Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
-            Ok(Some(at)) => {
-                let failure = self.zoom(
+            Ok(Some(at)) => self.frame.one_failure(|| {
+                self.zoom(
                     &real,
                     span,
                     Some(at),
                     Violation::LateSettle,
                     max_settle_time,
                     at - span.0,
-                );
-                self.frame.finish(vec![failure])
-            }
-            Ok(None) => {
+                )
+            }),
+            Ok(None) => self.frame.one_failure(|| {
                 let mut failure = self.frame.failure(&real.name, Violation::NeverSettled);
                 failure.actual = real.wave.value_at(span.1).map(Sample::Real);
                 self.point_evidence(&mut failure, &real, span, span.1);
-                self.frame.finish(vec![failure])
-            }
+                failure
+            }),
             Err(fault) => Outcome::Errored(fault),
         }
     }
@@ -2481,15 +2506,15 @@ impl<'a, 'f> Analog<'a, 'f> {
             }
             failure
         };
-        let mut failures = Vec::new();
+        let mut failures = self.frame.failures();
         if let Some(min) = min_count.filter(|&min| count < min) {
-            failures.push(counted(Violation::TooFewCrossings, min, None));
+            failures.record(|| counted(Violation::TooFewCrossings, min, None));
         }
         if let Some(max) = max_count.filter(|&max| count > max) {
             // The first crossing beyond the bound.
-            failures.push(counted(Violation::TooManyCrossings, max, Some(hits[max])));
+            failures.record(|| counted(Violation::TooManyCrossings, max, Some(hits[max])));
         }
-        self.frame.finish(failures)
+        failures.finish()
     }
 
     fn delay(
@@ -2523,7 +2548,7 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(found) => found,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let mut failures = Vec::new();
+        let mut failures = self.frame.failures();
         let mut next = 0;
         for &start in &triggers {
             // The first response at or after the trigger that no earlier
@@ -2533,9 +2558,11 @@ impl<'a, 'f> Analog<'a, 'f> {
                 .position(|&t| t >= start)
                 .map(|index| next + index);
             let Some(index) = found else {
-                let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
-                self.point_evidence(&mut failure, &trigger, span, start);
-                failures.push(failure);
+                failures.record(|| {
+                    let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
+                    self.point_evidence(&mut failure, &trigger, span, start);
+                    failure
+                });
                 continue;
             };
             next = index + 1;
@@ -2557,22 +2584,24 @@ impl<'a, 'f> Analog<'a, 'f> {
                 let Some(bound) = bound else {
                     continue;
                 };
-                let mut failure = self.frame.failure(&trigger.name, reason);
-                failure.at = Some(Time::Real(start));
-                failure.expected = Some(Sample::Real(bound));
-                failure.actual = Some(Sample::Real(measured));
-                failure.window = Some(Window {
-                    start: Time::Real(start),
-                    end: Time::Real(end),
+                failures.record(|| {
+                    let mut failure = self.frame.failure(&trigger.name, reason);
+                    failure.at = Some(Time::Real(start));
+                    failure.expected = Some(Sample::Real(bound));
+                    failure.actual = Some(Sample::Real(measured));
+                    failure.window = Some(Window {
+                        start: Time::Real(start),
+                        end: Time::Real(end),
+                    });
+                    let (samples, truncated) =
+                        pair_slice(&trigger, &response, (start, end), self.frame.limits.events);
+                    failure.samples = samples;
+                    failure.truncated = truncated;
+                    failure
                 });
-                let (samples, truncated) =
-                    pair_slice(&trigger, &response, (start, end), self.frame.limits.events);
-                failure.samples = samples;
-                failure.truncated = truncated;
-                failures.push(failure);
             }
         }
-        self.frame.finish(failures)
+        failures.finish()
     }
 }
 
@@ -3014,6 +3043,38 @@ fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_retained_failures_build_evidence() {
+        for limit in [0, 1] {
+            let frame = Frame {
+                path: "trace.vcd",
+                plot: None,
+                assertion: "reset",
+                limits: Limits {
+                    events: 1,
+                    counterexamples: limit,
+                },
+            };
+            let mut failures = frame.failures();
+            let mut built = 0;
+            for tick in 0..100 {
+                failures.record(|| {
+                    built += 1;
+                    let mut failure = frame.failure("q", Violation::ValueMismatch);
+                    failure.at = Some(Time::Tick(tick));
+                    failure
+                });
+            }
+            let Outcome::Failed { kept, omitted } = failures.finish() else {
+                panic!("all ticks failed");
+            };
+            assert_eq!((built, kept.len(), omitted), (limit, limit, 100 - limit));
+            if limit == 1 {
+                assert_eq!(kept[0].at, Some(Time::Tick(0)));
+            }
+        }
+    }
 
     #[test]
     fn a_number_json_cannot_write_is_its_name() {

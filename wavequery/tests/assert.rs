@@ -136,7 +136,10 @@ fn faults(report: &Report) -> Vec<&Fault> {
 /// The file name of the trace path a record carries.
 fn file(path: Option<&str>) -> &str {
     let path = path.unwrap_or_default();
-    path.rsplit('/').next().unwrap_or(path)
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 fn real(sample: Option<Sample>) -> f64 {
@@ -510,6 +513,27 @@ fn a_value_that_goes_unknown_at_the_last_tick_still_counts() {
         )
     );
     assert_eq!(failures[1].assertion, "instant");
+}
+
+#[test]
+fn no_x_z_samples_the_held_value_at_the_window_start() {
+    let dir = TempDir::new();
+    let vcd = dir.write(
+        "held.vcd",
+        "$timescale 1ns $end $var wire 1 ! q $end $enddefinitions $end #0 x! #10 0! #12",
+    );
+    for (end, truncated) in [(7, false), (12, true)] {
+        let report = run(&json!({
+            "targets": files(&[&vcd]), "max_events": 1,
+            "assertions": [{"id":"known","kind":"no_x_z","signal":"q","start":3,"end":end}]
+        }));
+        let failure = failures(&report)[0];
+        assert_eq!(
+            slice(failure),
+            [(Time::Tick(3), "q", Sample::Logic("x".into()))]
+        );
+        assert_eq!(failure.truncated, truncated);
+    }
 }
 
 #[test]
@@ -1282,13 +1306,7 @@ fn transient_fixtures_measure_through_the_public_reader() {
     let failures = failures(&report);
     let names: Vec<(&str, &str, Violation)> = failures
         .iter()
-        .map(|f| {
-            (
-                f.trace_path.rsplit('/').next().unwrap(),
-                f.assertion.as_str(),
-                f.reason,
-            )
-        })
+        .map(|f| (file(Some(&f.trace_path)), f.assertion.as_str(), f.reason))
         .collect();
     assert_eq!(
         names,
@@ -1416,6 +1434,66 @@ fn dc_and_ac_fixtures_measure_sweeps_and_refuse_complex_samples() {
 }
 
 #[test]
+fn repeated_violations_keep_the_first_record_and_count_every_failure() {
+    let dir = TempDir::new();
+    let vcd = dir.write("digital.vcd", VCD);
+    let raw = dir.write(
+        "delay.raw",
+        text(&[
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 0.0),
+            (2.0, 0.0, 1.0),
+            (3.0, 1.0, 0.0),
+            (4.0, 0.0, 1.0),
+            (5.0, 1.0, 0.0),
+        ]),
+    );
+    for (path, check, count) in [
+        (
+            &vcd,
+            json!({"id":"reset","kind":"equals","signal":"top.rst_n","times":[0,5,10],"expected":"1"}),
+            3,
+        ),
+        (
+            &vcd,
+            json!({"id":"bus","kind":"no_x_z","signal":"top.bus","end":30}),
+            2,
+        ),
+        (
+            &raw,
+            json!({"id":"delay","kind":"delay","from":"v(in)","from_threshold":0.5,"from_edge":"rising","to":"v(out)","to_threshold":0.5,"to_edge":"rising","max":0.5}),
+            3,
+        ),
+    ] {
+        let mut value = json!({"targets":files(&[path]),"assertions":[check]});
+        let full = run(&value);
+        assert_eq!(
+            (full.failed, full.total_records, full.truncated),
+            (1, count, false)
+        );
+        let mut second = check;
+        second["id"] = json!("again");
+        value["assertions"].as_array_mut().unwrap().push(second);
+        for (counterexamples, records) in [(1, 2), (100, 1)] {
+            value["max_counterexamples"] = json!(counterexamples);
+            value["max_records"] = json!(records);
+            let report = run(&value);
+            assert_eq!(
+                (report.failed, report.total_records, report.truncated),
+                (2, 2 * count, true)
+            );
+            assert_eq!(report.records.len(), records);
+            assert_eq!(report.records[0], full.records[0]);
+            if records == 2 {
+                let mut expected = failures(&full)[0].clone();
+                expected.assertion = "again".into();
+                assert_eq!(report.records[1], Record::Failed(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn limits_cut_the_slice_the_counterexamples_and_the_report_but_count_them_all() {
     let dir = TempDir::new();
     let raw = dir.write("step.raw", text(&STEP));
@@ -1518,7 +1596,10 @@ fn a_corner_directory_is_swept_in_path_order_over_ascii_and_binary_plots() {
         ),
         ("level", Violation::AboveMax, Some(2))
     );
-    assert_eq!(failure.trace_path, format!("{corners}/ss.raw"));
+    assert_eq!(
+        Path::new(&failure.trace_path),
+        Path::new(&corners).join("ss.raw")
+    );
     assert_eq!(
         (failure.at, failure.actual.clone(), failure.expected.clone()),
         (
@@ -1546,16 +1627,8 @@ fn a_corner_directory_is_swept_in_path_order_over_ascii_and_binary_plots() {
         .records
         .iter()
         .map(|r| match r {
-            Record::Failed(f) => (
-                f.trace_path.rsplit('/').next().unwrap(),
-                f.plot_index,
-                "failed",
-            ),
-            Record::Errored(f) => (
-                f.trace_path.as_deref().unwrap().rsplit('/').next().unwrap(),
-                f.plot_index,
-                "errored",
-            ),
+            Record::Failed(f) => (file(Some(&f.trace_path)), f.plot_index, "failed"),
+            Record::Errored(f) => (file(f.trace_path.as_deref()), f.plot_index, "errored"),
         })
         .collect();
     assert_eq!(
@@ -1582,7 +1655,7 @@ fn a_vcd_directory_sweeps_with_digital_assertions() {
         VCD.replace("#25 1! x\" bzzzz #", "#25 1! 1\" bzzzz #"),
     );
     let explicit = dir.write("digital/a.vcd", &late);
-    let swept = format!("./{}", dir.path("digital"));
+    let swept = Path::new(".").join(dir.path("digital"));
     let mut value = json!({
         "targets": [
             { "source": "files", "paths": [explicit] },
@@ -1608,7 +1681,10 @@ fn a_vcd_directory_sweeps_with_digital_assertions() {
     value["targets"].as_array_mut().unwrap().reverse();
     assert_eq!(report, run(&value));
     let failures = failures(&report);
-    assert_eq!(failures[0].trace_path, format!("{swept}/a.vcd"));
+    assert_eq!(
+        failures[0].trace_path,
+        swept.join("a.vcd").to_str().unwrap()
+    );
     assert_eq!(
         failures
             .iter()
@@ -1650,18 +1726,7 @@ fn a_plot_selector_that_matches_nothing_or_a_vcd_trace_is_an_error() {
         (8, 1, 7, 7)
     );
     let faults = faults(&report);
-    let where_ = |i: usize| {
-        (
-            faults[i]
-                .trace_path
-                .as_deref()
-                .unwrap()
-                .rsplit('/')
-                .next()
-                .unwrap(),
-            faults[i].plot_index,
-        )
-    };
+    let where_ = |i: usize| (file(faults[i].trace_path.as_deref()), faults[i].plot_index);
     assert_eq!(
         faults
             .iter()
@@ -1919,7 +1984,7 @@ fn a_reference_diff_of_complex_ac_plots_passes_and_catches_drift() {
     assert_eq!(
         failures
             .iter()
-            .map(|f| f.trace_path.rsplit('/').next().unwrap())
+            .map(|f| file(Some(&f.trace_path)))
             .collect::<Vec<_>>(),
         ["drifted.raw", "drifted.raw"]
     );
