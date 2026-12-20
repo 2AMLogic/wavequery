@@ -405,8 +405,9 @@ pub enum Check {
     Diff {
         /// The reference trace, relative to the working directory.
         reference: PathBuf,
-        /// The signals to compare: VCD paths, or rawfile variables. Every
-        /// signal, or every variable beyond the scale, when absent.
+        /// The signals to compare: VCD paths, or rawfile variables. Each
+        /// selected name is compared once. Every signal, or every variable
+        /// beyond the scale, when absent.
         #[serde(default)]
         signals: Option<Vec<String>>,
         /// Disagreements of a VCD trace no longer than this are ignored.
@@ -1811,6 +1812,9 @@ impl<'a, 'f> Digital<'a, 'f> {
         let first = changes.partition_point(|change| change.time <= start);
         let last = changes.partition_point(|change| change.time <= end);
         for change in effective_changes(&changes[first..last]) {
+            if open.is_some_and(|(_, value)| value == Some(&change.value)) {
+                continue;
+            }
             if let Some(run) = open.take() {
                 runs.push((run.0, change.time, run.1));
             }
@@ -2423,8 +2427,9 @@ impl<'a, 'f> Analog<'a, 'f> {
                 self.frame.finish(vec![failure])
             }
             Ok(None) => {
-                let at_end = real.wave.value_at(span.1).unwrap_or(f64::NAN);
-                let failure = self.whole(&real, span, Violation::NeverSettled, None, at_end);
+                let mut failure = self.frame.failure(&real.name, Violation::NeverSettled);
+                failure.actual = real.wave.value_at(span.1).map(Sample::Real);
+                self.point_evidence(&mut failure, &real, span, span.1);
                 self.frame.finish(vec![failure])
             }
             Err(fault) => Outcome::Errored(fault),
@@ -2872,7 +2877,14 @@ fn diff_raw(frame: &Frame, diff: &Diff, reference: &RawFile, index: usize, plot:
         ));
     };
     let names: Vec<&str> = match diff.signals {
-        Some(signals) => signals.iter().map(String::as_str).collect(),
+        Some(signals) => {
+            let mut seen = BTreeSet::new();
+            signals
+                .iter()
+                .map(String::as_str)
+                .filter(|&name| seen.insert(name))
+                .collect()
+        }
         None => {
             fn dependent_names(plot: &Plot) -> Result<BTreeSet<&str>, DiffError> {
                 let scale = plot.variables()[0].name();

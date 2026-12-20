@@ -513,6 +513,40 @@ fn a_value_that_goes_unknown_at_the_last_tick_still_counts() {
 }
 
 #[test]
+fn no_x_z_keeps_both_unknown_runs_with_or_without_a_redundant_write() {
+    let dir = TempDir::new();
+    let header = "$timescale 1ns $end\n$var wire 1 ! q $end\n$enddefinitions $end\n#0 x!\n";
+    let tail = "#5 0!\n#10 x!\n#15 1!\n";
+    for (name, extra) in [("changes.vcd", ""), ("redundant.vcd", "#2 x!\n")] {
+        let path = dir.write(name, format!("{header}{extra}{tail}"));
+        let report = run(&json!({
+            "targets": files(&[&path]),
+            "max_counterexamples": 2,
+            "assertions": [{"id":"known","kind":"no_x_z","signal":"q"}]
+        }));
+        assert_eq!((report.failed, report.total_records), (1, 2), "{name}");
+        assert!(!report.truncated, "{name}");
+        let intervals: Vec<_> = failures(&report)
+            .iter()
+            .map(|failure| {
+                assert_eq!(failure.reason, Violation::UnknownState);
+                assert_eq!(failure.actual, logic("x"));
+                let window = failure.window.unwrap();
+                (failure.at, window.start, window.end)
+            })
+            .collect();
+        assert_eq!(
+            intervals,
+            [
+                (Some(Time::Tick(0)), Time::Tick(0), Time::Tick(5)),
+                (Some(Time::Tick(10)), Time::Tick(10), Time::Tick(15)),
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn no_x_z_uses_the_final_write_at_each_tick_throughout_the_window() {
     let dir = TempDir::new();
     let vcd = dir.write(
@@ -798,17 +832,22 @@ fn analog_measurements_on_a_transient_report_the_offending_sample() {
             failures[5].at,
             failures[5].expected.clone()
         ),
-        ("leaves", Violation::NeverSettled, None, None)
+        (
+            "leaves",
+            Violation::NeverSettled,
+            Some(Time::Real(5e-6)),
+            None
+        )
     );
     assert_eq!(failures[5].actual, Some(Sample::Real(0.0)));
     assert_eq!(
         (failures[5].window, failures[5].samples.len()),
         (
             Some(Window {
-                start: Time::Real(0.0),
+                start: Time::Real(4e-6),
                 end: Time::Real(5e-6)
             }),
-            6
+            2
         )
     );
 }
@@ -1037,6 +1076,52 @@ fn bounded_analog_counterexamples_retain_the_interpolated_events() {
             ][..max_events]
         );
         assert_eq!(short.truncated, max_events == 1);
+    }
+}
+
+#[test]
+fn never_settled_retains_the_value_at_the_window_end() {
+    let dir = TempDir::new();
+    let raw = dir.write(
+        "unsettled.raw",
+        text(&[
+            (0.0, 1.0, 0.0),
+            (1.0, 1.0, 0.0),
+            (2.0, 1.0, 0.0),
+            (3.0, 1.0, 0.0),
+            (4.0, 1.0, 0.0),
+            (5.0, 0.0, 0.0),
+        ]),
+    );
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "max_events": 1,
+        "assertions": [
+            {"id":"sample","kind":"settling","signal":"v(in)","target":1.0,"tolerance":0.1,"max_settle_time":1.0},
+            {"id":"interpolated","kind":"settling","signal":"v(in)","target":1.0,"tolerance":0.1,"max_settle_time":1.0,"end":4.5}
+        ]
+    }));
+    assert_eq!(
+        (report.failed, report.errored, report.total_records),
+        (2, 0, 2)
+    );
+    let failures = failures(&report);
+    for (failure, end, value) in [(failures[0], 5.0, 0.0), (failures[1], 4.5, 0.5)] {
+        assert_eq!(failure.reason, Violation::NeverSettled);
+        assert_eq!(failure.at, Some(Time::Real(end)));
+        assert_eq!(failure.actual, Some(Sample::Real(value)));
+        assert_eq!(
+            failure.window,
+            Some(Window {
+                start: Time::Real(4.0),
+                end: Time::Real(end),
+            })
+        );
+        assert_eq!(
+            slice(failure),
+            [(Time::Real(end), "v(in)", Sample::Real(value))]
+        );
+        assert!(failure.truncated);
     }
 }
 
@@ -2591,6 +2676,28 @@ fn diff_limits_retain_one_record_and_count_all_intervals() {
         compare(&candidate, &reference, json!(["v(in)", "v(out)"])),
         4,
     );
+}
+
+#[test]
+fn repeated_raw_diff_selectors_preserve_counts_and_signal_order() {
+    let dir = TempDir::new();
+    let reference = dir.write("ref.raw", text(&[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]));
+    let candidate = dir.write("candidate.raw", text(&[(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]));
+    let compare = |signals: &[&str]| {
+        run(&json!({
+            "targets": files(&[&candidate]),
+            "max_counterexamples": 2,
+            "assertions":[{"id":"golden","kind":"diff","reference":reference,"signals":signals}]
+        }))
+    };
+    let unique = compare(&["v(out)", "v(in)"]);
+    let repeated = compare(&["v(out)", "v(out)", "v(in)"]);
+    assert_eq!((repeated.failed, repeated.total_records), (1, 2));
+    assert!(!repeated.truncated);
+    assert_eq!(repeated, unique);
+    let failures = failures(&repeated);
+    assert_eq!(failures[0].signal.as_deref(), Some("v(out)"));
+    assert_eq!(failures[1].signal.as_deref(), Some("v(in)"));
 }
 
 #[test]
