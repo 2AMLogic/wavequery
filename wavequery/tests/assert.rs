@@ -4,7 +4,7 @@
 //! the public reader, measurement and diff modules are exercised end to end.
 
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wavequery::assert::{
     Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report, Sample,
@@ -53,7 +53,12 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
+        Self::under(&std::env::temp_dir())
+    }
+
+    fn under(root: &Path) -> Self {
+        std::fs::create_dir_all(root).expect("create the temp dir parent");
+        let path = root.join(format!(
             "wavequery-assert-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -540,13 +545,41 @@ fn no_x_z_uses_the_final_write_at_each_tick_throughout_the_window() {
 }
 
 #[test]
-fn explicit_sample_times_reject_a_clock_window() {
+fn clock_edges_use_the_final_write_at_each_tick() {
+    let dir = TempDir::new();
+    let vcd = dir.write(
+        "clock.vcd",
+        "$timescale 1ns $end
+$scope module top $end $var wire 1 ! clk $end $var wire 1 ? ready $end
+$upscope $end $enddefinitions $end
+#0 0! 0?
+#5 1! 0!
+#10 1! 1?
+#15 0! 1! 0?
+#20 0! 1?",
+    );
+    let report = run(&json!({
+        "targets": files(&[&vcd]),
+        "assertions": [
+            {"id":"rise","kind":"equals","signal":"top.clk","clock":"top.clk","expected":"1"},
+            {"id":"fall","kind":"equals","signal":"top.clk","clock":"top.clk","edge":"falling","expected":"0"},
+            {"id":"either","kind":"equals","signal":"top.ready","clock":"top.clk","edge":"either","expected":"1"},
+            {"id":"boundary","kind":"equals","signal":"top.clk","clock":"top.clk","start":10,"end":10,"expected":"1"}
+        ]
+    }));
+    assert!(report.pass, "{report:?}");
+    assert_eq!(report.passed, 4);
+}
+
+#[test]
+fn explicit_sample_times_reject_clock_options() {
     let dir = TempDir::new();
     let vcd = dir.write("sample.vcd", VCD);
-    for window in [
+    for options in [
         json!({"start": 50}),
         json!({"end": 60}),
         json!({"start": 50, "end": 60}),
+        json!({"edge": "rising"}),
     ] {
         let mut check = json!({
             "id":"sample","kind":"equals","signal":"top.clk","expected":"0","times":[0]
@@ -554,12 +587,17 @@ fn explicit_sample_times_reject_a_clock_window() {
         check
             .as_object_mut()
             .unwrap()
-            .extend(window.as_object().unwrap().clone());
+            .extend(options.as_object().unwrap().clone());
         let value = json!({"targets": files(&[&vcd]), "assertions": [check]});
         let message = Manifest::from_json(&value.to_string())
             .unwrap_err()
             .to_string();
         assert!(message.contains("`sample`") && message.contains("`clock`"));
+        assert!(options
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| message.contains(key)));
         let decoded: Manifest = serde_json::from_value(value).unwrap();
         let report = decoded.run();
         assert!(!report.pass);
@@ -748,11 +786,11 @@ fn analog_measurements_on_a_transient_report_the_offending_sample() {
     assert_eq!(
         failures[4].window,
         Some(Window {
-            start: Time::Real(0.0),
-            end: failures[4].at.unwrap()
+            start: Time::Real(1e-6),
+            end: Time::Real(2e-6)
         })
     );
-    assert_eq!(failures[4].samples.len(), 2);
+    assert_eq!(failures[4].samples.len(), 3);
     assert_eq!(
         (
             failures[5].assertion.as_str(),
@@ -828,10 +866,10 @@ fn crossings_delay_and_window_statistics_bound_their_measure() {
         (failures[0].window, failures[0].samples.len()),
         (
             Some(Window {
-                start: Time::Real(0.0),
+                start: Time::Real(4e-6),
                 end: Time::Real(5e-6)
             }),
-            6
+            3
         )
     );
     assert_eq!(
@@ -873,13 +911,19 @@ fn crossings_delay_and_window_statistics_bound_their_measure() {
             end: Time::Real(1.5e-6)
         })
     );
-    assert_eq!(
-        slice(failures[4]),
-        [
-            (Time::Real(1e-6), "v(in)", Sample::Real(1.0)),
-            (Time::Real(1e-6), "v(out)", Sample::Real(0.0))
-        ]
-    );
+    assert_eq!(failures[4].samples.len(), 4);
+    for (sample, time, signal, value) in [
+        (&failures[4].samples[0], 5e-7, "v(in)", 0.5),
+        (&failures[4].samples[1], 1e-6, "v(in)", 1.0),
+        (&failures[4].samples[2], 1e-6, "v(out)", 0.0),
+        (&failures[4].samples[3], 1.5e-6, "v(out)", 0.5),
+    ] {
+        assert_eq!(
+            (sample.at, sample.signal.as_str()),
+            (Time::Real(time), signal)
+        );
+        assert!(close(real(Some(sample.value.clone())), value));
+    }
     assert_eq!(
         (failures[5].at, failures[5].window),
         (
@@ -920,6 +964,83 @@ fn crossings_delay_and_window_statistics_bound_their_measure() {
 }
 
 #[test]
+fn bounded_analog_counterexamples_retain_the_interpolated_events() {
+    let dir = TempDir::new();
+    let raw = dir.write(
+        "pulses.raw",
+        text(&[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            (3.0, 1.0, 0.0),
+            (4.0, 0.0, 0.0),
+            (5.0, 1.0, 0.0),
+        ]),
+    );
+    for max_events in [1, 2] {
+        let report = run(&json!({
+            "targets": files(&[&raw]),
+            "max_events": max_events,
+            "assertions": [
+                {"id":"extra","kind":"crossings","signal":"v(in)","threshold":0.5,"edge":"rising","max_count":1},
+                {"id":"late","kind":"settling","signal":"v(in)","target":1.0,"tolerance":0.1,"max_settle_time":4.0},
+                {"id":"missing","kind":"delay","from":"v(in)","from_threshold":0.5,"to":"v(out)","to_threshold":0.5,"max":1.0},
+                {"id":"short","kind":"delay","from":"v(in)","from_threshold":0.5,"to":"v(in)","to_threshold":0.75,"min":0.5,"end":3.0}
+            ]
+        }));
+        assert_eq!(
+            (report.failed, report.errored, report.total_records),
+            (4, 0, 5)
+        );
+        assert!(!report.truncated);
+        let failures = failures(&report);
+        assert_eq!(failures[0].actual, Some(Sample::Count(2)));
+        for (failure, reason, event, level, lower, upper) in [
+            (failures[0], Violation::TooManyCrossings, 4.5, 0.5, 4.0, 5.0),
+            (failures[1], Violation::LateSettle, 4.9, 0.9, 4.0, 5.0),
+            (failures[2], Violation::NoResponse, 2.5, 0.5, 2.0, 3.0),
+            (failures[3], Violation::NoResponse, 4.5, 0.5, 4.0, 5.0),
+        ] {
+            assert_eq!(failure.reason, reason);
+            assert!(close(at(failure), event));
+            assert_eq!(
+                failure.window,
+                Some(Window {
+                    start: Time::Real(lower),
+                    end: Time::Real(upper)
+                })
+            );
+            assert_eq!(failure.samples.len(), max_events);
+            assert!(failure.truncated);
+            let sample = failure.samples.last().unwrap();
+            assert_eq!(
+                (sample.at, sample.signal.as_str()),
+                (failure.at.unwrap(), "v(in)")
+            );
+            assert!(close(real(Some(sample.value.clone())), level));
+        }
+        let short = failures[4];
+        assert_eq!(short.reason, Violation::BelowMin);
+        assert_eq!(short.actual, Some(Sample::Real(0.25)));
+        assert_eq!(
+            short.window,
+            Some(Window {
+                start: Time::Real(2.5),
+                end: Time::Real(2.75)
+            })
+        );
+        assert_eq!(
+            slice(short),
+            [
+                (Time::Real(2.5), "v(in)", Sample::Real(0.5)),
+                (Time::Real(2.75), "v(in)", Sample::Real(0.75))
+            ][..max_events]
+        );
+        assert_eq!(short.truncated, max_events == 1);
+    }
+}
+
+#[test]
 fn a_delay_without_a_response_names_the_trigger() {
     let dir = TempDir::new();
     let raw = dir.write("step.raw", text(&STEP));
@@ -953,11 +1074,11 @@ fn a_delay_without_a_response_names_the_trigger() {
         ),
         (
             Some(Window {
-                start: Time::Real(4.5e-6),
-                end: Time::Real(4.5e-6)
+                start: Time::Real(4e-6),
+                end: Time::Real(5e-6)
             }),
-            0,
-            false
+            2,
+            true
         )
     );
     assert_eq!(
@@ -1368,21 +1489,27 @@ fn a_corner_directory_is_swept_in_path_order_over_ascii_and_binary_plots() {
 
 #[test]
 fn a_vcd_directory_sweeps_with_digital_assertions() {
-    let dir = TempDir::new();
+    let dir = TempDir::under(Path::new("target"));
     let mut late = VCD.to_string();
     late.insert_str(0, "$comment generated $end\n");
     dir.write(
         "digital/b.vcd",
         VCD.replace("#25 1! x\" bzzzz #", "#25 1! 1\" bzzzz #"),
     );
-    dir.write("digital/a.vcd", &late);
-    let report = run(&json!({
-        "targets": [{ "source": "directory", "path": dir.path("digital") }],
+    let explicit = dir.write("digital/a.vcd", &late);
+    let swept = format!("./{}", dir.path("digital"));
+    let mut value = json!({
+        "targets": [
+            { "source": "files", "paths": [explicit] },
+            { "source": "directory", "path": swept },
+            { "source": "files", "paths": [dir.path("digital/../digital/a.vcd")] }
+        ],
         "assertions": [
             { "id": "rst", "kind": "no_x_z", "signal": "top.rst_n" },
             { "id": "bus", "kind": "no_x_z", "signal": "top.bus", "start": 15 }
         ]
-    }));
+    });
+    let report = run(&value);
     assert_eq!(
         (
             report.total_traces,
@@ -1393,7 +1520,10 @@ fn a_vcd_directory_sweeps_with_digital_assertions() {
         ),
         (2, 4, 1, 3, 3)
     );
+    value["targets"].as_array_mut().unwrap().reverse();
+    assert_eq!(report, run(&value));
     let failures = failures(&report);
+    assert_eq!(failures[0].trace_path, format!("{swept}/a.vcd"));
     assert_eq!(
         failures
             .iter()
@@ -2228,7 +2358,10 @@ fn samples_outside_the_window_are_left_out_of_a_counterexample() {
     );
     assert_eq!(
         slice(failure),
-        [(Time::Real(4e-6), "v(out)", Sample::Real(1.0))]
+        [
+            (Time::Real(4e-6), "v(out)", Sample::Real(1.0)),
+            (Time::Real(4.5e-6), "v(out)", Sample::Real(0.5))
+        ]
     );
 }
 

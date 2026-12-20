@@ -34,9 +34,10 @@
 //! ```
 //!
 //! - **Targets** are explicit files, or a directory swept non-recursively for
-//!   `*.vcd` and `*.raw` files (`extensions` narrows that). The format of a
-//!   file is read from its content, not its name. Every trace is checked once,
-//!   and a rawfile contributes one trace per plot.
+//!   `*.vcd` and `*.raw` files (`extensions` narrows that). The file contents
+//!   determine the format. Each canonical path is checked once under the first
+//!   target spelling in path-byte order. A rawfile contributes one trace per
+//!   plot.
 //! - **Digital checks** (`equals`, `no_x_z`) need a VCD trace. A VCD signal is
 //!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
 //!   a four-state literal; a short literal is extended on the left as in VCD.
@@ -208,7 +209,8 @@ pub enum Edge {
 pub enum Check {
     /// A signal equals `expected` at each sample time: every listed tick, or
     /// the tick of each edge of a clock inside the window. The value is the
-    /// one in effect after every change at that tick.
+    /// one in effect after every change at that tick. Clock edges are changes
+    /// between the final values at successive ticks.
     Equals {
         /// The signal, by its VCD path.
         signal: String,
@@ -221,7 +223,7 @@ pub enum Check {
         /// `times` and `clock`.
         #[serde(default)]
         clock: Option<String>,
-        /// The clock edges to sample at. Rising when absent.
+        /// The clock edges to sample at. Rising when absent. Requires `clock`.
         #[serde(default)]
         edge: Option<Edge>,
         /// The first tick of the clock window. Defaults to zero. Requires `clock`.
@@ -665,6 +667,7 @@ impl Manifest {
                 expected,
                 times,
                 clock,
+                edge,
                 start,
                 end,
                 ..
@@ -675,9 +678,9 @@ impl Manifest {
                     )));
                 }
                 match (times, clock) {
-                    (Some(_), None) if start.is_some() || end.is_some() => {
+                    (Some(_), None) if edge.is_some() || start.is_some() || end.is_some() => {
                         return Err(invalid(format!(
-                            "assertion `{id}`: `start` and `end` require `clock` and cannot be used with `times`"
+                            "assertion `{id}`: `edge`, `start` and `end` require `clock` and cannot be used with `times`"
                         )));
                     }
                     (Some(times), None) if !times.is_empty() => {}
@@ -867,7 +870,9 @@ pub struct Failure {
     pub actual: Option<Sample>,
     /// The closed window the slice samples.
     pub window: Option<Window>,
-    /// The samples of the signal inside the window, at most `max_events`.
+    /// Waveform samples inside the window, at most `max_events`. Analog
+    /// measurements may include interpolated values at the reported events.
+    /// Those event values take priority over surrounding samples.
     pub samples: Vec<Event>,
     /// The window holds samples beyond the slice.
     pub truncated: bool,
@@ -1309,7 +1314,10 @@ fn run(manifest: &Manifest) -> Report {
             .as_encoded_bytes()
             .cmp(b.as_os_str().as_encoded_bytes())
     });
-    paths.dedup();
+    let mut seen = BTreeSet::new();
+    // Keep the sorted display spelling and use the resolved path only as a
+    // deduplication key. Unresolvable paths still need a read diagnostic.
+    paths.retain(|path| seen.insert(std::fs::canonicalize(path).map_err(|_| path.clone())));
     if paths.is_empty() && unswept.is_empty() {
         state.push(Record::Errored(Fault {
             trace_path: None,
@@ -1899,21 +1907,29 @@ fn ticks_within<'t>(
 
 /// The ticks at which a one-bit signal changes in `edge`, inside the window.
 fn edges(trace: &model::Trace, clock: SignalId, edge: Edge, start: u64, end: u64) -> Vec<u64> {
-    let empty: &[model::Transition] = &[];
-    let changes = trace.transitions(clock).unwrap_or(empty);
-    changes
-        .windows(2)
-        .filter_map(|pair| {
-            let (before, after) = (&pair[0].value, &pair[1].value);
-            let hit = match edge {
-                Edge::Rising => after == &Value::Scalar(Logic::One),
-                Edge::Falling => after == &Value::Scalar(Logic::Zero),
-                Edge::Either => matches!(after, Value::Scalar(Logic::Zero | Logic::One)),
-            };
-            (hit && before != after && start <= pair[1].time && pair[1].time <= end)
-                .then_some(pair[1].time)
-        })
-        .collect()
+    let writes = trace.transitions(clock).unwrap_or_default();
+    // Include the effective value just before the window to detect an edge
+    // at its first tick. The last write before the window is already final.
+    let first = writes
+        .partition_point(|write| write.time < start)
+        .saturating_sub(1);
+    let mut changes = effective_changes(&writes[first..]);
+    let mut ticks = Vec::new();
+    let Some(mut before) = changes.next() else {
+        return ticks;
+    };
+    for after in changes.take_while(|change| change.time <= end) {
+        let hit = match edge {
+            Edge::Rising => after.value == Value::Scalar(Logic::One),
+            Edge::Falling => after.value == Value::Scalar(Logic::Zero),
+            Edge::Either => matches!(after.value, Value::Scalar(Logic::Zero | Logic::One)),
+        };
+        if hit && before.value != after.value {
+            ticks.push(after.time);
+        }
+        before = after;
+    }
+    ticks
 }
 
 fn find_declaration<'a>(trace: &'a model::Trace, name: &str) -> Result<&'a Declaration, Problem> {
@@ -2154,6 +2170,15 @@ impl<'a> Real<'a> {
         })
     }
 
+    /// The value at an event known to be inside the sampled range.
+    fn event_at(&self, at: f64) -> Event {
+        Event {
+            at: Time::Real(at),
+            signal: self.name.clone(),
+            value: Sample::Real(self.wave.value_at(at).expect("event in the sampled range")),
+        }
+    }
+
     /// The first coordinate of the window at which the signal equals `level`.
     fn attains(&self, (start, end): Span, level: f64) -> Option<f64> {
         std::iter::once(start)
@@ -2276,17 +2301,26 @@ impl<'a, 'f> Analog<'a, 'f> {
         failure.expected = Some(Sample::Real(expected));
         failure.actual = Some(Sample::Real(actual));
         if let Some(at) = at {
-            failure.at = Some(Time::Real(at));
-            let window = real.around(at, span);
-            let (samples, truncated) = real.slice(
-                (window.start.real(), window.end.real()),
-                self.frame.limits.events,
-            );
-            failure.window = Some(window);
-            failure.samples = samples;
-            failure.truncated = truncated;
+            self.point_evidence(&mut failure, real, span, at);
         }
         failure
+    }
+
+    /// Preserve the event itself under the cap, then fill from its immediate
+    /// neighbours inside the assertion window.
+    fn point_evidence(&self, failure: &mut Failure, real: &Real<'_>, span: Span, at: f64) {
+        let window = real.around(at, span);
+        // This window holds at most one sample on each side of the event.
+        let (mut samples, _) = real.slice((window.start.real(), window.end.real()), usize::MAX);
+        samples.retain(|sample| sample.at != Time::Real(at));
+        let context_limit = self.frame.limits.events - 1;
+        failure.truncated = samples.len() > context_limit;
+        samples.truncate(context_limit);
+        samples.push(real.event_at(at));
+        samples.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
+        failure.at = Some(Time::Real(at));
+        failure.window = Some(window);
+        failure.samples = samples;
     }
 
     fn statistic(&self, statistic: Statistic, min: Option<f64>, max: Option<f64>) -> Outcome {
@@ -2378,17 +2412,14 @@ impl<'a, 'f> Analog<'a, 'f> {
         match settled {
             Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
             Ok(Some(at)) => {
-                let mut failure = self.frame.failure(&real.name, Violation::LateSettle);
-                failure.at = Some(Time::Real(at));
-                failure.expected = Some(Sample::Real(max_settle_time));
-                failure.actual = Some(Sample::Real(at - span.0));
-                failure.window = Some(Window {
-                    start: Time::Real(span.0),
-                    end: Time::Real(at),
-                });
-                let (samples, truncated) = real.slice((span.0, at), self.frame.limits.events);
-                failure.samples = samples;
-                failure.truncated = truncated;
+                let failure = self.zoom(
+                    &real,
+                    span,
+                    Some(at),
+                    Violation::LateSettle,
+                    max_settle_time,
+                    at - span.0,
+                );
                 self.frame.finish(vec![failure])
             }
             Ok(None) => {
@@ -2428,28 +2459,30 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(err) => return Outcome::Errored(measurement_fault(self.frame, &real.name, err)),
         };
         let count = hits.len();
-        let counted = |reason: Violation, bound: usize| {
+        let counted = |reason: Violation, bound: usize, at: Option<f64>| {
             let mut failure = self.frame.failure(&real.name, reason);
             failure.expected = Some(Sample::Count(bound));
             failure.actual = Some(Sample::Count(count));
-            failure.window = Some(Window {
-                start: Time::Real(span.0),
-                end: Time::Real(span.1),
-            });
-            let (samples, truncated) = real.slice(span, self.frame.limits.events);
-            failure.samples = samples;
-            failure.truncated = truncated;
+            if let Some(at) = at {
+                self.point_evidence(&mut failure, &real, span, at);
+            } else {
+                failure.window = Some(Window {
+                    start: Time::Real(span.0),
+                    end: Time::Real(span.1),
+                });
+                let (samples, truncated) = real.slice(span, self.frame.limits.events);
+                failure.samples = samples;
+                failure.truncated = truncated;
+            }
             failure
         };
         let mut failures = Vec::new();
         if let Some(min) = min_count.filter(|&min| count < min) {
-            failures.push(counted(Violation::TooFewCrossings, min));
+            failures.push(counted(Violation::TooFewCrossings, min, None));
         }
         if let Some(max) = max_count.filter(|&max| count > max) {
             // The first crossing beyond the bound.
-            let mut failure = counted(Violation::TooManyCrossings, max);
-            failure.at = Some(Time::Real(hits[max]));
-            failures.push(failure);
+            failures.push(counted(Violation::TooManyCrossings, max, Some(hits[max])));
         }
         self.frame.finish(failures)
     }
@@ -2495,7 +2528,9 @@ impl<'a, 'f> Analog<'a, 'f> {
                 .position(|&t| t >= start)
                 .map(|index| next + index);
             let Some(index) = found else {
-                failures.push(self.unanswered(&trigger, start));
+                let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
+                self.point_evidence(&mut failure, &trigger, span, start);
+                failures.push(failure);
                 continue;
             };
             next = index + 1;
@@ -2534,37 +2569,52 @@ impl<'a, 'f> Analog<'a, 'f> {
         }
         self.frame.finish(failures)
     }
-
-    /// A trigger crossing that no response crossing follows inside the window.
-    fn unanswered(&self, trigger: &Real<'_>, at: f64) -> Failure {
-        let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
-        failure.at = Some(Time::Real(at));
-        failure.window = Some(Window {
-            start: Time::Real(at),
-            end: Time::Real(at),
-        });
-        let (samples, truncated) = trigger.slice((at, at), self.frame.limits.events);
-        failure.samples = samples;
-        failure.truncated = truncated;
-        failure
-    }
 }
 
-/// The samples of two signals inside a window, in time order, the first
-/// signal first where two share a coordinate.
+/// Keep the trigger and response crossings before filling the remaining
+/// capacity with samples between them.
 fn pair_slice(
     first: &Real<'_>,
     second: &Real<'_>,
-    span: Span,
+    (start, end): Span,
     max_events: usize,
 ) -> (Vec<Event>, bool) {
-    let (mut events, mut more) = first.slice(span, max_events);
-    let (other, other_more) = second.slice(span, max_events);
-    events.extend(other);
-    more |= other_more;
-    events.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
-    let truncated = more || events.len() > max_events;
+    let same_signal = first.name == second.name;
+    let mut events = vec![first.event_at(start)];
+    if !same_signal || start != end {
+        events.push(second.event_at(end));
+    }
+    let signals: &[_] = if same_signal {
+        &[first]
+    } else {
+        &[first, second]
+    };
+    // Both signals belong to the same plot and share its sample coordinates.
+    let low = first.time.partition_point(|&at| at < start);
+    let high = first.time.partition_point(|&at| at <= end);
+    let mut context = (low..high)
+        .flat_map(|index| signals.iter().map(move |&real| (index, real)))
+        .filter(|&(index, real)| {
+            let at = real.time[index];
+            !(at == start && real.name == first.name || at == end && real.name == second.name)
+        });
+    events.extend(
+        context
+            .by_ref()
+            .take(max_events.saturating_sub(events.len()))
+            .map(|(index, real)| Event {
+                at: Time::Real(real.time[index]),
+                signal: real.name.clone(),
+                value: Sample::Real(real.value[index]),
+            }),
+    );
+    let truncated = events.len() > max_events || context.next().is_some();
     events.truncate(max_events);
+    events.sort_by(|a, b| {
+        a.at.real()
+            .total_cmp(&b.at.real())
+            .then_with(|| (a.signal != first.name).cmp(&(b.signal != first.name)))
+    });
     (events, truncated)
 }
 
