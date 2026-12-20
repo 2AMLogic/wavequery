@@ -2784,8 +2784,9 @@ fn bounds_parsed_from_json_text_keep_adjacent_floats_distinct() {
         text(&[(0.0, below_one, below_one), (1e-6, below_one, below_one)]),
     );
     let manifest = |signal_file: &str, bound: &str| {
+        let targets = files(&[signal_file]);
         Manifest::from_json(&format!(
-            r#"{{"targets":[{{"source":"files","paths":["{signal_file}"]}}],"assertions":[{{"id":"b","kind":"bounds","signal":"v(out)",{bound}}}]}}"#
+            r#"{{"targets":{targets},"assertions":[{{"id":"b","kind":"bounds","signal":"v(out)",{bound}}}]}}"#
         ))
         .expect("a valid manifest")
     };
