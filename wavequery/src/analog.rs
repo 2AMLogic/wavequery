@@ -276,8 +276,18 @@ impl<'a> Waveform<'a> {
 
     /// The value at `time` on the segment that ends at sample `next`.
     fn interpolate(&self, next: usize, time: f64) -> f64 {
-        let (t0, t1, v0, v1) = self.segment(next);
-        linear_at(time, t0, t1, v0, v1)
+        let segment = self.segment(next);
+        if time == segment.0 {
+            return segment.2;
+        }
+        if time == segment.1 {
+            return segment.3;
+        }
+        // Round only the final value, as the crossing search does, so a
+        // point measurement agrees with the crossing at the same coordinate.
+        exact_value_at(&rational(time), segment)
+            .to_f64()
+            .expect("value between finite samples")
     }
 
     /// Endpoints of the segment ending at sample `next` (which has a predecessor).

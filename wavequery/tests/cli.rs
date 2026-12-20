@@ -2485,3 +2485,74 @@ fn auto_detection_reads_a_split_raw_signature() {
         assert_eq!(page["plots"][0]["title"], DC_TITLE);
     }
 }
+
+#[test]
+fn vcd_point_measurement_ignores_redundant_collinear_samples() {
+    let sparse = Scratch::write(
+        "ramp-sparse.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #3 r3 !",
+    );
+    let dense = Scratch::write(
+        "ramp-dense.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r1 ! #3 r3 !",
+    );
+    for (start, end) in [("0.21", "0.21"), ("0.21", "2")] {
+        let mut pages = Vec::new();
+        for file in [&sparse, &dense] {
+            let path = file.arg();
+            let (_, page) = ok(&[
+                "measure", &path, "--signal", "q", "--start", start, "--end", end,
+            ]);
+            pages.push(page);
+        }
+        for key in ["min", "max", "mean", "rms", "start", "end"] {
+            assert_eq!(pages[0][key], pages[1][key], "{start}..{end} {key}");
+        }
+        assert_eq!(pages[0]["min"], 0.21);
+    }
+}
+
+#[test]
+fn point_measurement_agrees_with_the_crossing_at_the_same_coordinate() {
+    // The signal is exactly 2^52 * (t - 1), so it is zero at t = 1.
+    let (v0, v1) = (-4503599627370496.0_f64, 216172782113783808.0_f64);
+    let vcd = Scratch::write(
+        "exact-zero.vcd",
+        format!("$var real 64 ! q $end $enddefinitions $end #0 r{v0:.0} ! #49 r{v1:.0} !"),
+    );
+    let raw = Scratch::write(
+        "exact-zero.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(v0)],
+                vec![Sample::Real(49.0), Sample::Real(v1)],
+            ],
+            false,
+        ),
+    );
+    for file in [&vcd, &raw] {
+        let path = file.arg();
+        let (_, page) = ok(&[
+            "measure",
+            &path,
+            "--signal",
+            "q",
+            "--start",
+            "1",
+            "--end",
+            "1",
+            "--settling-target",
+            "0",
+            "--settling-tol",
+            "0",
+        ]);
+        for key in ["min", "max", "mean", "rms"] {
+            assert_eq!(page[key], 0.0, "{key}");
+        }
+        assert_eq!(page["settling_time"].as_f64(), Some(1.0));
+        let (_, page) = ok(&["crossings", &path, "--signal", "q", "--threshold", "0"]);
+        assert_eq!(page["crossings"], json!([1.0]));
+    }
+}
