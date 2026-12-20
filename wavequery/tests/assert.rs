@@ -1660,8 +1660,8 @@ fn a_reference_diff_of_complex_ac_plots_passes_and_catches_drift() {
                 start: Time::Real(10.0),
                 end: Time::Real(10.0)
             }),
-            None,
-            None
+            Some(Sample::Complex(0.9960676824071726, -0.0625847782705717)),
+            Some(Sample::Complex(0.9960676824071726, 0.0625847782705717))
         )
     );
     assert_eq!(
@@ -2169,4 +2169,228 @@ fn samples_outside_the_window_are_left_out_of_a_counterexample() {
         slice(failure),
         [(Time::Real(4e-6), "v(out)", Sample::Real(1.0))]
     );
+}
+
+#[test]
+fn an_unfiltered_raw_diff_detects_missing_variables_and_plots() {
+    let dir = TempDir::new();
+    let both = text(&[(0.0, 0.0, 1.0), (1.0, 0.0, 1.0)]);
+    let one = "Title: partial\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n0 time time\n1 v(out) voltage\nValues:\n0 0\n1\n1 1\n1\n";
+    let reference = dir.write("reference.raw", both.repeat(2));
+    let candidate = dir.write("candidate.raw", one);
+    let report = run(&json!({
+        "targets": files(&[&candidate]),
+        "assertions": [
+            {"id":"all","kind":"diff","reference":reference},
+            {"id":"signal","kind":"diff","reference":reference,"signals":["v(out)"]},
+            {"id":"plot","kind":"diff","reference":reference,"plot":0},
+            {"id":"subset","kind":"diff","reference":reference,"signals":["v(out)"],"plot":0}
+        ]
+    }));
+    assert!(!report.pass);
+    assert_eq!(
+        (report.total_traces, report.passed, report.errored),
+        (1, 2, 4)
+    );
+    let errors: Vec<_> = faults(&report)
+        .iter()
+        .map(|f| {
+            (
+                f.plot_index,
+                f.assertion.as_deref(),
+                f.reason,
+                f.signal.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (Some(0), Some("all"), Problem::UnknownSignal, Some("v(in)")),
+            (Some(0), Some("plot"), Problem::UnknownSignal, Some("v(in)")),
+            (Some(1), Some("all"), Problem::UnknownPlot, None),
+            (Some(1), Some("signal"), Problem::UnknownPlot, None),
+        ]
+    );
+}
+
+#[test]
+fn running_validates_deserialized_and_mutated_manifests() {
+    let dir = TempDir::new();
+    let candidate = dir.write("candidate.vcd", VCD);
+    let valid = json!({
+        "targets": files(&[&candidate]),
+        "assertions":[{"id":"low","kind":"equals","signal":"top.clk","expected":"0","times":[5]}]
+    });
+    let mut invalid = valid.clone();
+    invalid["max_counterexamples"] = json!(0);
+    let decoded: Manifest = serde_json::from_value(invalid).unwrap();
+    let mut mutated = manifest(&valid);
+    mutated.max_counterexamples = 0;
+    for report in [decoded.run(), mutated.run()] {
+        assert!(!report.pass);
+        assert_eq!(
+            (
+                report.total_traces,
+                report.total_assertions,
+                report.total_records
+            ),
+            (0, 0, 1)
+        );
+        let fault = faults(&report)[0];
+        assert_eq!(fault.reason, Problem::InvalidManifest);
+        assert!(fault.message.contains("max_counterexamples"));
+    }
+}
+
+#[test]
+fn delay_validates_programmatic_bounds_and_handles_the_largest_slice_limit() {
+    let dir = TempDir::new();
+    let raw = dir.write("step.raw", text(&STEP));
+    let mut manifest = manifest(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [{"id":"delay","kind":"delay","from":"v(in)","to":"v(out)",
+            "from_threshold":0.5,"to_threshold":0.5,"max":0.0}]
+    }));
+    manifest.max_events = usize::MAX;
+    let report = manifest.run();
+    assert_eq!(report.failed, 1);
+    assert!(!failures(&report)[0].truncated);
+
+    for (field, bad_value) in [("max", f64::NAN), ("start", f64::INFINITY)] {
+        let mut invalid = manifest.clone();
+        let wavequery::assert::Check::Delay { max, start, .. } = &mut invalid.assertions[0].check
+        else {
+            unreachable!()
+        };
+        *if field == "max" { max } else { start } = Some(bad_value);
+        let report = invalid.run();
+        assert!(!report.pass);
+        let fault = faults(&report)[0];
+        assert_eq!(fault.reason, Problem::InvalidManifest);
+        assert!(fault.message.contains(field));
+    }
+}
+
+#[test]
+fn an_explicitly_empty_diff_selection_is_invalid() {
+    let value = json!({
+        "targets": files(&["candidate.vcd"]),
+        "assertions":[{"id":"golden","kind":"diff","reference":"ref.vcd","signals":[]}]
+    });
+    let error = Manifest::from_json(&value.to_string()).unwrap_err();
+    assert!(error.to_string().contains("signals"));
+}
+
+#[test]
+fn diff_limits_retain_one_record_and_count_all_intervals() {
+    let dir = TempDir::new();
+    let reference = dir.write("ref.vcd", VCD);
+    let candidate = dir.write(
+        "candidate.vcd",
+        VCD.replace("#5 1!", "#5 0!").replace("#15 1!", "#15 0!"),
+    );
+    let compare = |candidate: &str, reference: &str, signals: Value| {
+        run(&json!({
+            "targets": files(&[candidate]), "max_counterexamples":1,
+            "assertions":[{"id":"golden","kind":"diff","reference":reference,"signals":signals}]
+        }))
+    };
+    let check = |report: Report, total| {
+        assert!(!report.pass && report.truncated);
+        assert_eq!(
+            (report.failed, report.total_records, report.records.len()),
+            (1, total, 1)
+        );
+    };
+    check(compare(&candidate, &reference, json!(["top.clk"])), 2);
+
+    let baseline = [
+        (0., 0., 0.),
+        (1., 0., 0.),
+        (2., 0., 0.),
+        (3., 0., 0.),
+        (4., 0., 0.),
+    ];
+    let reference = dir.write("ref.raw", text(&baseline));
+    let mut pulses = baseline;
+    pulses[1] = (1., 1., 1.);
+    pulses[3] = (3., 1., 1.);
+    let candidate = dir.write("candidate.raw", text(&pulses));
+    check(compare(&candidate, &reference, json!(["v(in)"])), 2);
+    check(
+        compare(&candidate, &reference, json!(["v(in)", "v(out)"])),
+        4,
+    );
+}
+
+#[test]
+fn a_mixed_timescale_diff_keeps_the_physical_interval_and_values() {
+    let dir = TempDir::new();
+    let trace = "$timescale 1ns $end\n$var wire 1 ! q $end\n$enddefinitions $end\n#0 0!\n";
+    let reference = dir.write(
+        "ref.vcd",
+        format!("{trace}#5 1!\n#6 0!\n#15 1!\n#25 0!\n#40\n"),
+    );
+    let candidate = dir.write(
+        "cand.vcd",
+        format!("{}#2 0!\n#4\n", trace.replace("1ns", "10ns")),
+    );
+    let report = run(&json!({
+        "targets": files(&[&candidate]),
+        "assertions":[{"id":"golden","kind":"diff","reference":reference}]
+    }));
+    let json: Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+    assert_eq!(report.total_records, 2);
+    let first = &json["records"][0];
+    assert_eq!(first["at"], json!({"fs":5_000_000}));
+    assert_eq!(
+        first["window"],
+        json!({"start":{"fs":5_000_000},"end":{"fs":6_000_000}})
+    );
+    assert_eq!(
+        (&first["expected"], &first["actual"]),
+        (&json!("1"), &json!("0"))
+    );
+    assert_eq!(first["samples"], json!([]));
+    assert_eq!(
+        json["records"][1]["samples"],
+        json!([{"at":{"fs":20_000_000},"signal":"q","value":"0"}])
+    );
+}
+
+#[test]
+fn a_complex_diff_reports_interpolated_values_between_candidate_samples() {
+    let dir = TempDir::new();
+    let ac = |count, points| {
+        format!("Title: ac\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: 2\nNo. Points: {count}\nVariables:\n0 frequency frequency\n1 z voltage\nValues:\n{points}")
+    };
+    let reference = dir.write("ref.raw", ac(3, "0 1,0\n0,2\n1 2,0\n5,6\n2 3,0\n4,0\n"));
+    let candidate = dir.write("candidate.raw", ac(2, "0 1,0\n0,2\n1 3,0\n4,0\n"));
+    for (trace, oracle, expected, actual) in [
+        (
+            &candidate,
+            &reference,
+            Sample::Complex(5., 6.),
+            Sample::Complex(2., 1.),
+        ),
+        (
+            &reference,
+            &candidate,
+            Sample::Complex(2., 1.),
+            Sample::Complex(5., 6.),
+        ),
+    ] {
+        let report = run(&json!({
+            "targets": files(&[trace]),
+            "assertions":[{"id":"golden","kind":"diff","reference":oracle}]
+        }));
+        assert_eq!(report.total_records, 1);
+        let failure = failures(&report)[0];
+        assert_eq!(failure.at, Some(Time::Real(2.)));
+        assert_eq!(
+            (&failure.expected, &failure.actual),
+            (&Some(expected), &Some(actual))
+        );
+    }
 }
