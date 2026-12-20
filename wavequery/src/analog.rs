@@ -285,9 +285,7 @@ impl<'a> Waveform<'a> {
         }
         // Round only the final value, as the crossing search does, so a
         // point measurement agrees with the crossing at the same coordinate.
-        exact_value_at(&rational(time), segment)
-            .to_f64()
-            .expect("value between finite samples")
+        interpolated(time, segment)
     }
 
     /// Endpoints of the segment ending at sample `next` (which has a predecessor).
@@ -417,6 +415,52 @@ fn exact_value_at(t: &BigRational, (t0, t1, v0, v1): (f64, f64, f64, f64)) -> Bi
     let (t0, v0) = (rational(t0), rational(v0));
     let offset = (t - &t0) * (rational(v1) - &v0) / (rational(t1) - t0);
     v0 + offset
+}
+
+/// The value at `t` on a segment, rounded once from the exact result.
+fn interpolated(t: f64, segment: (f64, f64, f64, f64)) -> f64 {
+    exact_in_floats(t, segment).unwrap_or_else(|| {
+        exact_value_at(&rational(t), segment)
+            .to_f64()
+            .expect("value between finite samples")
+    })
+}
+
+/// `a + b` when it is exactly representable (Knuth's two-sum residue is zero).
+fn exact_sum(a: f64, b: f64) -> Option<f64> {
+    let sum = a + b;
+    let virtual_b = sum - a;
+    let residue = (a - (sum - virtual_b)) + (b - virtual_b);
+    (sum.is_finite() && residue == 0.0).then_some(sum)
+}
+
+/// A product or quotient is usable when it is zero or far from the limits
+/// where its fused-multiply-add residue could overflow or underflow.
+fn in_exact_range(x: f64) -> bool {
+    x == 0.0 || (1e-200..1e200).contains(&x.abs())
+}
+
+/// Evaluates the segment in floating point and returns the result only when
+/// every step was exact, so it equals the rational evaluation. `None` sends
+/// the caller to the rational path.
+fn exact_in_floats(t: f64, (t0, t1, v0, v1): (f64, f64, f64, f64)) -> Option<f64> {
+    let dt = exact_sum(t, -t0)?;
+    let dv = exact_sum(v1, -v0)?;
+    let width = exact_sum(t1, -t0)?;
+    let product = dt * dv;
+    if !in_exact_range(product)
+        || (product == 0.0 && dt != 0.0 && dv != 0.0)
+        || dt.mul_add(dv, -product) != 0.0
+    {
+        return None;
+    }
+    let offset = product / width;
+    if !in_exact_range(offset) || offset.mul_add(width, -product) != 0.0 {
+        return None;
+    }
+    let value = exact_sum(v0, offset)?;
+    // The rational path yields a positive zero.
+    Some(if value == 0.0 { 0.0 } else { value })
 }
 
 fn compare_on_segment(t: &BigRational, segment: (f64, f64, f64, f64), level: f64) -> Ordering {
@@ -588,9 +632,7 @@ impl EventTime {
         // Invert the original segment exactly and round only the resulting
         // coordinate. Rounding the fraction first can move an exact crossing
         // by a whole tick or even outside its own point window.
-        let rounded = exact_value_at(&rational(level), (v0, v1, t0, t1))
-            .to_f64()
-            .expect("event time between finite samples");
+        let rounded = interpolated(level, (v0, v1, t0, t1));
         Self {
             rounded,
             segment: Some(LevelCrossing {
@@ -982,6 +1024,37 @@ mod tests {
         let wide = waveform(&time, &value);
         assert_eq!(wide.settling_time(0.0, 1.0, 0.0, 1.0).unwrap(), Some(0.0));
         assert_eq!(wide.settling_time(0.0, end, -2.0, 1.0).unwrap(), None);
+    }
+
+    #[test]
+    fn the_exact_float_path_agrees_with_rational_interpolation() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut fast = 0;
+        for i in 0..20_000 {
+            // Small integers and halves often take the fast path; the wide
+            // draws force the rational fallback.
+            let scale = if i % 4 == 0 { 1e-3 } else { 0.5 };
+            let draw = |bits: u64| ((bits % 4001) as f64 - 2000.0) * scale;
+            let t0 = draw(next());
+            let t1 = t0 + 1.0 + (next() % 64) as f64 * scale.abs();
+            let t = t0 + (next() % 1000) as f64 / 1000.0 * (t1 - t0);
+            let (v0, v1) = (draw(next()), draw(next()));
+            let segment = (t0, t1, v0, v1);
+            let exact = exact_value_at(&rational(t), segment).to_f64().unwrap();
+            let expected = if exact == 0.0 { 0.0 } else { exact };
+            if let Some(value) = exact_in_floats(t, segment) {
+                fast += 1;
+                assert_eq!(value.to_bits(), expected.to_bits(), "{segment:?} at {t}");
+            }
+            assert_eq!(interpolated(t, segment), expected);
+        }
+        assert!(fast > 1000, "the fast path was taken {fast} times");
     }
 
     #[test]
