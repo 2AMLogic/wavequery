@@ -2770,3 +2770,28 @@ fn a_complex_diff_reports_interpolated_values_between_candidate_samples() {
         );
     }
 }
+
+#[test]
+fn bounds_parsed_from_json_text_keep_adjacent_floats_distinct() {
+    // 0.9999999999999999 is the f64 just below 1.0; lossy JSON number parsing
+    // would round the manifest bound up to 1.0.
+    let below_one = 0.999_999_999_999_999_9_f64;
+    assert!(below_one < 1.0);
+    let dir = TempDir::new();
+    let one = dir.write("one.raw", text(&[(0.0, 1.0, 1.0), (1e-6, 1.0, 1.0)]));
+    let edge = dir.write(
+        "edge.raw",
+        text(&[(0.0, below_one, below_one), (1e-6, below_one, below_one)]),
+    );
+    let manifest = |signal_file: &str, bound: &str| {
+        Manifest::from_json(&format!(
+            r#"{{"targets":[{{"source":"files","paths":["{signal_file}"]}}],"assertions":[{{"id":"b","kind":"bounds","signal":"v(out)",{bound}}}]}}"#
+        ))
+        .expect("a valid manifest")
+    };
+    let above = manifest(&one, r#""max": 0.9999999999999999"#).run();
+    assert!(!above.pass, "1.0 exceeds a maximum of 0.9999999999999999");
+    assert_eq!(failures(&above)[0].reason, Violation::AboveMax);
+    let at = manifest(&edge, r#""min": 0.9999999999999999"#).run();
+    assert!(at.pass, "a value equal to the minimum must pass");
+}
