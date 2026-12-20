@@ -43,13 +43,14 @@
 //! - **Analog checks** (`bounds`, `overshoot`, `settling`, `crossings`,
 //!   `delay`, `mean`, `rms`) need a real rawfile plot and measure with
 //!   [`crate::analog`]. `start` and `end` are coordinates on the plot's scale,
-//!   default to the whole sampled range, and must lie inside it.
+//!   default to the whole sampled range, and must lie inside it. Each named
+//!   variable must be unique within its plot.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
-//!   and dependent variables. `time_tol_fs` applies to VCD traces only. When
-//!   their tick sizes differ, counterexample coordinates use exact femtoseconds,
-//!   serialized as `{"fs": 5000000}`.
+//!   and uniquely named dependent variables. `time_tol_fs` applies to VCD
+//!   traces only. When their tick sizes differ, counterexample coordinates
+//!   use exact femtoseconds, serialized as `{"fs": 5000000}`.
 //! - `plot` restricts an assertion to one rawfile plot by index, or to every
 //!   plot with that `Plotname:`.
 //!
@@ -93,7 +94,7 @@ use crate::diff::{
     VcdMismatchKind,
 };
 use crate::model::{self, Declaration, Logic, SignalId, Value};
-use crate::spice_raw::{Plot, RawFile, Signal};
+use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
 use crate::vcd::parse_vcd;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
@@ -223,15 +224,16 @@ pub enum Check {
         /// The clock edges to sample at. Rising when absent.
         #[serde(default)]
         edge: Option<Edge>,
-        /// The first tick of the window. Zero when absent.
+        /// The first tick of the clock window. Defaults to zero. Requires `clock`.
         #[serde(default)]
         start: Option<u64>,
-        /// The last tick of the window. The last timestamp when absent.
+        /// The last tick of the clock window. Defaults to the last timestamp.
+        /// Requires `clock`.
         #[serde(default)]
         end: Option<u64>,
     },
     /// A signal holds no `x` or `z` bit, and is never without a value, over
-    /// the closed window.
+    /// the closed window. At each tick, only its final write takes effect.
     #[serde(rename = "no_x_z")]
     NoXz {
         /// The signal, by its VCD path.
@@ -673,6 +675,11 @@ impl Manifest {
                     )));
                 }
                 match (times, clock) {
+                    (Some(_), None) if start.is_some() || end.is_some() => {
+                        return Err(invalid(format!(
+                            "assertion `{id}`: `start` and `end` require `clock` and cannot be used with `times`"
+                        )));
+                    }
                     (Some(times), None) if !times.is_empty() => {}
                     (None, Some(_)) => {}
                     (Some(_), None) => {
@@ -1789,16 +1796,13 @@ impl<'a, 'f> Digital<'a, 'f> {
             }
             Some(Value::Real(_)) => false,
         };
-        let value_at = |tick| self.trace.value_at(signal, tick);
+        let initial = self.trace.value_at(signal, start);
         let mut runs = Vec::new();
-        let mut open = unknown(value_at(start)).then_some((start, value_at(start)));
-        for change in self
-            .trace
-            .transitions(signal)
-            .into_iter()
-            .flatten()
-            .filter(|change| start < change.time && change.time <= end)
-        {
+        let mut open = unknown(initial).then_some((start, initial));
+        let changes = self.trace.transitions(signal).unwrap_or_default();
+        let first = changes.partition_point(|change| change.time <= start);
+        let last = changes.partition_point(|change| change.time <= end);
+        for change in effective_changes(&changes[first..last]) {
             if let Some(run) = open.take() {
                 runs.push((run.0, change.time, run.1));
             }
@@ -1997,6 +2001,13 @@ fn vcd_window(
     }
 }
 
+/// The final write at each tick of a single signal's timeline.
+fn effective_changes(changes: &[model::Transition]) -> impl Iterator<Item = &model::Transition> {
+    changes
+        .chunk_by(|a, b| a.time == b.time)
+        .filter_map(|writes| writes.last())
+}
+
 fn vcd_slice(
     trace: &model::Trace,
     signal: SignalId,
@@ -2006,20 +2017,20 @@ fn vcd_slice(
     max_events: usize,
     coordinate: impl Fn(u64) -> Time,
 ) -> (Vec<Event>, bool) {
-    let empty: &[model::Transition] = &[];
-    let changes = trace.transitions(signal).unwrap_or(empty);
+    let changes = trace.transitions(signal).unwrap_or_default();
     let first = changes.partition_point(|change| change.time < start);
     let last = changes.partition_point(|change| change.time <= end);
-    let kept = (last - first).min(max_events);
-    let samples = changes[first..first + kept]
-        .iter()
+    let mut changes = effective_changes(&changes[first..last]);
+    let samples = changes
+        .by_ref()
+        .take(max_events)
         .map(|change| Event {
             at: coordinate(change.time),
             signal: name.to_owned(),
             value: logic_text(&change.value),
         })
         .collect();
-    (samples, last - first > kept)
+    (samples, changes.next().is_some())
 }
 
 /// The samples of a signal inside `[start, end]`, the first `max_events` of
@@ -2082,13 +2093,18 @@ impl<'a> Real<'a> {
                 ),
             ));
         }
-        let Some(signal) = plot.signal(name) else {
-            return Err(frame.fault(
+        let signal = plot.unique_signal(name).map_err(|err| match err {
+            SignalLookupError::Unknown => frame.fault(
                 Some(name),
                 Problem::UnknownSignal,
                 format!("no variable named `{name}` in {}", frame.place()),
-            ));
-        };
+            ),
+            SignalLookupError::Ambiguous => frame.fault(
+                Some(name),
+                Problem::AmbiguousSignal,
+                format!("several variables are named `{name}` in {}", frame.place()),
+            ),
+        })?;
         let (Signal::Real(time), Signal::Real(value)) = (plot.scale(), signal) else {
             return Err(frame.fault(
                 Some(name),
@@ -2808,11 +2824,24 @@ fn diff_raw(frame: &Frame, diff: &Diff, reference: &RawFile, index: usize, plot:
     let names: Vec<&str> = match diff.signals {
         Some(signals) => signals.iter().map(String::as_str).collect(),
         None => {
-            fn dependent_names(plot: &Plot) -> BTreeSet<&str> {
-                plot.variables()[1..].iter().map(|v| v.name()).collect()
+            fn dependent_names(plot: &Plot) -> Result<BTreeSet<&str>, DiffError> {
+                let scale = plot.variables()[0].name();
+                let mut names = BTreeSet::from([scale]);
+                for variable in &plot.variables()[1..] {
+                    if !names.insert(variable.name()) {
+                        return Err(DiffError::AmbiguousSignal(variable.name().to_owned()));
+                    }
+                }
+                names.remove(scale);
+                Ok(names)
             }
-            let candidate_names = dependent_names(plot);
-            let reference_names = dependent_names(reference_plot);
+            let (candidate_names, reference_names) =
+                match (dependent_names(plot), dependent_names(reference_plot)) {
+                    (Ok(candidate), Ok(reference)) => (candidate, reference),
+                    (Err(err), _) | (_, Err(err)) => {
+                        return Outcome::Errored(diff_fault(frame, err))
+                    }
+                };
             if let Some(missing) = reference_names
                 .symmetric_difference(&candidate_names)
                 .next()

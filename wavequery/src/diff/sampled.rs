@@ -1,6 +1,6 @@
 use super::{validate_tolerances, DiffError, ErrorAtPoint, Interval, Magnitude};
 use crate::analog::{self, linear_at, Waveform};
-use crate::spice_raw::{Complex, Plot, Signal};
+use crate::spice_raw::{Complex, Plot, Signal, SignalLookupError};
 
 /// Compare on the shared domain by default, with zero amplitude tolerance.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +97,8 @@ fn compare_real(
 /// Compare a named variable in two real or two complex plots. Both scales
 /// must be finite and strictly increasing. AC uses the real part of frequency,
 /// interpolates real and imaginary components linearly in Hz, and applies the
-/// same tolerance rule as [`diff_waveforms`] using complex moduli.
+/// same tolerance rule as [`diff_waveforms`] using complex moduli. The
+/// variable name must resolve to a single column in each plot.
 pub fn diff_raw_plots(
     a: &Plot,
     b: &Plot,
@@ -118,9 +119,12 @@ pub(crate) fn diff_raw_plots_with_values(
     if a.is_complex() != b.is_complex() {
         return Err(DiffError::KindMismatch);
     }
-    let unknown = || DiffError::UnknownSignal(variable.into());
-    let left = a.signal(variable).ok_or_else(unknown)?;
-    let right = b.signal(variable).ok_or_else(unknown)?;
+    let lookup_error = |err| match err {
+        SignalLookupError::Unknown => DiffError::UnknownSignal(variable.into()),
+        SignalLookupError::Ambiguous => DiffError::AmbiguousSignal(variable.into()),
+    };
+    let left = a.unique_signal(variable).map_err(lookup_error)?;
+    let right = b.unique_signal(variable).map_err(lookup_error)?;
     // Each plot stores its scale and all its variables in the same sample format.
     match (a.scale(), left, b.scale(), right) {
         (

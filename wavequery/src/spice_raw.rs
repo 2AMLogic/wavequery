@@ -131,6 +131,11 @@ impl<'a> Signal<'a> {
     }
 }
 
+pub(crate) enum SignalLookupError {
+    Unknown,
+    Ambiguous,
+}
+
 /// One analysis of a rawfile: its header, its variables and their samples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plot {
@@ -190,6 +195,19 @@ impl Plot {
             .iter()
             .position(|variable| variable.name == name)?;
         self.signal_at(index)
+    }
+
+    pub(crate) fn unique_signal(&self, name: &str) -> Result<Signal<'_>, SignalLookupError> {
+        let mut matches = self
+            .variables
+            .iter()
+            .enumerate()
+            .filter(|(_, variable)| variable.name == name);
+        let (index, _) = matches.next().ok_or(SignalLookupError::Unknown)?;
+        if matches.next().is_some() {
+            return Err(SignalLookupError::Ambiguous);
+        }
+        self.signal_at(index).ok_or(SignalLookupError::Unknown)
     }
 
     /// The samples of the variable at `index` of [`Plot::variables`].

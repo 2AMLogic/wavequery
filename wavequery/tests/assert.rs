@@ -508,6 +508,67 @@ fn a_value_that_goes_unknown_at_the_last_tick_still_counts() {
 }
 
 #[test]
+fn no_x_z_uses_the_final_write_at_each_tick_throughout_the_window() {
+    let dir = TempDir::new();
+    let vcd = dir.write(
+        "same_tick.vcd",
+        "$timescale 1ns $end $scope module top $end $var wire 1 ! q $end $upscope $end $enddefinitions $end #0 0! #5 x! 0! #10 0! z!",
+    );
+    let report = run(&json!({
+        "targets": files(&[&vcd]),
+        "max_events": 1,
+        "assertions": [
+            {"id":"known_end","kind":"no_x_z","signal":"top.q","start":4,"end":5},
+            {"id":"known_start","kind":"no_x_z","signal":"top.q","start":5,"end":5},
+            {"id":"unknown_end","kind":"no_x_z","signal":"top.q","start":9,"end":10},
+            {"id":"unknown_start","kind":"no_x_z","signal":"top.q","start":10,"end":10}
+        ]
+    }));
+    assert_eq!((report.passed, report.failed, report.errored), (2, 2, 0));
+    let failures = failures(&report);
+    assert_eq!(failures[0].assertion, "unknown_end");
+    assert_eq!(failures[1].assertion, "unknown_start");
+    for failure in failures {
+        assert_eq!(failure.at, Some(Time::Tick(10)));
+        assert_eq!(failure.actual, logic("z"));
+        assert_eq!(
+            slice(failure),
+            [(Time::Tick(10), "top.q", Sample::Logic("z".into()))]
+        );
+        assert!(!failure.truncated);
+    }
+}
+
+#[test]
+fn explicit_sample_times_reject_a_clock_window() {
+    let dir = TempDir::new();
+    let vcd = dir.write("sample.vcd", VCD);
+    for window in [
+        json!({"start": 50}),
+        json!({"end": 60}),
+        json!({"start": 50, "end": 60}),
+    ] {
+        let mut check = json!({
+            "id":"sample","kind":"equals","signal":"top.clk","expected":"0","times":[0]
+        });
+        check
+            .as_object_mut()
+            .unwrap()
+            .extend(window.as_object().unwrap().clone());
+        let value = json!({"targets": files(&[&vcd]), "assertions": [check]});
+        let message = Manifest::from_json(&value.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`sample`") && message.contains("`clock`"));
+        let decoded: Manifest = serde_json::from_value(value).unwrap();
+        let report = decoded.run();
+        assert!(!report.pass);
+        assert_eq!(report.total_traces, 0);
+        assert_eq!(faults(&report)[0].reason, Problem::InvalidManifest);
+    }
+}
+
+#[test]
 fn digital_checks_need_a_digital_signal_a_known_one_and_a_reachable_clock() {
     let dir = TempDir::new();
     let vcd = dir.write("ok.vcd", VCD);
@@ -2210,6 +2271,81 @@ fn an_unfiltered_raw_diff_detects_missing_variables_and_plots() {
             (Some(0), Some("plot"), Problem::UnknownSignal, Some("v(in)")),
             (Some(1), Some("all"), Problem::UnknownPlot, None),
             (Some(1), Some("signal"), Problem::UnknownPlot, None),
+        ]
+    );
+}
+
+#[test]
+fn raw_checks_report_duplicate_names_on_either_side_of_a_comparison() {
+    let dir = TempDir::new();
+    let duplicate = |second_value| {
+        text(&[(0.0, 0.0, 0.0), (1.0, 0.0, second_value)]).replace("v(in)", "v(out)")
+    };
+    let reference = dir.write("reference.raw", duplicate(0.0));
+    let changed = dir.write("changed.raw", duplicate(10.0));
+    let single = dir.write(
+        "single.raw",
+        "Title: partial\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n0 time time\n1 v(out) voltage\nValues:\n0 0\n0\n1 1\n0\n",
+    );
+    let report = run(&json!({
+        "targets": files(&[&changed, &single]),
+        "assertions": [
+            {"id":"all","kind":"diff","reference":reference},
+            {"id":"named","kind":"diff","reference":reference,"signals":["v(out)"]},
+            {"id":"other","kind":"diff","reference":single,"signals":["v(out)"]},
+            {"id":"bounds","kind":"bounds","signal":"v(out)","max":1},
+            {"id":"scale","kind":"diff","reference":reference,"signals":["time"]}
+        ]
+    }));
+    assert!(!report.pass);
+    assert_eq!((report.passed, report.failed, report.errored), (4, 0, 6));
+    assert_eq!(
+        faults(&report)
+            .iter()
+            .map(|fault| (
+                file(fault.trace_path.as_deref()),
+                fault.assertion.as_deref(),
+                fault.reason,
+                fault.signal.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "changed.raw",
+                Some("all"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
+            (
+                "changed.raw",
+                Some("named"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
+            (
+                "changed.raw",
+                Some("other"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
+            (
+                "changed.raw",
+                Some("bounds"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
+            (
+                "single.raw",
+                Some("all"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
+            (
+                "single.raw",
+                Some("named"),
+                Problem::AmbiguousSignal,
+                Some("v(out)")
+            ),
         ]
     );
 }
