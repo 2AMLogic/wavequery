@@ -100,6 +100,7 @@ use crate::vcd::parse_vcd;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -1145,8 +1146,10 @@ fn sweep(dir: &Path, extensions: Option<&[String]>) -> std::io::Result<Vec<PathB
     Ok(found)
 }
 
+// Path equality ignores some spelling differences that affect whether a
+// file can be opened (such as a trailing separator on a regular file).
 #[derive(Default)]
-struct References(BTreeMap<PathBuf, Result<Loaded, (Problem, String)>>);
+struct References(BTreeMap<OsString, Result<Loaded, (Problem, String)>>);
 
 impl References {
     fn load(manifest: &Manifest) -> Self {
@@ -1154,7 +1157,7 @@ impl References {
         for assertion in &manifest.assertions {
             if let Check::Diff { reference, .. } = &assertion.check {
                 references
-                    .entry(reference.clone())
+                    .entry(reference.as_os_str().to_owned())
                     .or_insert_with(|| load(reference));
             }
         }
@@ -1162,7 +1165,7 @@ impl References {
     }
 
     fn get(&self, path: &Path) -> Option<&Result<Loaded, (Problem, String)>> {
-        self.0.get(path)
+        self.0.get(path.as_os_str())
     }
 }
 
@@ -2549,15 +2552,12 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(fault) => return Outcome::Errored(fault),
         };
         let mut failures = self.frame.failures();
-        let mut next = 0;
+        let mut responses = responses.into_iter();
         for &start in &triggers {
-            // The first response at or after the trigger that no earlier
-            // trigger has taken.
-            let found = responses[next..]
-                .iter()
-                .position(|&t| t >= start)
-                .map(|index| next + index);
-            let Some(index) = found else {
+            // Take the first unused response at or after this trigger.
+            // Even an unsuccessful search consumes expired responses,
+            // which cannot match any later trigger.
+            let Some(end) = responses.find(|&t| t >= start) else {
                 failures.record(|| {
                     let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
                     self.point_evidence(&mut failure, &trigger, span, start);
@@ -2565,8 +2565,6 @@ impl<'a, 'f> Analog<'a, 'f> {
                 });
                 continue;
             };
-            next = index + 1;
-            let end = responses[index];
             let measured = end - start;
             let violated = |bound: Option<f64>, low: bool| {
                 bound.filter(|&bound| {

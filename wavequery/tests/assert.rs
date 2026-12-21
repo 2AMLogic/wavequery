@@ -1434,6 +1434,50 @@ fn dc_and_ac_fixtures_measure_sweeps_and_refuse_complex_samples() {
 }
 
 #[test]
+fn delay_counts_every_trigger_after_responses_expire() {
+    let dir = TempDir::new();
+    let raw = dir.write(
+        "expired.raw",
+        text(&[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 1.0),
+            (2.0, 0.0, 0.0),
+            (3.0, 0.0, 1.0),
+            (4.0, 0.0, 0.0),
+            (5.0, 1.0, 0.0),
+            (6.0, 0.0, 0.0),
+            (7.0, 1.0, 0.0),
+            (8.0, 0.0, 0.0),
+            (9.0, 1.0, 0.0),
+        ]),
+    );
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "max_counterexamples": 1,
+        "max_records": 1,
+        "assertions": [{
+            "id":"delay","kind":"delay","from":"v(in)","from_threshold":0.5,
+            "from_edge":"rising","to":"v(out)","to_threshold":0.5,
+            "to_edge":"rising","max":1.0
+        }]
+    }));
+    assert_eq!(
+        (
+            report.pass,
+            report.failed,
+            report.errored,
+            report.total_records,
+            report.truncated
+        ),
+        (false, 1, 0, 3, true)
+    );
+    assert_eq!(report.records.len(), 1);
+    let failure = failures(&report)[0];
+    assert_eq!(failure.reason, Violation::NoResponse);
+    assert_eq!(failure.at, Some(Time::Real(4.5)));
+}
+
+#[test]
 fn repeated_violations_keep_the_first_record_and_count_every_failure() {
     let dir = TempDir::new();
     let vcd = dir.write("digital.vcd", VCD);
@@ -2141,6 +2185,41 @@ fn a_reference_that_cannot_be_used_is_reported_for_every_candidate() {
         ]
     );
     assert!(faults[0].message.contains("golden.vcd"));
+}
+
+#[cfg(unix)]
+#[test]
+fn reference_cache_preserves_unreadable_path_spellings_in_both_orders() {
+    let dir = TempDir::new();
+    let vcd = dir.write("gold.vcd", VCD);
+    let raw = dir.write("gold.raw", text(&STEP));
+    for reference in [vcd, raw] {
+        // A trailing separator on a regular file fails to open on Unix,
+        // even though Path equality ignores the separator.
+        let unreadable = format!("{reference}/");
+        let good = json!({"id":"good","kind":"diff","reference":reference});
+        let bad = json!({"id":"bad","kind":"diff","reference":unreadable});
+        for assertions in [[good.clone(), bad.clone()], [bad, good]] {
+            let report = run(&json!({
+                "targets": files(&[&reference]),
+                "assertions": assertions
+            }));
+            assert_eq!(
+                (
+                    report.pass,
+                    report.passed,
+                    report.failed,
+                    report.errored,
+                    report.total_records
+                ),
+                (false, 1, 0, 1, 1)
+            );
+            let fault = faults(&report)[0];
+            assert_eq!(fault.assertion.as_deref(), Some("bad"));
+            assert_eq!(fault.reason, Problem::CannotRead);
+            assert!(fault.message.contains(&unreadable));
+        }
+    }
 }
 
 #[test]
