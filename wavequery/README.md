@@ -1,6 +1,6 @@
 # wavequery
 
-Agent-first MIT Rust CLI and JSON query engine over VCD, FST, and SPICE raw waveforms. See the [workspace README](../README.md) for the plan; this page documents the `wq` command.
+Agent-first MIT Rust library and CLI for VCD and SPICE raw waveforms: analog measurements, waveform comparison and bounded, deterministic JSON queries. See the [workspace README](../README.md) for the plan; this page documents the `wq` command.
 
 ## `wq`
 
@@ -104,11 +104,15 @@ For a rawfile, with the selected plot and its scale:
     wq info counter.vcd
     {"format":"vcd",...,"date":"Tuesday noon","version":"synthetic bench","end_time":20,"scopes":2,"signals":9}
 
-For a rawfile, one entry per plot, cut at `--limit`. A plot with no points
-has `null` bounds:
+For a rawfile, one entry per plot, cut at `--limit`:
 
-    wq info multi.raw --limit 2
-    {"format":"raw",...,"limit":2,"plots":[{"index":0,"plotname":"AC Analysis","title":"...","date":"...","flags":["complex"],"points":2,"variables":4,"scale":{"name":"frequency","kind":"frequency","start":{"re":1.0,"im":4.7e-310},"end":{"re":10.0,"im":4.7e-310}}},{...}],"truncated":true}
+    wq info tests/fixtures/multi_binary.raw --limit 2
+    {"format":"raw",...,"limit":2,"plots":[{"index":0,"plotname":"AC Analysis","title":"...","date":"...","flags":["complex"],"points":2,"variables":4,"scale":{"name":"frequency","kind":"frequency","start":{...},"end":{...}}},{...}],"truncated":true}
+
+`title`, `date`, the scale bounds and the second plot are elided. ngspice
+never sets the imaginary part of `frequency`, so it differs from one run to
+the next ([fixtures](tests/fixtures/README.md)). A plot with no points has
+`null` bounds.
 
 `signals` lists signals in file order. `--filter` keeps names that contain
 the text. `--scope` keeps the declarations whose scope path is the prefix or
