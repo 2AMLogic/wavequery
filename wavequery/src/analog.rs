@@ -168,32 +168,16 @@ impl<'a> Waveform<'a> {
         tolerance: f64,
     ) -> Result<Option<f64>, Error> {
         Ok(self
-            .settling_entry(start, end, target, tolerance)?
-            .map(EventTime::time))
-    }
-
-    /// The same entry as [`Self::settling_time`], retaining its segment for
-    /// callers that need to check the precision of the timestamp.
-    pub fn settling_entry(
-        &self,
-        start: f64,
-        end: f64,
-        target: f64,
-        tolerance: f64,
-    ) -> Result<Option<EventTime>, Error> {
-        let settled = self.settling_entry_in(
-            TimeBound::Binary(start),
-            TimeBound::Binary(end),
-            target,
-            tolerance,
-        )?;
-        Ok(settled.map(|entry| match entry {
-            SettlingEntry::WindowStart => EventTime {
-                rounded: start,
-                segment: None,
-            },
-            SettlingEntry::BandEntry(event) => event,
-        }))
+            .settling_entry_in(
+                TimeBound::Binary(start),
+                TimeBound::Binary(end),
+                target,
+                tolerance,
+            )?
+            .map(|entry| match entry {
+                SettlingEntry::WindowStart => start,
+                SettlingEntry::BandEntry(event) => event.time(),
+            }))
     }
 
     /// Settling entry using the requested coordinates for inclusive band membership.
