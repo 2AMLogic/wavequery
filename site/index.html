@@ -3,121 +3,77 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>wavequery // Agent-First VCD &amp; SPICE Waveform Query Engine (2AM Logic)</title>
-  <meta name="description" content="Query IEEE 1364 VCD and ngspice SPICE .raw waveforms into bounded, deterministic JSON. MIT-licensed Rust compiled to WebAssembly.">
-  <meta property="og:title" content="wavequery // VCD &amp; SPICE Waveform Query Engine">
+  <title>wavequery // VCD &amp; SPICE Waveform Engine | 2AM Logic</title>
+  <meta name="description" content="Query IEEE 1364 VCD and ngspice SPICE .raw waveforms into bounded, deterministic JSON in WebAssembly.">
+  <meta property="og:title" content="wavequery // VCD &amp; SPICE Waveform Engine | 2AM Logic">
   <meta property="og:description" content="Interactive Rust-to-WebAssembly digital logic analyzer, analog SPICE measurement engine, and trace diff workbench by 2AM Logic.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wavequery.2amlogic.com/">
+  <meta name="theme-color" content="#0b0e13">
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp">
   <link rel="stylesheet" href="./assets/styles.css">
 </head>
 <body>
-  <div class="shell">
+  <div class="app-frame">
     <header class="topbar">
-      <div class="brand-lockup">
-        <a class="wordmark" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
-        <span class="brand-sep">/</span>
-        <span class="artifact-title">wavequery</span>
+      <div class="brand-cluster">
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer">
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off">
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">wavequery</span>
+        <span class="instrument-tag">VCD &amp; SPICE WAVEFORM ENGINE</span>
       </div>
-      <div class="topbar-meta">
+      <div class="topbar-right">
         <div class="status-pill" id="wasm-status-pill">
           <span class="status-dot busy" id="wasm-status-dot"></span>
-          <span id="wasm-status-text">WASM LOADING</span>
+          <span id="wasm-status-text">WASM · LOADING</span>
         </div>
-        <a class="nav-link" href="https://2amlogic.com" rel="noopener">2amlogic.com</a>
-        <a class="nav-link" href="https://github.com/2AMLogic/wavequery" rel="noopener">GitHub (MIT)</a>
+        <a class="gh-link" href="https://github.com/2AMLogic/wavequery" target="_blank" rel="noreferrer">GitHub ↗</a>
       </div>
     </header>
 
-    <section class="hero">
-      <div>
-        <p class="hero-eyebrow">wasm32-wasip1 // client-side waveform inspection</p>
-        <h1>Query digital and analog waveforms as <span class="accent">bounded JSON</span>.</h1>
-        <p class="hero-copy">
-          Hardware agents and automated CI benches cannot squint at a desktop waveform viewer, and dumping megabytes of raw VCD or SPICE text into context burns tokens while missing sub-nanosecond glitches. <code>wavequery</code> indexes IEEE 1364 VCD and ngspice <code>.raw</code> traces in MIT-licensed Rust, running live in your browser below.
-        </p>
-      </div>
-      <div class="hero-badges">
-        <span class="spec-chip"><strong>MIT</strong>-licensed Rust</span>
-        <span class="spec-chip"><strong>IEEE 1364</strong> 4-state VCD + <strong>ngspice</strong> .raw</span>
-        <span class="spec-chip"><strong>100% local</strong> WASI preview1 sandbox</span>
-      </div>
-    </section>
-
-    <section class="intake-bar" aria-label="Waveform presets and local file loader">
-      <div class="preset-strip" id="preset-strip">
-        <button type="button" class="preset-btn active" data-preset="spi-glitch">
-          <span class="preset-head">
-            <span class="preset-num">PRESET 01</span>
-            <span class="preset-tag">VCD</span>
-          </span>
-          <span class="preset-name">SPI burst &amp; 200 ps glitch</span>
-          <span class="preset-sub">Hex bus decode + 4-state 0/1/X/Z + hazard spike</span>
-        </button>
-        <button type="button" class="preset-btn" data-preset="ldo-load-step">
-          <span class="preset-head">
-            <span class="preset-num">PRESET 02</span>
-            <span class="preset-tag">SPICE .RAW</span>
-          </span>
-          <span class="preset-name">CMOS LDO load-step droop</span>
-          <span class="preset-sub">Underdamped ring, crossings &amp; +-1% / +-2% settling</span>
-        </button>
-        <button type="button" class="preset-btn" data-preset="rc-interconnect">
-          <span class="preset-head">
-            <span class="preset-num">PRESET 03</span>
-            <span class="preset-tag">SPICE .RAW</span>
-          </span>
-          <span class="preset-name">RC interconnect step &amp; slew</span>
-          <span class="preset-sub">10%-90% rise time, 50% Elmore delay &amp; threshold</span>
-        </button>
-        <button type="button" class="preset-btn" data-preset="golden-diff">
-          <span class="preset-head">
-            <span class="preset-num">PRESET 04</span>
-            <span class="preset-tag tag-diff">TRACE DIFF</span>
-          </span>
-          <span class="preset-name">Golden vs Revised RTL diff</span>
-          <span class="preset-sub">Exact fs divergence intervals via wavequery::diff</span>
-        </button>
+    <section class="toolbar" aria-label="Waveform presets, local file loader, and measurement controls">
+      <div class="toolbar-cluster" id="preset-strip" role="group" aria-label="Waveform presets">
+        <span class="ctrl-label">PRESET</span>
+        <button type="button" class="preset-btn active" data-preset="spi-glitch" title="Hex bus decode + 4-state 0/1/X/Z + 200 ps hazard spike">01 SPI Glitch</button>
+        <button type="button" class="preset-btn" data-preset="ldo-load-step" title="CMOS LDO load-step droop, crossings &amp; +-1% / +-2% settling">02 LDO Droop</button>
+        <button type="button" class="preset-btn" data-preset="rc-interconnect" title="RC interconnect 10%-90% rise time &amp; 50% Elmore delay">03 RC Slew</button>
+        <button type="button" class="preset-btn" data-preset="golden-diff" title="Golden vs Revised RTL fs divergence intervals">04 RTL Diff</button>
       </div>
 
-      <div class="dropzone" id="dropzone">
-        <div class="drop-text">
-          <span class="drop-title">Drop local .vcd or SPICE .raw: parsed 100% locally in WebAssembly</span>
-          <span class="drop-sub" id="loaded-file-label">Active: synthetic SPI peripheral burst (31.0 ns, 100ps tick)</span>
-        </div>
-        <div class="drop-actions">
-          <input type="file" id="file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
-          <input type="file" id="ref-file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
-          <button type="button" class="btn btn-orange" id="open-file-btn">Open trace</button>
-          <button type="button" class="btn" id="open-ref-btn" title="Load a reference .vcd or .raw file to run wavequery::diff">Diff against...</button>
-        </div>
+      <div class="toolbar-cluster">
+        <input type="file" id="file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
+        <input type="file" id="ref-file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
+        <button type="button" class="btn btn-orange" id="open-file-btn" title="Load or drop a local .vcd or SPICE .raw file onto the scope">Open .vcd/.raw</button>
+        <button type="button" class="btn" id="open-ref-btn" title="Load a reference .vcd or .raw file to run wavequery::diff">Diff...</button>
       </div>
-    </section>
 
-    <div id="error-banner" class="error-banner hidden" role="alert"></div>
-
-    <section class="controls-strip" aria-label="Measurement and window controls">
-      <div class="control-cluster">
-        <span class="ctrl-label">Window</span>
+      <div class="toolbar-cluster">
+        <span class="ctrl-label">WIN</span>
         <div class="pill-group" id="window-pills">
-          <button type="button" class="pill-btn active" data-win="full">Full span</button>
-          <button type="button" class="pill-btn" data-win="focus">Zoom event</button>
+          <button type="button" class="pill-btn active" data-win="full">Full</button>
+          <button type="button" class="pill-btn" data-win="focus">Zoom</button>
         </div>
       </div>
 
-      <div class="control-cluster hidden" id="analog-signal-cluster">
-        <span class="ctrl-label">Signal</span>
+      <div class="toolbar-cluster hidden" id="analog-signal-cluster">
+        <span class="ctrl-label">SIG</span>
         <div class="pill-group" id="signal-pills"></div>
       </div>
 
-      <div class="control-cluster hidden" id="analog-threshold-cluster">
-        <label class="ctrl-label" for="threshold-slider">Threshold</label>
+      <div class="toolbar-cluster hidden" id="analog-threshold-cluster">
+        <label class="ctrl-label" for="threshold-slider">THR</label>
         <input type="range" id="threshold-slider" min="0" max="2" step="0.01" value="1.72">
         <span class="ctrl-val" id="threshold-readout">1.720 V</span>
       </div>
 
-      <div class="control-cluster hidden" id="analog-settle-cluster">
-        <span class="ctrl-label">Settle band</span>
+      <div class="toolbar-cluster hidden" id="analog-settle-cluster">
+        <span class="ctrl-label">BAND</span>
         <div class="pill-group" id="settle-pills">
           <button type="button" class="pill-btn" data-pct="1.0">+-1%</button>
           <button type="button" class="pill-btn active" data-pct="2.0">+-2%</button>
@@ -125,14 +81,14 @@
         </div>
       </div>
 
-      <div class="control-cluster hidden" id="diff-tol-cluster">
-        <label class="ctrl-label" for="diff-tol-slider">Skew / glitch tol</label>
+      <div class="toolbar-cluster hidden" id="diff-tol-cluster">
+        <label class="ctrl-label" for="diff-tol-slider">TOL</label>
         <input type="range" id="diff-tol-slider" min="0" max="2500" step="50" value="0">
         <span class="ctrl-val" id="diff-tol-readout">0 ps</span>
       </div>
 
-      <div class="control-cluster">
-        <label class="ctrl-label" for="max-events-select">--max-events</label>
+      <div class="toolbar-cluster">
+        <label class="ctrl-label" for="max-events-select">MAX</label>
         <select id="max-events-select" class="ctrl-select">
           <option value="128">128</option>
           <option value="512" selected>512</option>
@@ -141,22 +97,27 @@
       </div>
     </section>
 
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
     <main class="workbench-grid">
-      <section class="panel" aria-label="Waveform oscilloscope viewport">
+      <section class="panel scope-panel" aria-label="Waveform oscilloscope viewport">
         <div class="panel-header">
           <div class="panel-title">
-            <span id="scope-mode-title">LOGIC ANALYZER VIEWPORT</span>
+            <span id="scope-mode-title">4-STATE LOGIC ANALYZER VIEWPORT</span>
             <span class="panel-badge" id="scope-meta-badge">100ps timescale</span>
           </div>
-          <div class="mono" id="scope-timing-label" style="color: var(--fog-400);">WASM: -- ms</div>
+          <div class="scope-header-right">
+            <span class="loaded-label" id="loaded-file-label">SPI 3-byte burst (44.0 ns)</span>
+            <span class="timing-label" id="scope-timing-label">WASM: -- ms</span>
+          </div>
         </div>
 
         <div class="cursor-readout" id="cursor-readout">
-          <span class="cursor-time" id="cursor-time">CURSOR: hover trace to inspect instantaneous values</span>
+          <span class="cursor-time" id="cursor-time">CURSOR: hover trace to inspect instantaneous values (drop .vcd/.raw on scope)</span>
           <div class="cursor-values" id="cursor-values"></div>
         </div>
 
-        <div class="scope-stage">
+        <div class="scope-stage" id="scope-stage">
           <svg id="scope-svg" class="scope-svg" viewBox="0 0 920 460" role="img" aria-label="Interactive digital and analog waveform oscilloscope"></svg>
         </div>
 
@@ -166,152 +127,27 @@
         </div>
       </section>
 
-      <aside class="inspector-stack" aria-label="Token savings, measurements, and JSON output">
-        <section class="panel">
-          <div class="panel-header">
-            <div class="panel-title">
-              <span>AGENT CONTEXT SAVINGS</span>
-              <span class="panel-badge" id="token-badge">BOUNDED JSON</span>
-            </div>
+      <aside class="panel inspector-panel" aria-label="Trace measurements and bounded JSON output">
+        <div class="metrics-grid" id="metrics-grid"></div>
+
+        <div class="json-toolbar">
+          <div class="pill-group" id="json-tab-pills">
+            <button type="button" class="pill-btn active" data-tab="summary">Agent summary JSON</button>
+            <button type="button" class="pill-btn" data-tab="full">Full viewport JSON</button>
           </div>
-
-          <div class="token-card">
-            <div class="token-headline">
-              <span class="token-ratio" id="token-ratio-text">--x smaller payload</span>
-              <span class="token-caption" id="token-saved-pct">raw trace vs query envelope</span>
-            </div>
-            <div class="token-bars">
-              <div class="bar-row">
-                <span>RAW TRACE</span>
-                <div class="bar-track"><div class="bar-fill" id="bar-raw" style="width: 100%"></div></div>
-                <span id="raw-bytes-label">-- B</span>
-              </div>
-              <div class="bar-row">
-                <span style="color: var(--neon-cyan)">QUERY JSON</span>
-                <div class="bar-track"><div class="bar-fill compact" id="bar-json" style="width: 12%"></div></div>
-                <span id="json-bytes-label" style="color: var(--neon-cyan)">-- B</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="metrics-grid" id="metrics-grid"></div>
-        </section>
-
-        <section class="panel">
-          <div class="json-toolbar">
-            <div class="pill-group" id="json-tab-pills">
-              <button type="button" class="pill-btn active" data-tab="summary">Agent summary JSON</button>
-              <button type="button" class="pill-btn" data-tab="full">Full viewport JSON</button>
-            </div>
+          <div class="json-actions">
+            <span class="ratio-badge" id="token-ratio-text">-- B</span>
             <button type="button" class="btn" id="copy-json-btn">Copy JSON</button>
           </div>
-          <pre class="json-pre" id="json-output">Initializing wavequery_wasm.wasm...</pre>
-        </section>
+        </div>
+
+        <pre class="json-pre" id="json-output">Initializing wavequery_wasm.wasm...</pre>
       </aside>
     </main>
 
-    <section class="reference-section" aria-label="Library capabilities and Rust API">
-      <div class="ref-card">
-        <div class="panel-header">
-          <div class="panel-title">
-            <span>WHAT RUNS TODAY VS PLANNED</span>
-            <span class="panel-badge">HONEST SCOPE</span>
-          </div>
-        </div>
-        <div class="ref-body">
-          <p>
-            Every trace and number above comes directly from the <code>wavequery</code> crate compiled to <code>wasm32-wasip1</code>. Here is where the repository stands on <code>main</code> today:
-          </p>
-          <table class="status-table">
-            <thead>
-              <tr>
-                <th>Subsystem</th>
-                <th>State</th>
-                <th>Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td class="mono">wavequery::vcd</td>
-                <td><span class="state-tag state-shipped">SHIPPED</span></td>
-                <td>Streaming IEEE 1364-2005 four-state (<code>0/1/X/Z</code>) scalar, packed-vector, and real reader with indexed <code>value_at</code> and merged priority-queue <code>window</code> queries.</td>
-              </tr>
-              <tr>
-                <td class="mono">wavequery::spice_raw</td>
-                <td><span class="state-tag state-shipped">SHIPPED</span></td>
-                <td>ASCII and binary IEEE-754 little-endian ngspice <code>.raw</code> parser across <code>.tran</code>, <code>.dc</code>, <code>.ac</code> complex plots, and multi-plot files with pre-allocation bounds checks.</td>
-              </tr>
-              <tr>
-                <td class="mono">wavequery::analog</td>
-                <td><span class="state-tag state-shipped">SHIPPED</span></td>
-                <td>Segment-interpolated threshold crossings with edge and hysteresis filters, exact trapezoidal/quadratic time-weighted mean and RMS, and Shewchuk-exact segment settling time.</td>
-              </tr>
-              <tr>
-                <td class="mono">wavequery::diff</td>
-                <td><span class="state-tag state-shipped">SHIPPED</span></td>
-                <td>Femtosecond-normalized VCD trace comparison with glitch/skew tolerance and interpolated real/complex SPICE waveform comparison.</td>
-              </tr>
-              <tr>
-                <td class="mono">wq CLI &amp; assertions</td>
-                <td><span class="state-tag state-planned">PLANNED</span></td>
-                <td>Command-line query verbs (<code>wq info</code>, <code>signals</code>, <code>slice</code>, <code>crossings</code>, <code>measure</code>) and declarative batch assertion manifests across regression corners.</td>
-              </tr>
-              <tr>
-                <td class="mono">Clean-room FST</td>
-                <td><span class="state-tag state-planned">PLANNED</span></td>
-                <td>Clean-room FST reader built strictly from a written format specification and verified differentially against external black-box tools.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="ref-card">
-        <div class="panel-header">
-          <div class="panel-title">
-            <span>RUST LIBRARY API</span>
-            <span class="panel-badge">MIT RUST</span>
-          </div>
-        </div>
-        <div class="ref-body">
-          <p>
-            Embed deterministic waveform inspection directly in Rust test benches, simulator harnesses, or WASI workers:
-          </p>
-          <pre class="code-block"><code><span class="code-kw">use</span> wavequery::{parse_vcd, analog::{Edge, Waveform}};
-<span class="code-kw">use</span> wavequery::diff::{diff_vcd, VcdDiffOptions};
-<span class="code-kw">use</span> wavequery::spice_raw::RawFile;
-
-<span class="code-cm">// 1. Indexed 4-state IEEE 1364 VCD queries</span>
-<span class="code-kw">let</span> trace = <span class="code-fn">parse_vcd</span>(&amp;vcd_bytes[..])?;
-<span class="code-kw">let</span> sig = trace.<span class="code-fn">find</span>(&amp;[<span class="code-fn">"tb"</span>, <span class="code-fn">"spi_phy"</span>], <span class="code-fn">"fault_glitch"</span>, None)
-    .unwrap().signal;
-<span class="code-kw">let</span> win = trace.<span class="code-fn">window</span>(150, 170, 64);
-
-<span class="code-cm">// 2. SPICE .raw parsing + exact segment settling &amp; crossings</span>
-<span class="code-kw">let</span> raw = RawFile::<span class="code-fn">parse</span>(&amp;raw_bytes)?;
-<span class="code-kw">let</span> plot = raw.<span class="code-fn">plot_named</span>(<span class="code-fn">"Transient Analysis"</span>).unwrap();
-<span class="code-kw">let</span> wf = Waveform::<span class="code-fn">new</span>(
-    plot.<span class="code-fn">scale</span>().<span class="code-fn">as_real</span>().unwrap(),
-    plot.<span class="code-fn">signal</span>(<span class="code-fn">"v(vout)"</span>).unwrap().<span class="code-fn">as_real</span>().unwrap(),
-)?;
-<span class="code-kw">let</span> t_drop = wf.<span class="code-fn">crossings</span>(1.72).<span class="code-fn">edge</span>(Edge::Falling).<span class="code-fn">nth</span>(0)?;
-<span class="code-kw">let</span> t_settle = wf.<span class="code-fn">settling_time</span>(0.0, 4.8e-6, 1.796, 0.0359)?;
-
-<span class="code-cm">// 3. Tolerance-aware Golden vs Revised trace diffing</span>
-<span class="code-kw">let</span> report = <span class="code-fn">diff_vcd</span>(&amp;golden, &amp;revised, &amp;VcdDiffOptions {
-    time_tol_fs: 400_000, <span class="code-cm">// ignore &lt;= 400 ps combinational hazards</span>
-    ..Default::default()
-})?;</code></pre>
-        </div>
-      </div>
-    </section>
-
     <footer class="site-footer">
-      <div>2AM Logic, Inc. // MIT-licensed clean-room EDA tooling</div>
-      <div class="footer-links">
-        <a href="https://2amlogic.com" rel="noopener">2amlogic.com</a>
-        <a href="https://github.com/2AMLogic/wavequery" rel="noopener">github.com/2AMLogic/wavequery</a>
-      </div>
+      <span><span class="mono">wavequery</span> · MIT · 2AM Logic</span>
+      <span><a href="https://github.com/2AMLogic/wavequery" target="_blank" rel="noreferrer">GitHub</a> · <a href="https://2amlogic.com">2amlogic.com</a></span>
     </footer>
   </div>
 

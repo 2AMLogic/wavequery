@@ -260,13 +260,13 @@
 
   const PRESETS = {
     "spi-glitch": {
-      label: "Active: synthetic SPI 3-byte burst (44.0 ns, 100ps tick)",
+      label: "SPI 3-byte burst (44.0 ns, 100ps)",
       format: "vcd",
       focusWindow: [120, 200],
       build: () => ({ dataText: buildSpiGlitchVcd(), refDataText: null })
     },
     "ldo-load-step": {
-      label: "Active: 1.8V CMOS LDO 5mA -> 150mA load-step transient (ngspice .raw)",
+      label: "1.8V LDO 5->150mA step (.raw)",
       format: "spice_raw",
       signal: "v(vout)",
       threshold: 1.72,
@@ -276,7 +276,7 @@
       build: () => ({ dataText: buildLdoTransientRaw(), refDataText: null })
     },
     "rc-interconnect": {
-      label: "Active: 3-segment M4 RC interconnect 1.0V step response (ngspice .raw)",
+      label: "M4 RC interconnect step (.raw)",
       format: "spice_raw",
       signal: "v(far_rx)",
       threshold: 0.50,
@@ -286,7 +286,7 @@
       build: () => ({ dataText: buildRcInterconnectRaw(), refDataText: null })
     },
     "golden-diff": {
-      label: "Active: Golden RTL vs Revised Pipeline diff (37.0 ns, 100ps tick)",
+      label: "Golden vs Revised RTL diff (37.0 ns)",
       format: "vcd",
       diffTimeTolPs: 0,
       focusWindow: [20, 230],
@@ -326,7 +326,6 @@
     statusDot: document.getElementById("wasm-status-dot"),
     statusText: document.getElementById("wasm-status-text"),
     presetStrip: document.getElementById("preset-strip"),
-    dropzone: document.getElementById("dropzone"),
     loadedLabel: document.getElementById("loaded-file-label"),
     fileInput: document.getElementById("file-input"),
     refFileInput: document.getElementById("ref-file-input"),
@@ -350,15 +349,11 @@
     scopeTimingLabel: document.getElementById("scope-timing-label"),
     cursorTime: document.getElementById("cursor-time"),
     cursorValues: document.getElementById("cursor-values"),
+    scopeStage: document.getElementById("scope-stage"),
     scopeSvg: document.getElementById("scope-svg"),
     legendItems: document.getElementById("legend-items"),
     scopeWindowSummary: document.getElementById("scope-window-summary"),
     tokenRatioText: document.getElementById("token-ratio-text"),
-    tokenSavedPct: document.getElementById("token-saved-pct"),
-    barRaw: document.getElementById("bar-raw"),
-    barJson: document.getElementById("bar-json"),
-    rawBytesLabel: document.getElementById("raw-bytes-label"),
-    jsonBytesLabel: document.getElementById("json-bytes-label"),
     metricsGrid: document.getElementById("metrics-grid"),
     jsonTabPills: document.getElementById("json-tab-pills"),
     copyJsonBtn: document.getElementById("copy-json-btn"),
@@ -377,14 +372,14 @@
       state.wasmBytes = msg.wasmBytes;
     }
     if (msg.type === "ready") {
-      setWasmStatus("ready", `WASM READY // ${formatBytes(state.wasmBytes)}`);
+      setWasmStatus("ready", `WASM · READY (${formatBytes(state.wasmBytes)})`);
       return;
     }
     if (msg.id !== activeQueryId) {
       return;
     }
     if (msg.type === "error") {
-      setWasmStatus("err", "QUERY ERROR");
+      setWasmStatus("err", "WASM · ERROR");
       showError(msg.error || "Unknown WebAssembly execution failure");
       return;
     }
@@ -392,14 +387,14 @@
       state.lastWallMs = msg.wallMs || 0;
       const resp = msg.response;
       if (!resp || !resp.ok) {
-        setWasmStatus("err", "PARSE ERROR");
+        setWasmStatus("err", "WASM · PARSE ERROR");
         showError((resp && resp.error) || "Failed to parse trace");
         return;
       }
       hideError();
       setWasmStatus(
         "ready",
-        `WASM READY // ${formatBytes(state.wasmBytes)} // 0 DEPS`
+        `WASM · READY (${formatBytes(state.wasmBytes)})`
       );
       state.lastResponse = resp;
       renderAll(resp);
@@ -684,27 +679,15 @@
     const tm = resp.tokenMetrics || {
       rawBytes: 0,
       summaryJsonBytes: 0,
-      estimatedRawTokens: 0,
-      estimatedSummaryTokens: 0,
       compressionRatio: 1
     };
 
     const ratio = tm.compressionRatio || 1;
     if (ratio >= 1.05) {
-      const savedPct = Math.max(0, (1 - 1 / ratio) * 100);
-      el.tokenRatioText.textContent = `${ratio.toFixed(1)}x smaller payload`;
-      el.tokenSavedPct.textContent = `${savedPct.toFixed(0)}% fewer tokens`;
+      el.tokenRatioText.textContent = `${ratio.toFixed(1)}x · ${formatBytes(tm.summaryJsonBytes)} / ${formatBytes(tm.rawBytes)}`;
     } else {
-      el.tokenRatioText.textContent = `${tm.summaryJsonBytes} B JSON`;
-      el.tokenSavedPct.textContent = "structured summary envelope";
+      el.tokenRatioText.textContent = `${formatBytes(tm.summaryJsonBytes)} / ${formatBytes(tm.rawBytes)}`;
     }
-
-    el.rawBytesLabel.textContent = `${formatBytes(tm.rawBytes)} (~${tm.estimatedRawTokens} tok)`;
-    el.jsonBytesLabel.textContent = `${formatBytes(tm.summaryJsonBytes)} (~${tm.estimatedSummaryTokens} tok)`;
-
-    const pctWidth = tm.rawBytes > 0 ? Math.min(100, Math.max(4, (tm.summaryJsonBytes / tm.rawBytes) * 100)) : 50;
-    el.barRaw.style.width = "100%";
-    el.barJson.style.width = `${pctWidth.toFixed(1)}%`;
   }
 
   function renderJsonPanel(resp) {
@@ -921,8 +904,8 @@
     const x1 = 898;
     const plotW = x1 - x0;
     const rulerH = 28;
-    const laneH = hasDiff ? 70 : 52;
-    const H = rulerH + Math.max(1, signals.length) * laneH + 14;
+    const laneH = hasDiff ? 76 : 64;
+    const H = rulerH + Math.max(1, signals.length) * laneH + 12;
 
     const svg = el.scopeSvg;
     svg.innerHTML = "";
@@ -931,8 +914,8 @@
     const xOf = (t) => x0 + ((t - wStart) / (wEnd - wStart)) * plotW;
 
     // Background + gutter separator
-    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#10141b" }));
-    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: x0, height: H, fill: "#161b24" }));
+    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#0b0e13" }));
+    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: x0, height: H, fill: "#10141b" }));
     svg.appendChild(svgEl("line", { x1: x0, y1: 0, x2: x0, y2: H, stroke: "#232a36", "stroke-width": 1 }));
 
     // Vertical time graticule
@@ -953,11 +936,12 @@
         })
       );
       const anchor = g === 0 ? "start" : g === gridTicks ? "end" : "middle";
+      const labelX = g === 0 ? gx + 5 : g === gridTicks ? gx - 2 : gx;
       svg.appendChild(
         svgEl(
           "text",
           {
-            x: gx,
+            x: labelX,
             y: 18,
             fill: "#8d97a5",
             "font-family": "ui-monospace, monospace",
@@ -1387,9 +1371,9 @@
     const x1 = 898;
     const plotW = x1 - x0;
     const rulerH = 28;
-    const mainH = 248;
-    const compH = 62;
-    const H = rulerH + mainH + companions.length * compH + 14;
+    const mainH = 300;
+    const compH = 74;
+    const H = rulerH + mainH + companions.length * compH + 12;
 
     const svg = el.scopeSvg;
     svg.innerHTML = "";
@@ -1397,8 +1381,8 @@
 
     const xOf = (t) => x0 + ((t - wStart) / (wEnd - wStart)) * plotW;
 
-    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#10141b" }));
-    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: x0, height: H, fill: "#161b24" }));
+    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#0b0e13" }));
+    svg.appendChild(svgEl("rect", { x: 0, y: 0, width: x0, height: H, fill: "#10141b" }));
     svg.appendChild(svgEl("line", { x1: x0, y1: 0, x2: x0, y2: H, stroke: "#232a36", "stroke-width": 1 }));
 
     // Vertical X-axis graticule
@@ -1419,11 +1403,12 @@
         })
       );
       const anchor = g === 0 ? "start" : g === gridTicks ? "end" : "middle";
+      const labelX = g === 0 ? gx + 5 : g === gridTicks ? gx - 2 : gx;
       svg.appendChild(
         svgEl(
           "text",
           {
-            x: gx,
+            x: labelX,
             y: 18,
             fill: "#8d97a5",
             "font-family": "ui-monospace, monospace",
@@ -1844,9 +1829,9 @@
   function resetCursorPrompt(resp) {
     el.cursorValues.innerHTML = "";
     if (resp.format === "spice_raw") {
-      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample interpolated values`;
+      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample values (drop .vcd/.raw on scope)`;
     } else {
-      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex at tick`;
+      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex (drop .vcd/.raw on scope)`;
     }
   }
 
@@ -1980,20 +1965,20 @@
   });
 
   ["dragenter", "dragover"].forEach((evtName) => {
-    el.dropzone.addEventListener(evtName, (ev) => {
+    el.scopeStage.addEventListener(evtName, (ev) => {
       ev.preventDefault();
-      el.dropzone.classList.add("dragover");
+      el.scopeStage.classList.add("dragover");
     });
   });
 
   ["dragleave", "drop"].forEach((evtName) => {
-    el.dropzone.addEventListener(evtName, (ev) => {
+    el.scopeStage.addEventListener(evtName, (ev) => {
       ev.preventDefault();
-      el.dropzone.classList.remove("dragover");
+      el.scopeStage.classList.remove("dragover");
     });
   });
 
-  el.dropzone.addEventListener("drop", (ev) => {
+  el.scopeStage.addEventListener("drop", (ev) => {
     const files = ev.dataTransfer && ev.dataTransfer.files;
     if (files && files.length > 0) {
       handleUserFile(files[0], false);
