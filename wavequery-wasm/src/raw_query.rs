@@ -641,8 +641,6 @@ fn execute_complex_plot(
                         sto.field_f64("min", min_mag);
                         sto.field_f64("max", max_mag);
                         sto.field_f64("peakToPeak", max_mag - min_mag);
-                        sto.field_f64("mean", 0.5 * (min_mag + max_mag));
-                        sto.field_f64("rms", max_mag);
                     });
                     so.field_array("samples", |pa| {
                         for &(f, c) in pts.iter().take(req.max_events) {

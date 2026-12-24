@@ -209,6 +209,50 @@ Values:
         assert!(json.contains(r#""referenceSamples":"#), "{json}");
     }
 
+    #[test]
+    fn complex_spice_raw_stats_omit_placeholder_mean_and_rms() {
+        let ac = include_str!("../../wavequery/tests/fixtures/ac_ascii.raw");
+        let payload = format!("===FORMAT===\nspice_raw\n===DATA===\n{ac}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        assert!(json.contains(r#""isComplex":true"#), "{json}");
+        assert!(
+            json.contains(r#""stats":{"min":1,"max":1,"peakToPeak":0}"#),
+            "{json}"
+        );
+        for keys in stats_keys(&json) {
+            assert_eq!(keys, ["min", "max", "peakToPeak"], "{json}");
+        }
+        assert!(!json.contains(r#""mean":"#), "{json}");
+        assert!(!json.contains(r#""rms":"#), "{json}");
+    }
+
+    #[test]
+    fn real_spice_raw_stats_keep_mean_and_rms() {
+        let tran = include_str!("../../wavequery/tests/fixtures/tran_ascii.raw");
+        let payload = format!("===FORMAT===\nspice_raw\n===DATA===\n{tran}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        let all_keys = stats_keys(&json);
+        assert!(!all_keys.is_empty(), "{json}");
+        for keys in all_keys {
+            assert_eq!(keys, ["min", "max", "peakToPeak", "mean", "rms"], "{json}");
+        }
+    }
+
+    fn stats_keys(json: &str) -> Vec<Vec<&str>> {
+        json.match_indices("\"stats\":{")
+            .map(|(at, needle)| {
+                let open = at + needle.len();
+                let close = open + json[open..].find('}').expect("unterminated stats");
+                json[open..close]
+                    .split(',')
+                    .map(|field| field.split(':').next().unwrap_or("").trim_matches('"'))
+                    .collect()
+            })
+            .collect()
+    }
+
     fn encode_base64(bytes: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
