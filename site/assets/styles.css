@@ -30,6 +30,7 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
+  max-width: 100%;
   background-color: var(--night-950);
   color: var(--fog-200);
   font-family: var(--sans);
@@ -60,7 +61,9 @@ pre,
 
 .app-frame {
   min-height: 100vh;
+  width: 100%;
   max-width: 1440px;
+  min-width: 0;
   margin: 0 auto;
   padding: 0 14px;
   display: flex;
@@ -169,6 +172,7 @@ pre,
   font-size: 0.95rem;
   color: #ffffff;
   text-decoration: none;
+  white-space: nowrap;
 }
 
 .instrument-tag {
@@ -198,6 +202,7 @@ pre,
   font-family: var(--mono);
   font-size: 11px;
   color: var(--neon-cyan);
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -222,6 +227,7 @@ pre,
   border: 1px solid var(--night-700);
   background: var(--night-900);
   color: var(--fog-200);
+  white-space: nowrap;
 }
 
 .gh-link:hover {
@@ -638,6 +644,8 @@ select.ctrl-select {
 .json-pre {
   flex: 1;
   min-height: 0;
+  width: 100%;
+  max-width: 100%;
   margin: 0;
   padding: 10px 11px;
   background: var(--night-950);
@@ -684,9 +692,50 @@ select.ctrl-select {
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
   .workbench-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .inspector-panel {
     max-height: none;
+    min-height: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .scope-stage {
+    min-height: 0;
+    flex: 0 0 auto;
+  }
+  .json-pre {
+    max-height: 360px;
+  }
+}
+
+@media (max-width: 760px) {
+  .app-frame {
+    padding: 0 10px;
+  }
+  .topbar {
+    height: auto !important;
+    min-height: 0;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 0;
+  }
+  .brand-cluster {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .topbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 680px) {
+  .instrument-tag {
+    display: none;
+  }
+  .metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
