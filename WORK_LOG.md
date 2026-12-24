@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #22**: feat: add wq CLI with bounded JSON queries over VCD and SPICE raw files
+- **PR #34**: wasm: drop placeholder mean/rms from complex-plot stats
+- **Issue #18** (closed): Add wq CLI binary with bounded JSON query verbs over VCD and SPICE raw waveforms
+- **Issue #33** (closed): Drop placeholder mean/rms stats from complex-plot signals in wavequery-wasm
+
 ### 2026-12-22
 
 - **PR #28**: Bump Repo Skills 0.29.23 -> 0.29.29
