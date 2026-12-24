@@ -1,11 +1,13 @@
 //! VCD query execution, signal timeline summarization, glitch/pulse detection,
 //! and optional Golden-vs-Revised differential verification via `wavequery::diff::diff_vcd`.
 
-use crate::json::{error_envelope, Json, Obj};
 use crate::protocol::Request;
+use crate::response::{embedded, error_envelope, to_json, DiffOut, TokenMetrics};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use wavequery::diff::{diff_vcd, VcdDiffOptions, VcdMismatchKind};
+use wavequery::diff::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
 use wavequery::model::{
     Declaration, Logic, PackedVector, ScopeKind, SignalId, TimeUnit, Timescale, Trace, Transition,
     Value,
@@ -79,281 +81,436 @@ pub fn execute_vcd(req: &Request) -> String {
         diff_vcd(rt, &trace, &opts)
     });
 
-    // Build the compact agent summary JSON first so we can report its exact byte size.
-    let mut summary_json = Json::new();
-    summary_json.object(|o| {
-        o.field_str("format", "vcd");
-        write_timescale_field(o, trace.timescale);
-        o.field_array("windowTicks", |a| {
-            a.elem_f64(w_start as f64);
-            a.elem_f64(w_end as f64);
-        });
-        o.field_usize("windowEventCount", window_merged.events.len());
-        o.field_bool("windowTruncated", window_merged.truncated);
-        o.field_array("signals", |arr| {
-            for &(primary_idx, ref alias_indices) in &signal_groups {
-                let decl = &trace.declarations()[primary_idx];
-                let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
-                let stats = analyze_digital_timeline(&trace, decl, timeline, w_start, w_end);
-                arr.elem_object(|so| {
-                    so.field_str("path", &trace.display_path(decl));
-                    so.field_str("kind", decl.kind.name());
-                    so.field_usize("width", decl.width);
-                    if !alias_indices.is_empty() {
-                        so.field_usize("aliasCount", alias_indices.len());
-                    }
-                    so.field_usize("windowTransitions", stats.window_changes);
-                    if decl.width == 1 && !decl.kind.is_real() {
-                        so.field_usize("risingEdges", stats.rising);
-                        so.field_usize("fallingEdges", stats.falling);
-                        if stats.hazards > 0 {
-                            so.field_usize("xzTransitions", stats.hazards);
-                        }
-                        if let Some(pulse) = stats.min_pulse {
-                            so.field_object("shortestPulse", |po| {
-                                po.field_u64("durationTicks", pulse.duration);
-                                po.field_u64("startTick", pulse.start);
-                                po.field_u64("endTick", pulse.end);
-                                po.field_str("polarity", pulse.polarity);
-                            });
-                        }
-                    }
-                    if let Some(v) = trace.value_at(decl.signal, w_end) {
-                        so.field_str("valueAtEnd", &compact_value_label(v));
-                    }
-                });
+    let rows: Vec<SignalRow<'_>> = signal_groups
+        .iter()
+        .map(|group| {
+            let (primary_idx, alias_indices) = group;
+            let decl = &trace.declarations()[*primary_idx];
+            let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
+            SignalRow {
+                decl,
+                alias_indices,
+                stats: analyze_digital_timeline(&trace, decl, timeline, w_start, w_end),
             }
-        });
-        if let Some(Ok(report)) = &diff_result {
-            o.field_object("diff", |d| {
-                d.field_bool("pass", report.pass);
-                d.field_usize("totalMismatches", report.total_mismatches);
-                d.field_u64("timeTolFs", req.diff_time_tol_fs);
-                d.field_bool("truncated", report.truncated);
-                d.field_array("mismatches", |ma| {
-                    for m in report.mismatches.iter().take(16) {
-                        ma.elem_object(|mo| {
-                            mo.field_str("signal", &m.signal);
-                            mo.field_str("kind", &mismatch_kind_label(&m.kind));
-                            if let Some(win) = m.window {
-                                mo.field_u128("startFs", win.start);
-                                mo.field_u128("endFs", win.end);
-                            }
-                        });
-                    }
-                });
-            });
-        }
-    });
-    let summary_str = summary_json.into_string();
-    let summary_bytes = summary_str.len();
+        })
+        .collect();
+    let timescale = trace.timescale.map(TimescaleOut::new);
+
+    // Build the compact agent summary JSON first so we can report its exact byte size.
+    let summary = VcdSummary {
+        format: "vcd",
+        timescale: timescale.as_ref(),
+        window_ticks: [w_start as f64, w_end as f64],
+        window_event_count: window_merged.events.len(),
+        window_truncated: window_merged.truncated,
+        signals: rows
+            .iter()
+            .map(|row| SummarySignal::new(&trace, row, w_end))
+            .collect(),
+        diff: diff_result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|report| VcdSummaryDiff {
+                pass: report.pass,
+                total_mismatches: report.total_mismatches,
+                time_tol_fs: req.diff_time_tol_fs,
+                truncated: report.truncated,
+                mismatches: report
+                    .mismatches
+                    .iter()
+                    .take(16)
+                    .map(SummaryMismatch::from)
+                    .collect(),
+            }),
+    };
+    let summary = match embedded(&summary) {
+        Ok(summary) => summary,
+        Err(message) => return error_envelope(&message),
+    };
     let raw_bytes = req.data.len() + req.ref_data.as_ref().map_or(0, Vec::len);
 
-    let mut out = Json::new();
-    out.object(|o| {
-        o.field_bool("ok", true);
-        o.field_str("format", "vcd");
-        o.field_opt_str("date", trace.date.as_deref());
-        o.field_opt_str("version", trace.version.as_deref());
-        write_timescale_field(o, trace.timescale);
-        o.field_u64("endTime", end_time);
-        o.field_u64("windowStart", w_start);
-        o.field_u64("windowEnd", w_end);
-        o.field_usize("maxEvents", req.max_events);
-        o.field_usize("scopeCount", trace.scopes().len());
-        o.field_usize("declarationCount", trace.declarations().len());
+    to_json(&VcdEnvelope {
+        ok: true,
+        format: "vcd",
+        date: trace.date.as_deref(),
+        version: trace.version.as_deref(),
+        timescale,
+        end_time,
+        window_start: w_start,
+        window_end: w_end,
+        max_events: req.max_events,
+        scope_count: trace.scopes().len(),
+        declaration_count: trace.declarations().len(),
+        window_events: WindowEvents {
+            count: window_merged.events.len(),
+            truncated: window_merged.truncated,
+        },
+        token_metrics: TokenMetrics::new(raw_bytes, &summary),
+        agent_summary: &summary,
+        scopes: trace
+            .scopes()
+            .iter()
+            .enumerate()
+            .map(|(id, scope)| ScopeOut {
+                id,
+                name: &scope.name,
+                kind: scope_kind_name(scope.kind),
+                parent: scope.parent,
+            })
+            .collect(),
+        signals: rows
+            .iter()
+            .map(|row| signal_out(&trace, row, &ref_by_path, req, w_start, w_end, tick_fs))
+            .collect(),
+        diff: DiffOut::compared(diff_result.as_ref(), |report| {
+            VcdDiffOut::new(report, req, tick_fs)
+        }),
+    })
+}
 
-        o.field_object("windowEvents", |we| {
-            we.field_usize("count", window_merged.events.len());
-            we.field_bool("truncated", window_merged.truncated);
-        });
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VcdEnvelope<'a> {
+    ok: bool,
+    format: &'static str,
+    date: Option<&'a str>,
+    version: Option<&'a str>,
+    timescale: Option<TimescaleOut>,
+    end_time: u64,
+    window_start: u64,
+    window_end: u64,
+    max_events: usize,
+    scope_count: usize,
+    declaration_count: usize,
+    window_events: WindowEvents,
+    token_metrics: TokenMetrics,
+    agent_summary: &'a RawValue,
+    scopes: Vec<ScopeOut<'a>>,
+    signals: Vec<SignalOut>,
+    diff: Option<DiffOut<VcdDiffOut<'a>>>,
+}
 
-        write_token_metrics(o, raw_bytes, summary_bytes);
-        o.field_raw("agentSummary", &summary_str);
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VcdSummary<'a> {
+    format: &'static str,
+    timescale: Option<&'a TimescaleOut>,
+    window_ticks: [f64; 2],
+    window_event_count: usize,
+    window_truncated: bool,
+    signals: Vec<SummarySignal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<VcdSummaryDiff<'a>>,
+}
 
-        o.field_array("scopes", |sa| {
-            for (idx, scope) in trace.scopes().iter().enumerate() {
-                sa.elem_object(|so| {
-                    so.field_usize("id", idx);
-                    so.field_str("name", &scope.name);
-                    so.field_str("kind", scope_kind_name(scope.kind));
-                    match scope.parent {
-                        Some(p) => so.field_usize("parent", p),
-                        None => so.field_null("parent"),
-                    }
-                });
-            }
-        });
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimescaleOut {
+    magnitude: u64,
+    unit: &'static str,
+    tick_fs: u128,
+    label: String,
+}
 
-        o.field_array("signals", |sa| {
-            for &(primary_idx, ref alias_indices) in &signal_groups {
-                let decl = &trace.declarations()[primary_idx];
-                let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
-                let stats = analyze_digital_timeline(&trace, decl, timeline, w_start, w_end);
-                let diff_path = canonical_diff_path(&trace, decl);
-
-                sa.elem_object(|so| {
-                    so.field_str("path", &trace.display_path(decl));
-                    so.field_str("diffPath", &diff_path);
-                    so.field_str("name", &short_name(decl));
-                    so.field_str("scope", &trace.scope_path(decl.scope));
-                    so.field_str("kind", decl.kind.name());
-                    so.field_usize("width", decl.width);
-                    so.field_bool("isReal", decl.kind.is_real());
-                    so.field_usize("totalTransitions", timeline.len());
-                    so.field_array("aliases", |aa| {
-                        for &alias_idx in alias_indices {
-                            let alias_decl = &trace.declarations()[alias_idx];
-                            aa.elem_str(&trace.display_path(alias_decl));
-                        }
-                    });
-                    so.field_object("edgeCounts", |eo| {
-                        eo.field_usize("rising", stats.rising);
-                        eo.field_usize("falling", stats.falling);
-                        eo.field_usize("hazards", stats.hazards);
-                        eo.field_usize("windowChanges", stats.window_changes);
-                    });
-                    match stats.min_pulse {
-                        Some(pulse) => so.field_object("minPulse", |po| {
-                            po.field_u64("durationTicks", pulse.duration);
-                            po.field_u64("startTick", pulse.start);
-                            po.field_u64("endTick", pulse.end);
-                            po.field_str("polarity", pulse.polarity);
-                        }),
-                        None => so.field_null("minPulse"),
-                    }
-
-                    write_optional_value_field(
-                        so,
-                        "initialValue",
-                        trace.value_at(decl.signal, w_start),
-                    );
-                    let (sliced, truncated) =
-                        slice_transitions(timeline, w_start, w_end, req.max_events);
-                    so.field_bool("truncated", truncated);
-                    so.field_array("transitions", |ta| {
-                        for tr in sliced {
-                            ta.elem_object(|to| {
-                                to.field_f64("t", tr.time as f64);
-                                write_value_fields(to, &tr.value);
-                            });
-                        }
-                    });
-
-                    // Attach reference timeline scaled into candidate tick coordinates when diffing.
-                    if let Some(&(rt, rdecl, rt_fs)) = ref_by_path.get(&diff_path) {
-                        let scale = rt_fs as f64 / tick_fs as f64;
-                        let ref_start_tick = ((w_start as f64) / scale).floor().max(0.0) as u64;
-                        let ref_end_tick = ((w_end as f64) / scale).ceil().max(0.0) as u64;
-                        let rtimeline = rt.transitions(rdecl.signal).unwrap_or(&[]);
-                        let (rsliced, rtrunc) = slice_transitions(
-                            rtimeline,
-                            ref_start_tick,
-                            ref_end_tick,
-                            req.max_events,
-                        );
-                        so.field_object("reference", |ro| {
-                            write_optional_value_field(
-                                ro,
-                                "initialValue",
-                                rt.value_at(rdecl.signal, ref_start_tick),
-                            );
-                            ro.field_bool("truncated", rtrunc);
-                            ro.field_array("transitions", |rta| {
-                                for tr in rsliced {
-                                    rta.elem_object(|to| {
-                                        to.field_f64("t", (tr.time as f64) * scale);
-                                        write_value_fields(to, &tr.value);
-                                    });
-                                }
-                            });
-                        });
-                    } else {
-                        so.field_null("reference");
-                    }
-                });
-            }
-        });
-
-        match &diff_result {
-            Some(Ok(report)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", report.pass);
-                    d.field_usize("totalMismatches", report.total_mismatches);
-                    d.field_bool("truncated", report.truncated);
-                    d.field_u64("timeTolFs", req.diff_time_tol_fs);
-                    d.field_array("perSignal", |psa| {
-                        for (sig, count) in &report.per_signal {
-                            psa.elem_object(|po| {
-                                po.field_str("signal", sig);
-                                po.field_usize("count", *count);
-                            });
-                        }
-                    });
-                    d.field_array("mismatches", |ma| {
-                        for m in &report.mismatches {
-                            ma.elem_object(|mo| {
-                                mo.field_str("signal", &m.signal);
-                                mo.field_str("kind", &mismatch_kind_label(&m.kind));
-                                match m.window {
-                                    Some(win) => {
-                                        mo.field_u128("startFs", win.start);
-                                        mo.field_u128("endFs", win.end);
-                                        mo.field_f64(
-                                            "startTicks",
-                                            (win.start as f64) / (tick_fs as f64),
-                                        );
-                                        mo.field_f64(
-                                            "endTicks",
-                                            (win.end as f64) / (tick_fs as f64),
-                                        );
-                                    }
-                                    None => {
-                                        mo.field_null("startFs");
-                                        mo.field_null("endFs");
-                                        mo.field_null("startTicks");
-                                        mo.field_null("endTicks");
-                                    }
-                                }
-                            });
-                        }
-                    });
-                });
-            }
-            Some(Err(err)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", false);
-                    d.field_str("error", &err.to_string());
-                });
-            }
-            None => o.field_null("diff"),
+impl TimescaleOut {
+    fn new(scale: Timescale) -> Self {
+        let unit = scale.unit.name();
+        Self {
+            magnitude: u64::from(scale.magnitude),
+            unit,
+            tick_fs: timescale_fs(scale),
+            label: format!("{}{}", scale.magnitude, unit),
         }
-    });
-    out.into_string()
+    }
 }
 
-pub fn write_token_metrics(o: &mut Obj<'_>, raw_bytes: usize, summary_bytes: usize) {
-    let raw_tokens = raw_bytes.div_ceil(4);
-    let summary_tokens = summary_bytes.div_ceil(4);
-    let ratio = if summary_bytes > 0 {
-        raw_bytes as f64 / summary_bytes as f64
-    } else {
-        1.0
-    };
-    o.field_object("tokenMetrics", |tm| {
-        tm.field_usize("rawBytes", raw_bytes);
-        tm.field_usize("summaryJsonBytes", summary_bytes);
-        tm.field_usize("estimatedRawTokens", raw_tokens);
-        tm.field_usize("estimatedSummaryTokens", summary_tokens);
-        tm.field_f64("compressionRatio", ratio);
-    });
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowEvents {
+    count: usize,
+    truncated: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeOut<'a> {
+    id: usize,
+    name: &'a str,
+    kind: &'static str,
+    parent: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SummarySignal {
+    path: String,
+    kind: &'static str,
+    width: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    alias_count: usize,
+    window_transitions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rising_edges: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    falling_edges: Option<usize>,
+    #[serde(skip_serializing_if = "is_zero")]
+    xz_transitions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortest_pulse: Option<MinPulse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_at_end: Option<String>,
+}
+
+impl SummarySignal {
+    fn new(trace: &Trace, row: &SignalRow<'_>, w_end: u64) -> Self {
+        let decl = row.decl;
+        let stats = &row.stats;
+        let scalar = decl.width == 1 && !decl.kind.is_real();
+        Self {
+            path: trace.display_path(decl),
+            kind: decl.kind.name(),
+            width: decl.width,
+            alias_count: row.alias_indices.len(),
+            window_transitions: stats.window_changes,
+            rising_edges: scalar.then_some(stats.rising),
+            falling_edges: scalar.then_some(stats.falling),
+            xz_transitions: stats.hazards,
+            shortest_pulse: if scalar { stats.min_pulse } else { None },
+            value_at_end: trace.value_at(decl.signal, w_end).map(compact_value_label),
+        }
+    }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignalOut {
+    path: String,
+    diff_path: String,
+    name: String,
+    scope: String,
+    kind: &'static str,
+    width: usize,
+    is_real: bool,
+    total_transitions: usize,
+    aliases: Vec<String>,
+    edge_counts: EdgeCounts,
+    min_pulse: Option<MinPulse>,
+    initial_value: Option<ValueOut>,
+    truncated: bool,
+    transitions: Vec<TransitionOut>,
+    reference: Option<ReferenceOut>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EdgeCounts {
+    rising: usize,
+    falling: usize,
+    hazards: usize,
+    window_changes: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferenceOut {
+    initial_value: Option<ValueOut>,
+    truncated: bool,
+    transitions: Vec<TransitionOut>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ValueOut {
+    Scalar {
+        kind: &'static str,
+        state: &'static str,
+    },
+    Vector {
+        kind: &'static str,
+        bits: String,
+        hex: String,
+        #[serde(rename = "hasXz")]
+        has_xz: bool,
+    },
+    Real {
+        kind: &'static str,
+        real: f64,
+    },
+}
+
+impl ValueOut {
+    fn new(value: &Value) -> Self {
+        match value {
+            Value::Scalar(logic) => Self::Scalar {
+                kind: "scalar",
+                state: logic_char(*logic),
+            },
+            Value::Vector(vec) => {
+                let (bits, hex, has_xz) = format_vector(vec);
+                Self::Vector {
+                    kind: "vector",
+                    bits,
+                    hex,
+                    has_xz,
+                }
+            }
+            Value::Real(real) => Self::Real {
+                kind: "real",
+                real: *real,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TransitionOut {
+    Scalar {
+        t: f64,
+        kind: &'static str,
+        state: &'static str,
+    },
+    Vector {
+        t: f64,
+        kind: &'static str,
+        bits: String,
+        hex: String,
+        #[serde(rename = "hasXz")]
+        has_xz: bool,
+    },
+    Real {
+        t: f64,
+        kind: &'static str,
+        real: f64,
+    },
+}
+
+impl TransitionOut {
+    fn new(t: f64, value: &Value) -> Self {
+        match ValueOut::new(value) {
+            ValueOut::Scalar { kind, state } => Self::Scalar { t, kind, state },
+            ValueOut::Vector {
+                kind,
+                bits,
+                hex,
+                has_xz,
+            } => Self::Vector {
+                t,
+                kind,
+                bits,
+                hex,
+                has_xz,
+            },
+            ValueOut::Real { kind, real } => Self::Real { t, kind, real },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VcdDiffOut<'a> {
+    pass: bool,
+    total_mismatches: usize,
+    truncated: bool,
+    time_tol_fs: u64,
+    per_signal: Vec<SignalCount<'a>>,
+    mismatches: Vec<VcdMismatchOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct SignalCount<'a> {
+    signal: &'a str,
+    count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VcdMismatchOut<'a> {
+    signal: &'a str,
+    kind: String,
+    start_fs: Option<u128>,
+    end_fs: Option<u128>,
+    start_ticks: Option<f64>,
+    end_ticks: Option<f64>,
+}
+
+impl<'a> VcdDiffOut<'a> {
+    fn new(report: &'a VcdDiff, req: &Request, tick_fs: u128) -> Self {
+        Self {
+            pass: report.pass,
+            total_mismatches: report.total_mismatches,
+            truncated: report.truncated,
+            time_tol_fs: req.diff_time_tol_fs,
+            per_signal: report
+                .per_signal
+                .iter()
+                .map(|(signal, count)| SignalCount {
+                    signal,
+                    count: *count,
+                })
+                .collect(),
+            mismatches: report
+                .mismatches
+                .iter()
+                .map(|mismatch| VcdMismatchOut {
+                    signal: &mismatch.signal,
+                    kind: mismatch_kind_label(&mismatch.kind),
+                    start_fs: mismatch.window.map(|window| window.start),
+                    end_fs: mismatch.window.map(|window| window.end),
+                    start_ticks: mismatch
+                        .window
+                        .map(|window| (window.start as f64) / (tick_fs as f64)),
+                    end_ticks: mismatch
+                        .window
+                        .map(|window| (window.end as f64) / (tick_fs as f64)),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VcdSummaryDiff<'a> {
+    pass: bool,
+    total_mismatches: usize,
+    time_tol_fs: u64,
+    truncated: bool,
+    mismatches: Vec<SummaryMismatch<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryMismatch<'a> {
+    signal: &'a str,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_fs: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_fs: Option<u128>,
+}
+
+impl<'a> From<&'a VcdMismatch> for SummaryMismatch<'a> {
+    fn from(mismatch: &'a VcdMismatch) -> Self {
+        Self {
+            signal: &mismatch.signal,
+            kind: mismatch_kind_label(&mismatch.kind),
+            start_fs: mismatch.window.map(|window| window.start),
+            end_fs: mismatch.window.map(|window| window.end),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MinPulse {
-    duration: u64,
-    start: u64,
-    end: u64,
+    duration_ticks: u64,
+    start_tick: u64,
+    end_tick: u64,
     polarity: &'static str,
 }
 
@@ -364,6 +521,79 @@ struct TimelineStats {
     hazards: usize,
     window_changes: usize,
     min_pulse: Option<MinPulse>,
+}
+
+struct SignalRow<'a> {
+    decl: &'a Declaration,
+    alias_indices: &'a [usize],
+    stats: TimelineStats,
+}
+
+fn signal_out(
+    trace: &Trace,
+    row: &SignalRow<'_>,
+    ref_by_path: &BTreeMap<String, (&Trace, &Declaration, u128)>,
+    req: &Request,
+    w_start: u64,
+    w_end: u64,
+    tick_fs: u128,
+) -> SignalOut {
+    let decl = row.decl;
+    let stats = &row.stats;
+    let diff_path = canonical_diff_path(trace, decl);
+    let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
+    let (transitions, truncated) = slice_transitions(timeline, w_start, w_end, req.max_events);
+
+    // Attach reference timeline scaled into candidate tick coordinates when diffing.
+    let reference = ref_by_path.get(&diff_path).map(|&(rt, rdecl, rt_fs)| {
+        let scale = rt_fs as f64 / tick_fs as f64;
+        let ref_start_tick = ((w_start as f64) / scale).floor().max(0.0) as u64;
+        let ref_end_tick = ((w_end as f64) / scale).ceil().max(0.0) as u64;
+        let (rsliced, rtrunc) = slice_transitions(
+            rt.transitions(rdecl.signal).unwrap_or(&[]),
+            ref_start_tick,
+            ref_end_tick,
+            req.max_events,
+        );
+        ReferenceOut {
+            initial_value: rt.value_at(rdecl.signal, ref_start_tick).map(ValueOut::new),
+            truncated: rtrunc,
+            transitions: rsliced
+                .iter()
+                .map(|tr| TransitionOut::new((tr.time as f64) * scale, &tr.value))
+                .collect(),
+        }
+    });
+
+    SignalOut {
+        path: trace.display_path(decl),
+        diff_path,
+        name: short_name(decl),
+        scope: trace.scope_path(decl.scope),
+        kind: decl.kind.name(),
+        width: decl.width,
+        is_real: decl.kind.is_real(),
+        total_transitions: timeline.len(),
+        aliases: row
+            .alias_indices
+            .iter()
+            .map(|&alias_idx| trace.display_path(&trace.declarations()[alias_idx]))
+            .collect(),
+        edge_counts: EdgeCounts {
+            rising: stats.rising,
+            falling: stats.falling,
+            hazards: stats.hazards,
+            window_changes: stats.window_changes,
+        },
+        min_pulse: stats.min_pulse,
+        initial_value: trace.value_at(decl.signal, w_start).map(ValueOut::new),
+        truncated,
+        transitions: transitions
+            .iter()
+            .map(|tr| TransitionOut::new(tr.time as f64, &tr.value))
+            .collect(),
+        reference,
+    }
 }
 
 fn analyze_digital_timeline(
@@ -404,14 +634,14 @@ fn analyze_digital_timeline(
                     "low"
                 };
                 let replace = match stats.min_pulse {
-                    Some(existing) => dur < existing.duration,
+                    Some(existing) => dur < existing.duration_ticks,
                     None => true,
                 };
                 if replace {
                     stats.min_pulse = Some(MinPulse {
-                        duration: dur,
-                        start: entered_at,
-                        end: tr.time,
+                        duration_ticks: dur,
+                        start_tick: entered_at,
+                        end_tick: tr.time,
                         polarity,
                     });
                 }
@@ -461,33 +691,6 @@ fn slice_transitions(
         (&window[..max_events], true)
     } else {
         (window, false)
-    }
-}
-
-fn write_optional_value_field(o: &mut Obj<'_>, key: &str, value: Option<&Value>) {
-    match value {
-        Some(v) => o.field_object(key, |vo| write_value_fields(vo, v)),
-        None => o.field_null(key),
-    }
-}
-
-fn write_value_fields(o: &mut Obj<'_>, value: &Value) {
-    match value {
-        Value::Scalar(logic) => {
-            o.field_str("kind", "scalar");
-            o.field_str("state", logic_char(*logic));
-        }
-        Value::Vector(vec) => {
-            let (bits, hex, has_xz) = format_vector(vec);
-            o.field_str("kind", "vector");
-            o.field_str("bits", &bits);
-            o.field_str("hex", &hex);
-            o.field_bool("hasXz", has_xz);
-        }
-        Value::Real(num) => {
-            o.field_str("kind", "real");
-            o.field_f64("real", *num);
-        }
     }
 }
 
@@ -564,22 +767,6 @@ fn timescale_fs(ts: Timescale) -> u128 {
     u128::from(ts.magnitude) * unit
 }
 
-fn write_timescale_field(o: &mut Obj<'_>, ts: Option<Timescale>) {
-    match ts {
-        Some(scale) => {
-            let unit_str = scale.unit.name();
-            let label = format!("{}{}", scale.magnitude, unit_str);
-            o.field_object("timescale", |to| {
-                to.field_u64("magnitude", u64::from(scale.magnitude));
-                to.field_str("unit", unit_str);
-                to.field_u128("tickFs", timescale_fs(scale));
-                to.field_str("label", &label);
-            });
-        }
-        None => o.field_null("timescale"),
-    }
-}
-
 fn scope_kind_name(kind: ScopeKind) -> &'static str {
     match kind {
         ScopeKind::Module => "module",
@@ -634,5 +821,23 @@ fn mismatch_kind_label(kind: &VcdMismatchKind) -> String {
         VcdMismatchKind::Kind => String::from("kind"),
         VcdMismatchKind::Undefined => String::from("undefined"),
         VcdMismatchKind::Value => String::from("value"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn femtosecond_coordinates_keep_every_digit() {
+        let mismatch = VcdMismatchOut {
+            signal: "top.a",
+            kind: String::from("value"),
+            start_fs: Some(u128::MAX),
+            end_fs: Some(u128::MAX),
+            start_ticks: None,
+            end_ticks: None,
+        };
+        assert!(to_json(&mismatch).contains(r#""startFs":340282366920938463463374607431768211455"#));
     }
 }

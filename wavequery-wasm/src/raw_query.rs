@@ -3,9 +3,10 @@
 //! segment settling time), plus optional differential verification via
 //! `wavequery::diff::diff_raw_plots`.
 
-use crate::json::{error_envelope, Json, Obj};
 use crate::protocol::Request;
-use crate::vcd_query::write_token_metrics;
+use crate::response::{embedded, error_envelope, to_json, DiffOut, TokenMetrics};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use wavequery::analog::{self, Edge, Stats, Waveform};
 use wavequery::diff::{diff_raw_plots, AnalogDiffOptions};
 use wavequery::spice_raw::{Complex, Plot, RawFile, Signal};
@@ -47,11 +48,15 @@ struct PreparedRealSignal {
     values: Vec<f64>,
 }
 
+#[derive(Serialize)]
 struct CrossingEvent {
+    #[serde(rename = "t")]
     time: f64,
     edge: &'static str,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SlewMetrics {
     direction: &'static str,
     v10: f64,
@@ -63,6 +68,8 @@ struct SlewMetrics {
     transition_time: Option<f64>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SettlingMetrics {
     target: f64,
     pct: f64,
@@ -70,9 +77,9 @@ struct SettlingMetrics {
     band_low: f64,
     band_high: f64,
     settled_at: Option<f64>,
-    settled_at_1pct: Option<f64>,
-    settled_at_2pct: Option<f64>,
-    settled_at_5pct: Option<f64>,
+    settled_at_1_pct: Option<f64>,
+    settled_at_2_pct: Option<f64>,
+    settled_at_5_pct: Option<f64>,
 }
 
 struct FocusMeasurements {
@@ -181,162 +188,368 @@ fn execute_real_plot(
     });
 
     // Build compact agent summary JSON first to measure true token savings.
-    let mut summary_json = Json::new();
-    summary_json.object(|o| {
-        o.field_str("format", "spice_raw");
-        o.field_str("plotname", plot.plotname());
-        o.field_str("title", plot.title());
-        o.field_str("scale", scale_var.name());
-        o.field_array("window", |a| {
-            a.elem_f64(w_start);
-            a.elem_f64(w_end);
-        });
-        o.field_str("focusSignal", &measurements.signal_name);
-        write_measurements_object(o, "measurements", &measurements, 12);
-        if let Some(Ok(report)) = &diff_result {
-            o.field_object("diff", |d| {
-                d.field_bool("pass", report.pass);
-                d.field_f64("maxAbsError", report.max_abs_error);
-                d.field_f64("maxRelError", report.max_rel_error);
-                d.field_f64("worstAt", report.worst_at);
-                d.field_usize("totalMismatches", report.total_mismatches);
-            });
-        }
-    });
-    let summary_str = summary_json.into_string();
-    let summary_bytes = summary_str.len();
+    let summary = RawSummary {
+        format: "spice_raw",
+        plotname: plot.plotname(),
+        title: plot.title(),
+        scale: scale_var.name(),
+        window: [w_start, w_end],
+        focus_signal: &measurements.signal_name,
+        measurements: MeasurementsOut::new(&measurements, 12),
+        diff: diff_result
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|report| RawSummaryDiff {
+                pass: report.pass,
+                max_abs_error: report.max_abs_error,
+                max_rel_error: report.max_rel_error,
+                worst_at: report.worst_at,
+                total_mismatches: report.total_mismatches,
+            }),
+    };
+    let summary = match embedded(&summary) {
+        Ok(summary) => summary,
+        Err(message) => return error_envelope(&message),
+    };
     let raw_bytes = req.data.len() + req.ref_data.as_ref().map_or(0, Vec::len);
 
-    let mut out = Json::new();
-    out.object(|o| {
-        o.field_bool("ok", true);
-        o.field_str("format", "spice_raw");
-        o.field_bool("isComplex", false);
-        o.field_usize("plotIndex", plot_idx);
-        o.field_str("title", plot.title());
-        o.field_opt_str("date", plot.date());
-        o.field_str("plotname", plot.plotname());
-        o.field_usize("numPoints", plot.num_points());
-        o.field_object("scale", |so| {
-            so.field_str("name", scale_var.name());
-            so.field_str("kind", scale_var.kind());
-            so.field_f64("min", axis_min);
-            so.field_f64("max", axis_max);
-        });
-        o.field_f64("windowStart", w_start);
-        o.field_f64("windowEnd", w_end);
-        o.field_str("focusSignal", &focus_sig.name);
-        o.field_usize("maxEvents", req.max_events);
+    let mut signals = Vec::with_capacity(prepared.len());
+    for sig in &prepared {
+        let Ok(wf) = Waveform::new(&sig.times, &sig.values) else {
+            continue;
+        };
+        let s_min = *sig.times.first().unwrap_or(&w_start);
+        let s_max = *sig.times.last().unwrap_or(&w_end);
+        let cs = w_start.clamp(s_min, s_max);
+        let ce = w_end.clamp(cs, s_max);
+        let Ok(stats) = wf.stats(cs, ce) else {
+            continue;
+        };
+        let (samples, truncated) =
+            sample_window_points(&wf, &sig.times, &sig.values, cs, ce, req.max_events);
 
-        write_plots_catalog(o, raw);
-        write_token_metrics(o, raw_bytes, summary_bytes);
-        o.field_raw("agentSummary", &summary_str);
-        write_measurements_object(o, "measurements", &measurements, req.max_events);
-
-        o.field_array("signals", |sa| {
-            for sig in &prepared {
-                let Ok(wf) = Waveform::new(&sig.times, &sig.values) else {
-                    continue;
-                };
-                let s_min = *sig.times.first().unwrap_or(&w_start);
-                let s_max = *sig.times.last().unwrap_or(&w_end);
-                let cs = w_start.clamp(s_min, s_max);
-                let ce = w_end.clamp(cs, s_max);
-                let Ok(stats) = wf.stats(cs, ce) else {
-                    continue;
-                };
-                let (samples, truncated) =
-                    sample_window_points(&wf, &sig.times, &sig.values, cs, ce, req.max_events);
-
-                sa.elem_object(|so| {
-                    so.field_str("name", &sig.name);
-                    so.field_str("kind", &sig.kind);
-                    so.field_bool("isFocus", sig.name == focus_sig.name);
-                    so.field_usize("totalPoints", sig.times.len());
-                    so.field_bool("truncated", truncated);
-                    so.field_object("stats", |sto| {
-                        sto.field_f64("min", stats.min);
-                        sto.field_f64("max", stats.max);
-                        sto.field_f64("peakToPeak", stats.peak_to_peak);
-                        sto.field_f64("mean", stats.mean);
-                        sto.field_f64("rms", stats.rms);
-                    });
-                    so.field_array("samples", |pa| {
-                        for (t, v) in samples {
-                            pa.elem_array(|pt| {
-                                pt.elem_f64(t);
-                                pt.elem_f64(v);
-                            });
-                        }
-                    });
-
-                    // Include reference curve samples when diffing SPICE plots.
-                    if let Some(rp) = ref_plot {
-                        if let (Some(axis_r), Some(Signal::Real(vals_r))) =
-                            (rp.scale().as_real(), rp.signal(&sig.name))
-                        {
-                            let (rt, rv) = ensure_strictly_increasing(axis_r, vals_r);
-                            if let Ok(rwf) = Waveform::new(&rt, &rv) {
-                                let rmin = *rt.first().unwrap_or(&cs);
-                                let rmax = *rt.last().unwrap_or(&ce);
-                                let rcs = cs.clamp(rmin, rmax);
-                                let rce = ce.clamp(rcs, rmax);
-                                let (rsamples, _) =
-                                    sample_window_points(&rwf, &rt, &rv, rcs, rce, req.max_events);
-                                so.field_array("referenceSamples", |rpa| {
-                                    for (t, v) in rsamples {
-                                        rpa.elem_array(|pt| {
-                                            pt.elem_f64(t);
-                                            pt.elem_f64(v);
-                                        });
-                                    }
-                                });
-                            } else {
-                                so.field_null("referenceSamples");
-                            }
-                        } else {
-                            so.field_null("referenceSamples");
-                        }
-                    } else {
-                        so.field_null("referenceSamples");
-                    }
-                });
-            }
+        // Include reference curve samples when diffing SPICE plots.
+        let reference_samples = ref_plot.and_then(|rp| {
+            let axis_r = rp.scale().as_real()?;
+            let Signal::Real(vals_r) = rp.signal(&sig.name)? else {
+                return None;
+            };
+            let (rt, rv) = ensure_strictly_increasing(axis_r, vals_r);
+            let rwf = Waveform::new(&rt, &rv).ok()?;
+            let rmin = *rt.first().unwrap_or(&cs);
+            let rmax = *rt.last().unwrap_or(&ce);
+            let rcs = cs.clamp(rmin, rmax);
+            let rce = ce.clamp(rcs, rmax);
+            let (samples, _) = sample_window_points(&rwf, &rt, &rv, rcs, rce, req.max_events);
+            Some(samples)
         });
 
-        match &diff_result {
-            Some(Ok(report)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", report.pass);
-                    d.field_str("variable", &focus_sig.name);
-                    d.field_f64("absTol", req.diff_abs_tol);
-                    d.field_f64("relTol", req.diff_rel_tol);
-                    d.field_f64("maxAbsError", report.max_abs_error);
-                    d.field_f64("maxRelError", report.max_rel_error);
-                    d.field_f64("worstAt", report.worst_at);
-                    d.field_usize("totalMismatches", report.total_mismatches);
-                    d.field_bool("truncated", report.truncated);
-                    d.field_array("mismatches", |ma| {
-                        for interval in &report.mismatches {
-                            ma.elem_object(|mo| {
-                                mo.field_f64("start", interval.start);
-                                mo.field_f64("end", interval.end);
-                            });
-                        }
-                    });
-                });
-            }
-            Some(Err(err)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", false);
-                    d.field_str("error", &err.to_string());
-                });
-            }
-            None => o.field_null("diff"),
+        signals.push(RealSignalOut {
+            name: &sig.name,
+            kind: &sig.kind,
+            is_focus: sig.name == focus_sig.name,
+            total_points: sig.times.len(),
+            truncated,
+            stats: StatsOut::from(stats),
+            samples,
+            reference_samples,
+        });
+    }
+
+    to_json(&RealEnvelope {
+        ok: true,
+        format: "spice_raw",
+        is_complex: false,
+        plot_index: plot_idx,
+        title: plot.title(),
+        date: plot.date(),
+        plotname: plot.plotname(),
+        num_points: plot.num_points(),
+        scale: ScaleOut {
+            name: scale_var.name(),
+            kind: scale_var.kind(),
+            min: axis_min,
+            max: axis_max,
+        },
+        window_start: w_start,
+        window_end: w_end,
+        focus_signal: &focus_sig.name,
+        max_events: req.max_events,
+        plots: plots_catalog(raw),
+        token_metrics: TokenMetrics::new(raw_bytes, &summary),
+        agent_summary: &summary,
+        measurements: MeasurementsOut::new(&measurements, req.max_events),
+        signals,
+        diff: DiffOut::compared(diff_result.as_ref(), |report| RealDiffOut {
+            pass: report.pass,
+            variable: &focus_sig.name,
+            abs_tol: req.diff_abs_tol,
+            rel_tol: req.diff_rel_tol,
+            max_abs_error: report.max_abs_error,
+            max_rel_error: report.max_rel_error,
+            worst_at: report.worst_at,
+            total_mismatches: report.total_mismatches,
+            truncated: report.truncated,
+            mismatches: report
+                .mismatches
+                .iter()
+                .map(|interval| IntervalOut {
+                    start: interval.start,
+                    end: interval.end,
+                })
+                .collect(),
+        }),
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RealEnvelope<'a> {
+    ok: bool,
+    format: &'static str,
+    is_complex: bool,
+    plot_index: usize,
+    title: &'a str,
+    date: Option<&'a str>,
+    plotname: &'a str,
+    num_points: usize,
+    scale: ScaleOut<'a>,
+    window_start: f64,
+    window_end: f64,
+    focus_signal: &'a str,
+    max_events: usize,
+    plots: Vec<PlotOut<'a>>,
+    token_metrics: TokenMetrics,
+    agent_summary: &'a RawValue,
+    measurements: MeasurementsOut<'a>,
+    signals: Vec<RealSignalOut<'a>>,
+    diff: Option<DiffOut<RealDiffOut<'a>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComplexEnvelope<'a> {
+    ok: bool,
+    format: &'static str,
+    is_complex: bool,
+    plot_index: usize,
+    title: &'a str,
+    date: Option<&'a str>,
+    plotname: &'a str,
+    num_points: usize,
+    scale: ScaleOut<'a>,
+    window_start: f64,
+    window_end: f64,
+    focus_signal: &'a str,
+    plots: Vec<PlotOut<'a>>,
+    token_metrics: TokenMetrics,
+    agent_summary: &'a RawValue,
+    measurements: Option<MeasurementsOut<'a>>,
+    signals: Vec<ComplexSignalOut<'a>>,
+    diff: Option<DiffOut<ComplexDiffOut<'a>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSummary<'a> {
+    format: &'static str,
+    plotname: &'a str,
+    title: &'a str,
+    scale: &'a str,
+    window: [f64; 2],
+    focus_signal: &'a str,
+    measurements: MeasurementsOut<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<RawSummaryDiff>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComplexSummary<'a> {
+    format: &'static str,
+    plotname: &'a str,
+    is_complex: bool,
+    scale: &'a str,
+    num_points: usize,
+    focus_signal: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScaleOut<'a> {
+    name: &'a str,
+    kind: &'a str,
+    min: f64,
+    max: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlotOut<'a> {
+    index: usize,
+    title: &'a str,
+    plotname: &'a str,
+    is_complex: bool,
+    num_points: usize,
+    num_variables: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RealSignalOut<'a> {
+    name: &'a str,
+    kind: &'a str,
+    is_focus: bool,
+    total_points: usize,
+    truncated: bool,
+    stats: StatsOut,
+    samples: Vec<(f64, f64)>,
+    reference_samples: Option<Vec<(f64, f64)>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComplexSignalOut<'a> {
+    name: &'a str,
+    kind: &'a str,
+    is_focus: bool,
+    total_points: usize,
+    truncated: bool,
+    stats: ComplexStatsOut,
+    samples: Vec<(f64, f64, f64)>,
+    reference_samples: Option<Vec<(f64, f64)>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsOut {
+    min: f64,
+    max: f64,
+    peak_to_peak: f64,
+    mean: f64,
+    rms: f64,
+}
+
+impl From<Stats> for StatsOut {
+    fn from(stats: Stats) -> Self {
+        Self {
+            min: stats.min,
+            max: stats.max,
+            peak_to_peak: stats.peak_to_peak,
+            mean: stats.mean,
+            rms: stats.rms,
         }
-    });
+    }
+}
 
-    out.into_string()
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComplexStatsOut {
+    min: f64,
+    max: f64,
+    peak_to_peak: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MeasurementsOut<'a> {
+    stats: StatsOut,
+    extrema: ExtremaOut,
+    crossings: CrossingsOut<'a>,
+    slew: Option<&'a SlewMetrics>,
+    settling: &'a SettlingMetrics,
+}
+
+impl<'a> MeasurementsOut<'a> {
+    fn new(m: &'a FocusMeasurements, max_crossings: usize) -> Self {
+        Self {
+            stats: StatsOut::from(m.stats),
+            extrema: ExtremaOut {
+                initial_value: m.initial_value,
+                final_value: m.final_value,
+                min_at: m.min_at,
+                max_at: m.max_at,
+                droop_from_initial: m.droop_from_initial,
+                overshoot_above_final: m.overshoot_above_final,
+            },
+            crossings: CrossingsOut {
+                threshold: m.threshold,
+                hysteresis: m.hysteresis,
+                total_count: m.rising_count + m.falling_count,
+                rising_count: m.rising_count,
+                falling_count: m.falling_count,
+                truncated: m.crossings_truncated || m.crossings.len() > max_crossings,
+                events: m.crossings.iter().take(max_crossings).collect(),
+            },
+            slew: m.slew.as_ref(),
+            settling: &m.settling,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtremaOut {
+    initial_value: f64,
+    final_value: f64,
+    min_at: f64,
+    max_at: f64,
+    droop_from_initial: f64,
+    overshoot_above_final: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CrossingsOut<'a> {
+    threshold: f64,
+    hysteresis: f64,
+    total_count: usize,
+    rising_count: usize,
+    falling_count: usize,
+    truncated: bool,
+    events: Vec<&'a CrossingEvent>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RealDiffOut<'a> {
+    pass: bool,
+    variable: &'a str,
+    abs_tol: f64,
+    rel_tol: f64,
+    max_abs_error: f64,
+    max_rel_error: f64,
+    worst_at: f64,
+    total_mismatches: usize,
+    truncated: bool,
+    mismatches: Vec<IntervalOut>,
+}
+
+#[derive(Serialize)]
+struct IntervalOut {
+    start: f64,
+    end: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComplexDiffOut<'a> {
+    pass: bool,
+    variable: &'a str,
+    max_abs_error: f64,
+    max_rel_error: f64,
+    worst_at: f64,
+    total_mismatches: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSummaryDiff {
+    pass: bool,
+    max_abs_error: f64,
+    max_rel_error: f64,
+    worst_at: f64,
+    total_mismatches: usize,
 }
 
 fn measure_focus(
@@ -458,79 +671,11 @@ fn measure_focus(
             band_low: target - tolerance,
             band_high: target + tolerance,
             settled_at,
-            settled_at_1pct,
-            settled_at_2pct,
-            settled_at_5pct,
+            settled_at_1_pct: settled_at_1pct,
+            settled_at_2_pct: settled_at_2pct,
+            settled_at_5_pct: settled_at_5pct,
         },
     })
-}
-
-fn write_measurements_object(
-    o: &mut Obj<'_>,
-    key: &str,
-    m: &FocusMeasurements,
-    max_crossings: usize,
-) {
-    o.field_object(key, |mo| {
-        mo.field_object("stats", |so| {
-            so.field_f64("min", m.stats.min);
-            so.field_f64("max", m.stats.max);
-            so.field_f64("peakToPeak", m.stats.peak_to_peak);
-            so.field_f64("mean", m.stats.mean);
-            so.field_f64("rms", m.stats.rms);
-        });
-        mo.field_object("extrema", |eo| {
-            eo.field_f64("initialValue", m.initial_value);
-            eo.field_f64("finalValue", m.final_value);
-            eo.field_f64("minAt", m.min_at);
-            eo.field_f64("maxAt", m.max_at);
-            eo.field_f64("droopFromInitial", m.droop_from_initial);
-            eo.field_f64("overshootAboveFinal", m.overshoot_above_final);
-        });
-        mo.field_object("crossings", |co| {
-            co.field_f64("threshold", m.threshold);
-            co.field_f64("hysteresis", m.hysteresis);
-            co.field_usize("totalCount", m.rising_count + m.falling_count);
-            co.field_usize("risingCount", m.rising_count);
-            co.field_usize("fallingCount", m.falling_count);
-            co.field_bool(
-                "truncated",
-                m.crossings_truncated || m.crossings.len() > max_crossings,
-            );
-            co.field_array("events", |ea| {
-                for ev in m.crossings.iter().take(max_crossings) {
-                    ea.elem_object(|eo| {
-                        eo.field_f64("t", ev.time);
-                        eo.field_str("edge", ev.edge);
-                    });
-                }
-            });
-        });
-        match &m.slew {
-            Some(slew) => mo.field_object("slew", |so| {
-                so.field_str("direction", slew.direction);
-                so.field_f64("v10", slew.v10);
-                so.field_f64("v50", slew.v50);
-                so.field_f64("v90", slew.v90);
-                so.field_opt_f64("t10", slew.t10);
-                so.field_opt_f64("t50", slew.t50);
-                so.field_opt_f64("t90", slew.t90);
-                so.field_opt_f64("transitionTime", slew.transition_time);
-            }),
-            None => mo.field_null("slew"),
-        }
-        mo.field_object("settling", |so| {
-            so.field_f64("target", m.settling.target);
-            so.field_f64("pct", m.settling.pct);
-            so.field_f64("tolerance", m.settling.tolerance);
-            so.field_f64("bandLow", m.settling.band_low);
-            so.field_f64("bandHigh", m.settling.band_high);
-            so.field_opt_f64("settledAt", m.settling.settled_at);
-            so.field_opt_f64("settledAt1Pct", m.settling.settled_at_1pct);
-            so.field_opt_f64("settledAt2Pct", m.settling.settled_at_2pct);
-            so.field_opt_f64("settledAt5Pct", m.settling.settled_at_5pct);
-        });
-    });
 }
 
 fn execute_complex_plot(
@@ -571,129 +716,110 @@ fn execute_complex_plot(
         diff_raw_plots(rp, plot, &focus_name, &opts)
     });
 
-    let mut summary_json = Json::new();
-    summary_json.object(|o| {
-        o.field_str("format", "spice_raw");
-        o.field_str("plotname", plot.plotname());
-        o.field_bool("isComplex", true);
-        o.field_str("scale", scale_var.name());
-        o.field_usize("numPoints", plot.num_points());
-        o.field_str("focusSignal", &focus_name);
-    });
-    let summary_str = summary_json.into_string();
-    let summary_bytes = summary_str.len();
+    let summary = ComplexSummary {
+        format: "spice_raw",
+        plotname: plot.plotname(),
+        is_complex: true,
+        scale: scale_var.name(),
+        num_points: plot.num_points(),
+        focus_signal: &focus_name,
+    };
+    let summary = match embedded(&summary) {
+        Ok(summary) => summary,
+        Err(message) => return error_envelope(&message),
+    };
     let raw_bytes = req.data.len() + req.ref_data.as_ref().map_or(0, Vec::len);
 
-    let mut out = Json::new();
-    out.object(|o| {
-        o.field_bool("ok", true);
-        o.field_str("format", "spice_raw");
-        o.field_bool("isComplex", true);
-        o.field_usize("plotIndex", plot_idx);
-        o.field_str("title", plot.title());
-        o.field_opt_str("date", plot.date());
-        o.field_str("plotname", plot.plotname());
-        o.field_usize("numPoints", plot.num_points());
-        o.field_object("scale", |so| {
-            so.field_str("name", scale_var.name());
-            so.field_str("kind", scale_var.kind());
-            so.field_f64("min", f_min);
-            so.field_f64("max", f_max);
-        });
-        o.field_f64("windowStart", w_start);
-        o.field_f64("windowEnd", w_end);
-        o.field_str("focusSignal", &focus_name);
-        write_plots_catalog(o, raw);
-        write_token_metrics(o, raw_bytes, summary_bytes);
-        o.field_raw("agentSummary", &summary_str);
-        o.field_null("measurements");
-
-        o.field_array("signals", |sa| {
-            for (idx, var) in plot.variables().iter().enumerate().skip(1) {
-                let Some(Signal::Complex(col)) = plot.signal_at(idx) else {
-                    continue;
-                };
-                let pts: Vec<(f64, Complex)> = freqs
-                    .iter()
-                    .copied()
-                    .zip(col.iter().copied())
-                    .filter(|&(f, _)| f >= w_start && f <= w_end)
-                    .collect();
-                let truncated = pts.len() > req.max_events;
-                let mut min_mag = f64::INFINITY;
-                let mut max_mag = f64::NEG_INFINITY;
-                for &(_, c) in &pts {
-                    let mag = c.re.hypot(c.im);
-                    min_mag = min_mag.min(mag);
-                    max_mag = max_mag.max(mag);
-                }
-                if !min_mag.is_finite() {
-                    min_mag = 0.0;
-                    max_mag = 0.0;
-                }
-                sa.elem_object(|so| {
-                    so.field_str("name", var.name());
-                    so.field_str("kind", var.kind());
-                    so.field_bool("isFocus", var.name() == focus_name);
-                    so.field_usize("totalPoints", col.len());
-                    so.field_bool("truncated", truncated);
-                    so.field_object("stats", |sto| {
-                        sto.field_f64("min", min_mag);
-                        sto.field_f64("max", max_mag);
-                        sto.field_f64("peakToPeak", max_mag - min_mag);
-                    });
-                    so.field_array("samples", |pa| {
-                        for &(f, c) in pts.iter().take(req.max_events) {
-                            let mag = c.re.hypot(c.im);
-                            let phase_deg = c.im.atan2(c.re).to_degrees();
-                            pa.elem_array(|pt| {
-                                pt.elem_f64(f);
-                                pt.elem_f64(mag);
-                                pt.elem_f64(phase_deg);
-                            });
-                        }
-                    });
-                    so.field_null("referenceSamples");
-                });
-            }
-        });
-
-        match &diff_result {
-            Some(Ok(report)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", report.pass);
-                    d.field_str("variable", &focus_name);
-                    d.field_f64("maxAbsError", report.max_abs_error);
-                    d.field_f64("maxRelError", report.max_rel_error);
-                    d.field_f64("worstAt", report.worst_at);
-                    d.field_usize("totalMismatches", report.total_mismatches);
-                });
-            }
-            Some(Err(err)) => {
-                o.field_object("diff", |d| {
-                    d.field_bool("pass", false);
-                    d.field_str("error", &err.to_string());
-                });
-            }
-            None => o.field_null("diff"),
+    let mut signals = Vec::new();
+    for (idx, var) in plot.variables().iter().enumerate().skip(1) {
+        let Some(Signal::Complex(col)) = plot.signal_at(idx) else {
+            continue;
+        };
+        let pts: Vec<(f64, Complex)> = freqs
+            .iter()
+            .copied()
+            .zip(col.iter().copied())
+            .filter(|&(f, _)| f >= w_start && f <= w_end)
+            .collect();
+        let truncated = pts.len() > req.max_events;
+        let mut min_mag = f64::INFINITY;
+        let mut max_mag = f64::NEG_INFINITY;
+        for &(_, c) in &pts {
+            let mag = c.re.hypot(c.im);
+            min_mag = min_mag.min(mag);
+            max_mag = max_mag.max(mag);
         }
-    });
-    out.into_string()
+        if !min_mag.is_finite() {
+            min_mag = 0.0;
+            max_mag = 0.0;
+        }
+        signals.push(ComplexSignalOut {
+            name: var.name(),
+            kind: var.kind(),
+            is_focus: var.name() == focus_name,
+            total_points: col.len(),
+            truncated,
+            stats: ComplexStatsOut {
+                min: min_mag,
+                max: max_mag,
+                peak_to_peak: max_mag - min_mag,
+            },
+            samples: pts
+                .iter()
+                .take(req.max_events)
+                .map(|&(f, c)| (f, c.re.hypot(c.im), c.im.atan2(c.re).to_degrees()))
+                .collect(),
+            reference_samples: None,
+        });
+    }
+
+    to_json(&ComplexEnvelope {
+        ok: true,
+        format: "spice_raw",
+        is_complex: true,
+        plot_index: plot_idx,
+        title: plot.title(),
+        date: plot.date(),
+        plotname: plot.plotname(),
+        num_points: plot.num_points(),
+        scale: ScaleOut {
+            name: scale_var.name(),
+            kind: scale_var.kind(),
+            min: f_min,
+            max: f_max,
+        },
+        window_start: w_start,
+        window_end: w_end,
+        focus_signal: &focus_name,
+        plots: plots_catalog(raw),
+        token_metrics: TokenMetrics::new(raw_bytes, &summary),
+        agent_summary: &summary,
+        measurements: None,
+        signals,
+        diff: DiffOut::compared(diff_result.as_ref(), |report| ComplexDiffOut {
+            pass: report.pass,
+            variable: &focus_name,
+            max_abs_error: report.max_abs_error,
+            max_rel_error: report.max_rel_error,
+            worst_at: report.worst_at,
+            total_mismatches: report.total_mismatches,
+        }),
+    })
 }
 
-fn write_plots_catalog(o: &mut Obj<'_>, raw: &RawFile) {
-    o.field_array("plots", |pa| {
-        for (idx, p) in raw.plots().iter().enumerate() {
-            pa.elem_object(|po| {
-                po.field_usize("index", idx);
-                po.field_str("title", p.title());
-                po.field_str("plotname", p.plotname());
-                po.field_bool("isComplex", p.is_complex());
-                po.field_usize("numPoints", p.num_points());
-                po.field_usize("numVariables", p.variables().len());
-            });
-        }
-    });
+fn plots_catalog(raw: &RawFile) -> Vec<PlotOut<'_>> {
+    raw.plots()
+        .iter()
+        .enumerate()
+        .map(|(index, plot)| PlotOut {
+            index,
+            title: plot.title(),
+            plotname: plot.plotname(),
+            is_complex: plot.is_complex(),
+            num_points: plot.num_points(),
+            num_variables: plot.variables().len(),
+        })
+        .collect()
 }
 
 fn ensure_strictly_increasing(times: &[f64], values: &[f64]) -> (Vec<f64>, Vec<f64>) {
