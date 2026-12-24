@@ -3,7 +3,7 @@
 
 use serde::ser::{SerializeMap, SerializeStruct, Serializer};
 use serde::Serialize;
-use wavequery::model::{Logic, TimeUnit, Timescale, Value};
+use wavequery::model::{Logic, Timescale, Value};
 use wavequery::spice_raw::{Complex, Plot, Signal};
 
 /// A sample or a result. A finite number is a JSON number in its shortest
@@ -156,7 +156,7 @@ impl Serialize for Context<'_> {
                 map.serialize_entry("file", file)?;
                 let timescale = timescale.map(|scale| TimescaleOut {
                     magnitude: scale.magnitude,
-                    unit: unit(scale.unit),
+                    unit: scale.unit.name(),
                 });
                 map.serialize_entry("timescale", &timescale)?;
             }
@@ -181,16 +181,5 @@ impl Serialize for Context<'_> {
             }
         }
         map.end()
-    }
-}
-
-fn unit(unit: TimeUnit) -> &'static str {
-    match unit {
-        TimeUnit::S => "s",
-        TimeUnit::Ms => "ms",
-        TimeUnit::Us => "us",
-        TimeUnit::Ns => "ns",
-        TimeUnit::Ps => "ps",
-        TimeUnit::Fs => "fs",
     }
 }

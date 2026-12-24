@@ -240,6 +240,44 @@ Values:
         }
     }
 
+    #[test]
+    fn vcd_signal_paths_carry_scopes_ranges_and_kinds() {
+        let vcd = "\
+$timescale 10 us $end
+$scope module top $end
+$var wire 1 & root [3] $end
+$scope module mid $end
+$var wire 1 ! clk $end
+$var wire 1 ! clk_again $end
+$var reg 8 # bus [7:0] $end
+$var real 64 $ analog $end
+$var realtime 64 % rt $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0! bx # r1.5 $ r0 % 1&
+$end
+#10 1! b00001111 # r2 $
+";
+        let payload = format!("===FORMAT===\nvcd\n===DATA===\n{vcd}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        for expected in [
+            r#""unit":"us""#,
+            r#""label":"10us""#,
+            r#"{"path":"top.mid.clk","kind":"wire","width":1,"aliasCount":1,"windowTransitions":2,"risingEdges":1,"fallingEdges":0,"valueAtEnd":"1"}"#,
+            r#"{"path":"top.mid.analog","kind":"real","width":64,"windowTransitions":2,"valueAtEnd":"2"}"#,
+            r#"{"path":"top.mid.clk","diffPath":"top.mid.clk","name":"clk","scope":"top.mid","kind":"wire","width":1,"isReal":false,"totalTransitions":2,"aliases":["top.mid.clk_again"]"#,
+            r#"{"path":"top.mid.bus[7:0]","diffPath":"top.mid.bus[7:0]","name":"bus[7:0]","scope":"top.mid","kind":"reg","width":8,"isReal":false,"totalTransitions":2,"aliases":[],"#,
+            r#"{"path":"top.mid.analog","diffPath":"top.mid.analog","name":"analog","scope":"top.mid","kind":"real","width":64,"isReal":true,"totalTransitions":2,"aliases":[],"#,
+            r#"{"path":"top.mid.rt","diffPath":"top.mid.rt","name":"rt","scope":"top.mid","kind":"realtime","width":64,"isReal":true,"totalTransitions":1,"aliases":[],"#,
+            r#"{"path":"top.root[3]","diffPath":"top.root[3]","name":"root[3]","scope":"top","kind":"wire","width":1,"isReal":false,"totalTransitions":1,"aliases":[],"#,
+        ] {
+            assert!(json.contains(expected), "missing {expected}\n{json}");
+        }
+    }
+
     fn stats_keys(json: &str) -> Vec<Vec<&str>> {
         json.match_indices("\"stats\":{")
             .map(|(at, needle)| {
