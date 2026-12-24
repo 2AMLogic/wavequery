@@ -682,24 +682,17 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         .iter()
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
-    let mut crossings = Vec::new();
-    let mut truncated = false;
-    while let Some(hit) = search.next_crossing() {
-        let inside = lower.as_ref().is_none_or(|b| !b.compare_event(hit).is_lt())
-            && upper.as_ref().is_none_or(|b| !b.compare_event(hit).is_gt());
-        if inside {
-            if crossings.len() == limit {
-                truncated = true;
-                break;
-            }
-            crossings.push(event_coordinate(
-                vcd,
-                hit,
-                "crossing",
-                [lower.as_ref(), upper.as_ref()],
-            )?);
-        }
-    }
+    let bounds = [lower.as_ref(), upper.as_ref()];
+    let (hits, truncated) = hits_in_window(
+        || search.next_crossing(),
+        lower.as_ref(),
+        upper.as_ref(),
+        limit,
+    );
+    let crossings = hits
+        .iter()
+        .map(|&hit| event_coordinate(vcd, hit, "crossing", bounds))
+        .collect::<Result<Vec<_>, Diagnostic>>()?;
     Ok(Report::Crossings(Crossings {
         context: source.context(),
         signal,
@@ -712,6 +705,33 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         crossings,
         truncated,
     }))
+}
+
+/// The hits of `next` inside the closed window, and whether `limit` left an
+/// unread one. `next` yields hits in nondecreasing time order, so
+/// the first one past `upper` ends the search: none that follows can lie
+/// inside the window. A hit equal to `upper` does not end it, because two
+/// hits can share a timestamp. Hits before `lower` are still consumed, since
+/// the hysteresis state of earlier samples is part of the search.
+fn hits_in_window(
+    mut next: impl FnMut() -> Option<analog::EventTime>,
+    lower: Option<&AnalogBound>,
+    upper: Option<&AnalogBound>,
+    limit: usize,
+) -> (Vec<analog::EventTime>, bool) {
+    let mut hits = Vec::new();
+    while let Some(hit) = next() {
+        if upper.is_some_and(|b| b.compare_event(hit).is_gt()) {
+            break;
+        }
+        if lower.is_none_or(|b| !b.compare_event(hit).is_lt()) {
+            if hits.len() == limit {
+                return (hits, true);
+            }
+            hits.push(hit);
+        }
+    }
+    (hits, false)
 }
 
 fn measure<'a>(
@@ -1016,5 +1036,137 @@ fn edge_name(edge: Edge) -> &'static str {
         Edge::Rising => "rising",
         Edge::Falling => "falling",
         Edge::Either => "either",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hits of one search, as `crossings` requests them.
+    fn hits(time: &[f64], value: &[f64], threshold: f64) -> Vec<analog::EventTime> {
+        let mut search = Waveform::new(time, value)
+            .expect("valid samples")
+            .crossings(threshold)
+            .iter()
+            .expect("valid search");
+        std::iter::from_fn(|| search.next_crossing()).collect()
+    }
+
+    fn times(hits: &[analog::EventTime]) -> Vec<f64> {
+        hits.iter().map(|hit| hit.time()).collect()
+    }
+
+    fn native(real: f64) -> AnalogBound {
+        AnalogBound {
+            real,
+            decimal: None,
+            output_places: None,
+        }
+    }
+
+    /// Passes `hits` through `hits_in_window`, counting the hits it requests.
+    fn select(
+        hits: &[analog::EventTime],
+        lower: Option<AnalogBound>,
+        upper: Option<AnalogBound>,
+        limit: usize,
+    ) -> (Vec<f64>, bool, usize) {
+        let (lower, upper) = (lower.as_ref(), upper.as_ref());
+        let mut hits = hits.iter().copied();
+        let mut requested = 0;
+        let (kept, truncated) = hits_in_window(
+            || {
+                requested += 1;
+                hits.next()
+            },
+            lower,
+            upper,
+            limit,
+        );
+        (times(&kept), truncated, requested)
+    }
+
+    #[test]
+    fn hits_in_window_ends_at_the_first_hit_past_the_upper_bound() {
+        let hits = hits(
+            &[0.0, 1.0, 2.0, 4.0, 6.0, 8.0],
+            &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            0.5,
+        );
+        let all = [0.5, 1.5, 3.0, 5.0, 7.0];
+        assert_eq!(times(&hits), all);
+        // The window and the limit, then the hits kept, whether one was left
+        // unread, and how many were requested.
+        for (lower, upper, limit, kept, truncated, requested) in [
+            // Without an upper bound every hit is requested, then the end.
+            (None, None, usize::MAX, &all[..], false, 6),
+            // Hits before the lower bound are consumed for their hysteresis state.
+            (Some(2.0), None, usize::MAX, &all[2..], false, 6),
+            // The first hit past the upper bound is the last one requested.
+            (None, Some(4.0), usize::MAX, &all[..3], false, 4),
+            (None, Some(0.25), usize::MAX, &[], false, 1),
+            // A window between two hits requests both of its neighbours.
+            (Some(0.6), Some(0.75), usize::MAX, &[], false, 2),
+            // A hit equal to the upper bound is inside the window and does
+            // not end the search.
+            (None, Some(3.0), usize::MAX, &all[..3], false, 4),
+            // The limit stops at the first in-window hit it cannot return.
+            (None, Some(4.0), 2, &all[..2], true, 3),
+            (None, Some(4.0), 3, &all[..3], false, 4),
+            (Some(2.0), Some(4.0), 0, &[], true, 3),
+        ] {
+            assert_eq!(
+                select(&hits, lower.map(native), upper.map(native), limit),
+                (kept.to_vec(), truncated, requested),
+                "lower {lower:?}, upper {upper:?}, limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn hits_in_window_keeps_every_hit_equal_to_the_upper_bound() {
+        // A peak on the threshold gives a rising and a falling hit at one
+        // timestamp.
+        let hits = hits(&[0.0, 1.0, 2.0, 4.0], &[0.0, 1.0, 0.0, 1.0], 1.0);
+        assert_eq!(times(&hits), [1.0, 1.0, 4.0]);
+        for (limit, kept, truncated, requested) in [
+            // Both hits at the upper bound are kept; the one past it ends the search.
+            (usize::MAX, &[1.0, 1.0][..], false, 3),
+            (2, &[1.0, 1.0][..], false, 3),
+            (1, &[1.0][..], true, 2),
+        ] {
+            assert_eq!(
+                select(&hits, None, Some(native(1.0)), limit),
+                (kept.to_vec(), truncated, requested),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(
+            select(&hits, None, Some(native(0.5)), usize::MAX),
+            ([].to_vec(), false, 1)
+        );
+    }
+
+    #[test]
+    fn hits_in_window_ends_at_the_exact_value_of_a_decimal_bound() {
+        // The first hit sits exactly at 3/10, which the nearest f64 misses.
+        let hits = hits(&[0.0, 1.0, 2.0], &[0.0, 10.0, 0.0], 3.0);
+        assert_eq!(times(&hits)[0], 0.3);
+        // As a native bound, 0.3 lies below the hit, which ends the search.
+        assert_eq!(
+            select(&hits, None, Some(native(0.3)), usize::MAX),
+            ([].to_vec(), false, 1)
+        );
+        // The decimal a VCD bound keeps is exact, so the hit is inside the window.
+        let decimal = AnalogBound {
+            real: 0.3,
+            decimal: Some(BigRational::new(3.into(), 10.into())),
+            output_places: None,
+        };
+        assert_eq!(
+            select(&hits, None, Some(decimal), usize::MAX),
+            ([0.3].to_vec(), false, 2)
+        );
     }
 }
