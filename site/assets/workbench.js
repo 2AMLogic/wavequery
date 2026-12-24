@@ -1101,7 +1101,11 @@
                   fill: "#ff4d4d",
                   "font-family": "ui-monospace, monospace",
                   "font-size": "9.5",
-                  "font-weight": "700"
+                  "font-weight": "700",
+                  "paint-order": "stroke",
+                  stroke: "#0b0e13",
+                  "stroke-width": "3.5px",
+                  "stroke-linejoin": "round"
                 },
                 `! ${formatVcdTick(gp.durationTicks, ts)} pulse`
               )
@@ -1245,7 +1249,11 @@
                 fill: isReference ? "#8d97a5" : isXz ? "#ff4d4d" : "#c6cdd6",
                 "font-family": "ui-monospace, monospace",
                 "font-size": "10",
-                "text-anchor": "middle"
+                "text-anchor": "middle",
+                "paint-order": "stroke",
+                stroke: "#0b0e13",
+                "stroke-width": "3.5px",
+                "stroke-linejoin": "round"
               },
               label
             )
@@ -1519,6 +1527,14 @@
         }
       }
 
+      const CALLOUT_HALO = {
+        "paint-order": "stroke",
+        stroke: "#0b0e13",
+        "stroke-width": "3.5px",
+        "stroke-linejoin": "round"
+      };
+      let settledX = null;
+
       if (m && m.settling) {
         const se = m.settling;
         const yBandHi = yOf(se.bandHigh);
@@ -1548,6 +1564,7 @@
 
         if (se.settledAt !== null && se.settledAt >= wStart && se.settledAt <= wEnd) {
           const sx = xOf(se.settledAt);
+          settledX = sx;
           svg.appendChild(
             svgEl("line", {
               x1: sx,
@@ -1565,13 +1582,14 @@
             svgEl(
               "text",
               {
-                x: alignEnd ? sx - 6 : sx + 6,
+                x: alignEnd ? sx - 7 : sx + 7,
                 y: rulerH + 17,
                 fill: "#3ee0e8",
                 "font-family": "ui-monospace, monospace",
                 "font-size": "10",
                 "font-weight": "700",
-                "text-anchor": alignEnd ? "end" : "start"
+                "text-anchor": alignEnd ? "end" : "start",
+                ...CALLOUT_HALO
               },
               tagText
             )
@@ -1602,7 +1620,8 @@
               fill: "#ffa028",
               "font-family": "ui-monospace, monospace",
               "font-size": "9.5",
-              "text-anchor": "end"
+              "text-anchor": "end",
+              ...CALLOUT_HALO
             },
             `THR ${formatEngValue(cr.threshold, focusUnit, 3)}`
           )
@@ -1653,20 +1672,79 @@
             })
           );
           if (cIdx < 2) {
-            svg.appendChild(
-              svgEl(
-                "text",
-                {
-                  x: cx + (cIdx === 0 ? -6 : 6),
-                  y: ty + (cIdx === 0 ? 15 : -8),
+            const edgeWord = ev.edge === "rising" ? "RISE" : "FALL";
+            const timeStr = formatPhysicalSeconds(ev.t, 2);
+            const fullText = `${edgeWord} ${timeStr}`;
+            const estW = fullText.length * 6.0;
+
+            if (cIdx === 0) {
+              if (ev.edge === "rising") {
+                const placeLeft = cx - 10 - estW >= x0 + 4;
+                svg.appendChild(
+                  svgEl(
+                    "text",
+                    {
+                      x: placeLeft ? cx - 10 : cx + 10,
+                      y: placeLeft ? ty - 6 : ty + 14,
+                      fill: "#3ee0e8",
+                      "font-family": "ui-monospace, monospace",
+                      "font-size": "9.5",
+                      "text-anchor": placeLeft ? "end" : "start",
+                      ...CALLOUT_HALO
+                    },
+                    fullText
+                  )
+                );
+              } else if (cx - 9 - estW < x0 + 4 && cx - 9 - timeStr.length * 6.0 >= x0 + 2) {
+                const tEl = svgEl("text", {
+                  x: cx - 9,
+                  y: ty + 13,
                   fill: "#3ee0e8",
                   "font-family": "ui-monospace, monospace",
                   "font-size": "9.5",
-                  "text-anchor": cIdx === 0 ? "end" : "start"
-                },
-                `${ev.edge === "rising" ? "RISE" : "FALL"} ${formatPhysicalSeconds(ev.t, 2)}`
-              )
-            );
+                  "text-anchor": "end",
+                  ...CALLOUT_HALO
+                });
+                tEl.appendChild(svgEl("tspan", { x: cx - 9, dy: "0" }, edgeWord));
+                tEl.appendChild(svgEl("tspan", { x: cx - 9, dy: "11" }, timeStr));
+                svg.appendChild(tEl);
+              } else {
+                svg.appendChild(
+                  svgEl(
+                    "text",
+                    {
+                      x: cx - 9,
+                      y: ty + 15,
+                      fill: "#3ee0e8",
+                      "font-family": "ui-monospace, monospace",
+                      "font-size": "9.5",
+                      "text-anchor": "end",
+                      ...CALLOUT_HALO
+                    },
+                    fullText
+                  )
+                );
+              }
+            } else {
+              const placeRightClear =
+                cx + 9 + estW <= x1 - 4 &&
+                (settledX === null || cx > settledX + 4 || cx + 9 + estW <= settledX - 6);
+              svg.appendChild(
+                svgEl(
+                  "text",
+                  {
+                    x: placeRightClear ? cx + 9 : cx - 10,
+                    y: ev.edge === "rising" ? (placeRightClear ? ty - 8 : ty - 6) : ty + 14,
+                    fill: "#3ee0e8",
+                    "font-family": "ui-monospace, monospace",
+                    "font-size": "9.5",
+                    "text-anchor": placeRightClear ? "start" : "end",
+                    ...CALLOUT_HALO
+                  },
+                  fullText
+                )
+              );
+            }
           }
         });
 
@@ -1676,50 +1754,78 @@
           const y10 = yOf(m.slew.v10);
           const x90 = xOf(m.slew.t90);
           const y90 = yOf(m.slew.v90);
+          const isFalling = m.slew.direction === "falling";
           svg.appendChild(svgEl("circle", { cx: x10, cy: y10, r: 3.5, fill: "#3ee0e8" }));
           svg.appendChild(svgEl("circle", { cx: x90, cy: y90, r: 3.5, fill: "#3ee0e8" }));
+
+          const txt10 = `10% @ ${formatPhysicalSeconds(m.slew.t10, 2)}`;
+          const w10 = txt10.length * 6.0;
+          const hitSettled10 =
+            settledX !== null && x10 <= settledX + 4 && x10 + 9 + w10 > settledX - 6;
+          const left10 = (x10 + 9 + w10 > x1 - 6 || hitSettled10) && x10 - 9 - w10 >= x0 + 6;
           svg.appendChild(
             svgEl(
               "text",
               {
-                x: x10 + 6,
-                y: y10 + 3,
+                x: left10 ? x10 - 9 : x10 + 9,
+                y: left10 ? (isFalling ? y10 + 13 : y10 - 6) : y10 + 4,
                 fill: "#c6cdd6",
                 "font-family": "ui-monospace, monospace",
-                "font-size": "9.5"
+                "font-size": "9.5",
+                "text-anchor": left10 ? "end" : "start",
+                ...CALLOUT_HALO
               },
-              `10% @ ${formatPhysicalSeconds(m.slew.t10, 2)}`
+              txt10
             )
           );
+
+          const txt90 = `90% @ ${formatPhysicalSeconds(m.slew.t90, 2)} (dt=${formatPhysicalSeconds(m.slew.transitionTime, 2)})`;
+          const w90 = txt90.length * 6.0;
+          const hitSettled90 =
+            settledX !== null && x90 <= settledX + 4 && x90 + 9 + w90 > settledX - 6;
+          const left90 = (x90 + 9 + w90 > x1 - 6 || hitSettled90) && x90 - 10 - w90 >= x0 + 6;
           svg.appendChild(
             svgEl(
               "text",
               {
-                x: x90 + 6,
-                y: y90 + 12,
+                x: left90 ? x90 - 10 : x90 + 9,
+                y: left90 ? (isFalling ? y90 + 14 : y90 - 6) : y90 + 13,
                 fill: "#c6cdd6",
                 "font-family": "ui-monospace, monospace",
-                "font-size": "9.5"
+                "font-size": "9.5",
+                "text-anchor": left90 ? "end" : "start",
+                ...CALLOUT_HALO
               },
-              `90% @ ${formatPhysicalSeconds(m.slew.t90, 2)} (dt=${formatPhysicalSeconds(m.slew.transitionTime, 2)})`
+              txt90
             )
           );
         } else if (m.extrema && m.settling && m.extrema.droopFromInitial > m.settling.tolerance) {
           const mx = xOf(m.extrema.minAt);
           const my = yOf(m.stats.min);
+          const minTxt = `MIN ${formatEngValue(m.stats.min, focusUnit, 3)} (-${formatEngValue(m.extrema.droopFromInitial, focusUnit, 1)} droop)`;
+          const minW = minTxt.length * 6.2;
+          const crossSettled =
+            settledX !== null && mx <= settledX + 4 && mx + 8 + minW > settledX - 6;
+          let minX = mx + 8;
+          let minY = my + 4;
+          if (crossSettled && settledX - 8 - minW >= x0 + 6 && my + 16 <= rulerH + mainH - 8) {
+            minX = Math.max(x0 + 8, Math.min(mx - 24, settledX - 8 - minW));
+            minY = my + 16;
+          }
           svg.appendChild(svgEl("circle", { cx: mx, cy: my, r: 4, fill: "#ff4d4d" }));
           svg.appendChild(
             svgEl(
               "text",
               {
-                x: mx + 7,
-                y: my + 4,
+                x: minX,
+                y: minY,
                 fill: "#ff4d4d",
                 "font-family": "ui-monospace, monospace",
                 "font-size": "10",
-                "font-weight": "700"
+                "font-weight": "700",
+                ...CALLOUT_HALO
               },
-              `MIN ${formatEngValue(m.stats.min, focusUnit, 3)} (-${formatEngValue(m.extrema.droopFromInitial, focusUnit, 1)} droop)`
+              minTxt
             )
           );
         }
