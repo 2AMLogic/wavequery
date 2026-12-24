@@ -45,7 +45,10 @@
 //!   `delay`, `mean`, `rms`) need a real rawfile plot and measure with
 //!   [`crate::analog`]. `start` and `end` are coordinates on the plot's scale,
 //!   default to the whole sampled range, and must lie inside it. Each named
-//!   variable must be unique within its plot.
+//!   variable must be unique within its plot. `bounds`, `overshoot` and the
+//!   `mean` and `rms` of a point window are decided on exact values, including
+//!   at a window edge between samples; the reported `actual` is the nearest
+//!   `f64`, so it can equal a bound it exceeds by less than that.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -97,8 +100,11 @@ use crate::diff::{
 use crate::model::{self, Declaration, Logic, SignalId, Value};
 use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
 use crate::vcd::parse_vcd;
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -2233,14 +2239,6 @@ impl<'a> Real<'a> {
         }
     }
 
-    /// The first coordinate of the window at which the signal equals `level`.
-    fn attains(&self, (start, end): Span, level: f64) -> Option<f64> {
-        std::iter::once(start)
-            .chain(self.time.iter().copied().filter(|&t| start < t && t < end))
-            .chain(std::iter::once(end))
-            .find(|&t| self.wave.value_at(t) == Some(level))
-    }
-
     /// The part of the window around `at` that shows the samples on both
     /// sides of it.
     fn around(&self, at: f64, (start, end): Span) -> Window {
@@ -2260,6 +2258,16 @@ impl<'a> Real<'a> {
             .iter()?;
         Ok(found.filter(|&t| start <= t && t <= end).collect())
     }
+}
+
+/// The exact value of a finite sample, bound or level.
+fn exact(value: f64) -> BigRational {
+    BigRational::from_float(value).expect("finite sample or validated bound")
+}
+
+/// The `f64` a report shows for an exact measure.
+fn nearest(value: &BigRational) -> f64 {
+    value.to_f64().expect("rational converts to floating point")
 }
 
 /// A closed window on the scale of a plot.
@@ -2382,26 +2390,43 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
+        // Each side is the coordinate that shows it, if one does, and the
+        // exact value the bound is compared with. A bounds check and a point
+        // window read the signal itself, so they are not decided on a value
+        // already rounded onto the bound.
+        let extremum = |side, rounded| real.wave.exact_extremum(span.0, span.1, side, rounded);
         let (low, high) = match statistic {
-            Statistic::Bounds => (stats.min, stats.max),
-            Statistic::Mean => (stats.mean, stats.mean),
-            Statistic::Rms => (stats.rms, stats.rms),
+            Statistic::Bounds => {
+                let (low_at, low) = extremum(Ordering::Less, stats.min);
+                let (high_at, high) = extremum(Ordering::Greater, stats.max);
+                ((Some(low_at), low), (Some(high_at), high))
+            }
+            Statistic::Mean | Statistic::Rms => {
+                let value = if span.0 == span.1 {
+                    let (_, point) = extremum(Ordering::Greater, stats.max);
+                    if statistic == Statistic::Rms && point < exact(0.0) {
+                        -point
+                    } else {
+                        point
+                    }
+                } else if statistic == Statistic::Mean {
+                    exact(stats.mean)
+                } else {
+                    exact(stats.rms)
+                };
+                ((None, value.clone()), (None, value))
+            }
         };
         let mut violations = Vec::new();
-        for (reason, bound, measure) in [
-            (Violation::BelowMin, min.filter(|&min| low < min), low),
-            (Violation::AboveMax, max.filter(|&max| high > max), high),
+        for (reason, bound, (at, measure), side) in [
+            (Violation::BelowMin, min, low, Ordering::Less),
+            (Violation::AboveMax, max, high, Ordering::Greater),
         ] {
-            if let Some(bound) = bound {
-                let at = if statistic == Statistic::Bounds {
-                    real.attains(span, measure)
-                } else {
-                    None
-                };
-                violations.push((at, reason, bound, measure));
+            if let Some(bound) = bound.filter(|&bound| measure.cmp(&exact(bound)) == side) {
+                violations.push((at, reason, bound, nearest(&measure)));
             }
         }
-        violations.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        violations.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
         let mut failures = self.frame.failures();
         for (at, reason, bound, measure) in violations {
             failures.record(|| match statistic {
@@ -2417,19 +2442,25 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let above = stats.max - (target + tolerance);
-        let below = (target - tolerance) - stats.min;
-        let (excursion, level) = if above >= below {
-            (above, stats.max)
+        let (high_at, high) =
+            real.wave
+                .exact_extremum(span.0, span.1, Ordering::Greater, stats.max);
+        let (low_at, low) = real
+            .wave
+            .exact_extremum(span.0, span.1, Ordering::Less, stats.min);
+        let above = high - (exact(target) + exact(tolerance));
+        let below = (exact(target) - exact(tolerance)) - low;
+        let (excursion, at) = if above >= below {
+            (above, high_at)
         } else {
-            (below, stats.min)
+            (below, low_at)
         };
-        if excursion <= max {
+        if excursion <= exact(max) {
             return Outcome::Pass;
         }
         self.frame.one_failure(|| {
-            let at = real.attains(span, level);
-            self.zoom(&real, span, at, Violation::AboveMax, max, excursion)
+            let actual = nearest(&excursion);
+            self.zoom(&real, span, Some(at), Violation::AboveMax, max, actual)
         })
     }
 
@@ -3122,8 +3153,10 @@ mod tests {
             name: "v(out)".to_owned(),
         };
         let span = (0.0, 4.0);
-        assert_eq!(real.attains(span, 5.0), Some(1.0));
-        assert_eq!(real.attains(span, -5.0), Some(3.0));
+        let extremum =
+            |(start, end): Span, side, value| real.wave.exact_extremum(start, end, side, value);
+        assert_eq!(extremum(span, Ordering::Greater, 5.0), (1.0, exact(5.0)));
+        assert_eq!(extremum(span, Ordering::Less, -5.0), (3.0, exact(-5.0)));
         assert_eq!(
             real.around(1.0, span),
             Window {
@@ -3139,7 +3172,7 @@ mod tests {
             }
         );
         let clipped = (1.5, 3.5);
-        assert_eq!(real.attains(clipped, 2.5), Some(1.5));
+        assert_eq!(extremum(clipped, Ordering::Greater, 2.5), (1.5, exact(2.5)));
         assert_eq!(
             real.around(1.5, clipped),
             Window {

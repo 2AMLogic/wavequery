@@ -1,0 +1,607 @@
+//! The command line: one verb, one file, and the options each verb takes.
+
+use crate::diagnostic::{Code, Diagnostic};
+use crate::source::Format;
+use num_rational::BigRational;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use wavequery::analog::Edge;
+
+pub const USAGE: &str = r#"wq: query VCD and SPICE raw waveforms as bounded JSON
+
+usage: wq [options] info <file> [--limit <n>]
+       wq [options] signals <file> [--scope <prefix>] [--filter <text>] [--limit <n>]
+       wq [options] slice <file> --signals <s1,s2,...> --start <t0> --end <t1> [--max-events <n>]
+       wq [options] transitions <file> --signal <s> [--start <t0>] [--end <t1>] [--max-events <n>]
+       wq [options] crossings <file> --signal <s> --threshold <v> [--edge rising|falling|either]
+                    [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
+       wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
+                    [--settling-target <v> --settling-tol <tol>]
+       wq --help
+
+options:
+  --format auto|vcd|raw   which reader to use; auto, the default, tells from the file
+  --plot <index|name>     plot of a SPICE rawfile, by index or by a name only
+                          one plot has; the first plot by default
+
+VCD times are whole ticks in the file's timescale. The times of a rawfile are
+the scale of the selected plot. A signal is named as `wq signals` spells it,
+or as `#<n>` for the signal at index <n> of that listing. Every list stops at
+its limit, 1000 unless given, and says `"truncated":true` when more exists.
+See wavequery/README.md for the JSON documents.
+
+Exit status: 0 the query was answered, 1 it could not be, 2 the command line
+or the file is at fault. A failure is one JSON diagnostic on stderr:
+  {"error":{"code":"unknown_signal","message":"..."}}
+"#;
+
+/// Every list result stops here unless the user says otherwise.
+pub const DEFAULT_LIMIT: usize = 1000;
+
+const FLAGS: [&str; 15] = [
+    "format",
+    "plot",
+    "limit",
+    "max-events",
+    "scope",
+    "filter",
+    "signals",
+    "signal",
+    "start",
+    "end",
+    "threshold",
+    "edge",
+    "hysteresis",
+    "settling-target",
+    "settling-tol",
+];
+
+const VERBS: [&str; 6] = [
+    "info",
+    "signals",
+    "slice",
+    "transitions",
+    "crossings",
+    "measure",
+];
+
+#[derive(Debug)]
+pub struct Cli {
+    pub format: Format,
+    pub plot: Option<String>,
+    /// The path as the command line spells it.
+    pub file: PathBuf,
+    pub verb: Verb,
+}
+
+#[derive(Debug)]
+pub enum Verb {
+    Info {
+        limit: usize,
+    },
+    Signals {
+        scope: Option<String>,
+        filter: Option<String>,
+        limit: usize,
+    },
+    Slice {
+        signals: Vec<String>,
+        start: Bound,
+        end: Bound,
+        max_events: usize,
+    },
+    Transitions {
+        signal: String,
+        start: Option<u64>,
+        end: Option<u64>,
+        max_events: usize,
+    },
+    Crossings {
+        signal: String,
+        threshold: f64,
+        edge: Edge,
+        hysteresis: f64,
+        start: Option<Bound>,
+        end: Option<Bound>,
+        limit: usize,
+    },
+    Measure {
+        signal: String,
+        start: Option<Bound>,
+        end: Option<Bound>,
+        settling: Option<(f64, f64)>,
+    },
+}
+
+/// The arguments after the program name, or `None` when help was requested.
+pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, Diagnostic> {
+    let Some(Arguments {
+        positionals,
+        options,
+    }) = split(arguments)?
+    else {
+        return Ok(None);
+    };
+    let (verb, file) = match positionals.as_slice() {
+        [] => return Err(Diagnostic::usage("expected a verb and a file")),
+        [verb, ..] if !verb.to_str().is_some_and(|verb| VERBS.contains(&verb)) => {
+            return Err(Diagnostic::usage(format!(
+                "unknown verb `{}`",
+                verb.to_string_lossy()
+            )));
+        }
+        [verb] => {
+            return Err(Diagnostic::usage(format!(
+                "`{}` needs a file",
+                verb.to_string_lossy()
+            )))
+        }
+        [verb, file] => (verb.to_str().expect("a known verb"), file),
+        [_, _, extra, ..] => {
+            return Err(Diagnostic::usage(format!(
+                "unexpected argument `{}`",
+                extra.to_string_lossy()
+            )));
+        }
+    };
+    let (format, plot, own) = global(&options)?;
+    let verb = match verb {
+        "info" => info(&own),
+        "signals" => signals(&own),
+        "slice" => slice(&own),
+        "transitions" => transitions(&own),
+        "crossings" => crossings(&own),
+        _ => measure(&own),
+    }?;
+    Ok(Some(Cli {
+        format,
+        plot,
+        file: PathBuf::from(file),
+        verb,
+    }))
+}
+
+/// An option with its value.
+type RawOption = (String, String);
+
+#[derive(Default)]
+struct Arguments {
+    positionals: Vec<OsString>,
+    options: Vec<RawOption>,
+}
+
+/// An option takes the next argument as its value whatever it looks like,
+/// including negative numbers and strings that spell a help flag.
+fn split(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Arguments>, Diagnostic> {
+    let mut parsed = Arguments::default();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "-" || !argument.as_encoded_bytes().starts_with(b"-") {
+            parsed.positionals.push(argument);
+            continue;
+        }
+        let option = argument
+            .to_str()
+            .ok_or_else(|| Diagnostic::usage("option names and values must be valid UTF-8"))?;
+        if matches!(option, "--help" | "-h") {
+            return Ok(None);
+        }
+        let Some(option) = option.strip_prefix("--") else {
+            return Err(Diagnostic::usage(format!("unrecognized option `{option}`")));
+        };
+        let (flag, inline) = match option.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (option, None),
+        };
+        if !FLAGS.contains(&flag) {
+            return Err(Diagnostic::usage(format!("unrecognized option `--{flag}`")));
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => arguments
+                .next()
+                .ok_or_else(|| Diagnostic::usage(format!("`--{flag}` needs a value")))?
+                .into_string()
+                .map_err(|_| {
+                    Diagnostic::usage(format!("the value for `--{flag}` must be valid UTF-8"))
+                })?,
+        };
+        parsed.options.push((flag.to_owned(), value));
+    }
+    Ok(Some(parsed))
+}
+
+/// The options every verb takes, and the ones left for the verb itself.
+fn global(options: &[RawOption]) -> Result<(Format, Option<String>, Vec<Flag<'_>>), Diagnostic> {
+    let mut format = Format::Auto;
+    let mut plot = None;
+    let mut own = Vec::new();
+    for (flag, value) in options {
+        match flag.as_str() {
+            "format" => {
+                format = Format::parse(value).ok_or_else(|| {
+                    Diagnostic::usage(format!(
+                        "`--format` expects auto, vcd or raw, got `{value}`"
+                    ))
+                })?;
+            }
+            "plot" => {
+                if value.is_empty() {
+                    return Err(Diagnostic::usage("`--plot` needs a plot index or name"));
+                }
+                plot = Some(value.clone());
+            }
+            _ => own.push((flag.as_str(), value.as_str())),
+        }
+    }
+    Ok((format, plot, own))
+}
+
+type Flag<'a> = (&'a str, &'a str);
+
+fn unexpected(verb: &str, flag: &str) -> Diagnostic {
+    Diagnostic::usage(format!("`{verb}` takes no `--{flag}`"))
+}
+
+fn info(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("info", flag)),
+        }
+    }
+    Ok(Verb::Info { limit })
+}
+
+fn signals(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut scope = None;
+    let mut filter = None;
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "scope" => scope = Some(value.to_owned()),
+            "filter" => filter = Some(value.to_owned()),
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("signals", flag)),
+        }
+    }
+    Ok(Verb::Signals {
+        scope,
+        filter,
+        limit,
+    })
+}
+
+fn slice(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signals = None;
+    let mut start = None;
+    let mut end = None;
+    let mut max_events = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "signals" => signals = Some(list(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "max-events" => max_events = whole(flag, value)?,
+            _ => return Err(unexpected("slice", flag)),
+        }
+    }
+    Ok(Verb::Slice {
+        signals: required("slice", "signals", signals)?,
+        start: required("slice", "start", start)?,
+        end: required("slice", "end", end)?,
+        max_events,
+    })
+}
+
+/// Keep the original decimal spelling for VCD and the rounded value for RAW.
+#[derive(Debug)]
+pub struct Bound {
+    text: String,
+    pub real: f64,
+}
+
+impl Bound {
+    fn parse(flag: &str, text: &str) -> Result<Self, Diagnostic> {
+        Ok(Self {
+            text: text.to_owned(),
+            real: finite(flag, text)?,
+        })
+    }
+
+    pub fn tick(&self, flag: &str) -> Result<u64, Diagnostic> {
+        self.exact_tick().ok_or_else(|| {
+            Diagnostic::usage(format!(
+                "`--{flag}` expects whole ticks for a VCD file, got `{}`",
+                self.text
+            ))
+        })
+    }
+
+    pub fn exact_tick(&self) -> Option<u64> {
+        if let Ok(tick) = self.text.parse() {
+            return Some(tick);
+        }
+        let (digits, exponent) = decimal_parts(&self.text)?;
+        let factor = 10u64.checked_pow(exponent.try_into().ok()?)?;
+        digits.parse::<u64>().ok()?.checked_mul(factor)
+    }
+
+    pub fn collapses_with(&self, other: &Self) -> bool {
+        self.real == other.real && decimal_parts(&self.text) != decimal_parts(&other.text)
+    }
+
+    /// Decimal places needed when the shortest binary round-trip string
+    /// would echo a different VCD coordinate (e.g. 2^50 + 0.25).
+    pub fn output_places(&self) -> Option<usize> {
+        let requested = decimal_parts(&self.text)?;
+        let shortest = serde_json::to_string(&self.real).expect("finite number");
+        if Some(&requested) == decimal_parts(&shortest).as_ref() {
+            None
+        } else {
+            Some(requested.1.saturating_neg().clamp(0, 1074) as usize)
+        }
+    }
+
+    /// Keep the decimal bound for segment comparisons. The reported coordinate
+    /// must still round-trip to the requested precision.
+    pub fn analog_tick(&self, flag: &str) -> Result<BigRational, Diagnostic> {
+        let requested = decimal_parts(&self.text);
+        if let Some((digits, exponent)) = &requested {
+            // 1074 places suffice for the exact expansion of any finite f64.
+            let places = exponent.saturating_neg().clamp(0, 1074) as usize;
+            let represented = format!("{:.*}", places, self.real);
+            if decimal_parts(&represented) == requested {
+                let coefficient =
+                    BigRational::from_integer(digits.parse().expect("decimal digits"));
+                // A surviving nonzero decimal has an exponent in -1074..=308.
+                let scale = BigRational::from_integer(10.into()).pow(*exponent as i32);
+                return Ok(coefficient * scale);
+            }
+        }
+        Err(Code::CoordinatePrecision.with(format!(
+            "`--{flag}` tick {} loses precision in an analog query",
+            self.text
+        )))
+    }
+}
+
+/// A finite decimal as its signed significant digits times a power of ten.
+/// Equivalent spellings (including exponents and signed zero) compare equal.
+fn decimal_parts(text: &str) -> Option<(String, i64)> {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let unsigned = mantissa.trim_start_matches(['+', '-']);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(("0".to_owned(), 0));
+    }
+    let coefficient = significant.trim_end_matches('0');
+    let trailing = i64::try_from(significant.len() - coefficient.len()).ok()?;
+    let fractional = i64::try_from(fraction.len()).ok()?;
+    let exponent = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_add(trailing - fractional)?;
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    Some((format!("{sign}{coefficient}"), exponent))
+}
+
+fn transitions(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut start = None;
+    let mut end = None;
+    let mut max_events = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "start" => start = Some(tick(flag, value)?),
+            "end" => end = Some(tick(flag, value)?),
+            "max-events" => max_events = whole(flag, value)?,
+            _ => return Err(unexpected("transitions", flag)),
+        }
+    }
+    Ok(Verb::Transitions {
+        signal: required("transitions", "signal", signal)?,
+        start,
+        end,
+        max_events,
+    })
+}
+
+fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut threshold = None;
+    let mut edge = Edge::Either;
+    let mut hysteresis = 0.0;
+    let mut start = None;
+    let mut end = None;
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "threshold" => threshold = Some(finite(flag, value)?),
+            "edge" => edge = edge_value(flag, value)?,
+            "hysteresis" => hysteresis = non_negative(flag, value)?,
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("crossings", flag)),
+        }
+    }
+    Ok(Verb::Crossings {
+        signal: required("crossings", "signal", signal)?,
+        threshold: required("crossings", "threshold", threshold)?,
+        edge,
+        hysteresis,
+        start,
+        end,
+        limit,
+    })
+}
+
+fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut start = None;
+    let mut end = None;
+    let mut target = None;
+    let mut tolerance = None;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "settling-target" => target = Some(finite(flag, value)?),
+            "settling-tol" => tolerance = Some(non_negative(flag, value)?),
+            _ => return Err(unexpected("measure", flag)),
+        }
+    }
+    let settling = match (target, tolerance) {
+        (Some(target), Some(tolerance)) => Some((target, tolerance)),
+        (None, None) => None,
+        _ => {
+            return Err(Diagnostic::usage(
+                "`--settling-target` and `--settling-tol` go together",
+            ))
+        }
+    };
+    Ok(Verb::Measure {
+        signal: required("measure", "signal", signal)?,
+        start,
+        end,
+        settling,
+    })
+}
+
+fn required<T>(verb: &str, flag: &str, value: Option<T>) -> Result<T, Diagnostic> {
+    value.ok_or_else(|| Diagnostic::usage(format!("`{verb}` needs `--{flag}`")))
+}
+
+fn whole(flag: &str, value: &str) -> Result<usize, Diagnostic> {
+    value.parse().map_err(|_| {
+        Diagnostic::usage(format!(
+            "`--{flag}` expects a non-negative whole number, got `{value}`"
+        ))
+    })
+}
+
+fn tick(flag: &str, value: &str) -> Result<u64, Diagnostic> {
+    value.parse().map_err(|_| {
+        Diagnostic::usage(format!(
+            "`--{flag}` expects a non-negative whole tick, got `{value}`"
+        ))
+    })
+}
+
+fn finite(flag: &str, value: &str) -> Result<f64, Diagnostic> {
+    value
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
+        .ok_or_else(|| {
+            Diagnostic::usage(format!("`--{flag}` expects a finite number, got `{value}`"))
+        })
+}
+
+fn non_negative(flag: &str, value: &str) -> Result<f64, Diagnostic> {
+    value
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite() && *number >= 0.0)
+        .ok_or_else(|| {
+            Diagnostic::usage(format!(
+                "`--{flag}` expects a finite non-negative number, got `{value}`"
+            ))
+        })
+}
+
+fn name(flag: &str, value: &str) -> Result<String, Diagnostic> {
+    let value = value.trim();
+    if value.is_empty() {
+        Err(Diagnostic::usage(format!("`--{flag}` needs a name")))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
+    let names: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        Err(Diagnostic::usage(format!(
+            "`--{flag}` needs at least one name"
+        )))
+    } else {
+        Ok(names)
+    }
+}
+
+fn edge_value(flag: &str, value: &str) -> Result<Edge, Diagnostic> {
+    match value {
+        "rising" => Ok(Edge::Rising),
+        "falling" => Ok(Edge::Falling),
+        "either" => Ok(Edge::Either),
+        _ => Err(Diagnostic::usage(format!(
+            "`--{flag}` expects rising, falling or either, got `{value}`"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_analog_bounds_retain_the_requested_decimal_precision() {
+        let bound = |text| Bound::parse("start", text).unwrap();
+        assert_eq!(
+            bound("1.20").analog_tick("start"),
+            Ok(BigRational::new(6.into(), 5.into()))
+        );
+        let exact = bound("1125899906842624.25");
+        assert_eq!(
+            exact.analog_tick("start"),
+            Ok(BigRational::from_float((1u64 << 50) as f64 + 0.25).unwrap())
+        );
+        assert!(!exact.collapses_with(&bound("112589990684262425e-2")));
+        assert!(exact.collapses_with(&bound("1125899906842624.2")));
+        assert!(bound("1e-1000").analog_tick("start").is_err());
+    }
+
+    #[test]
+    fn slice_ticks_are_exact_whole_non_negative_counts_that_fit() {
+        for (text, tick) in [
+            ("0", 0),
+            ("-0.0", 0),
+            ("5.00", 5),
+            ("1e3", 1000),
+            ("1000e-3", 1),
+            ("9.007199254740993e15", 9_007_199_254_740_993),
+            ("18446744073709551615.0", u64::MAX),
+        ] {
+            assert_eq!(Bound::parse("start", text).unwrap().tick("start"), Ok(tick));
+        }
+        for text in [
+            "-1",
+            "1.5",
+            "1.0000000000000000000001",
+            "1e-1000",
+            "NaN",
+            "inf",
+            "18446744073709551616",
+        ] {
+            assert!(
+                Bound::parse("start", text)
+                    .and_then(|bound| bound.tick("start"))
+                    .is_err(),
+                "{text}"
+            );
+        }
+    }
+}

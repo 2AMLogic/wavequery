@@ -10,6 +10,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #28**: Bump Repo Skills 0.29.23 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #30**: docs: write the roadmap
+
 ### 2026-12-19
 
 - **PR #21**: feat: compare VCD and SPICE waveforms within tolerance

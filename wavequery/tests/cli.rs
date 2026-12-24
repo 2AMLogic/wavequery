@@ -1,0 +1,2558 @@
+//! End-to-end tests of the `wq` command: one bounded JSON document per
+//! query, deterministic field order, and a JSON diagnostic on every failure.
+
+mod common;
+
+use common::{counter_trace, raw_file, Sample, Scratch};
+use serde_json::{json, Value};
+use std::process::{Command, Output};
+
+const DC_TITLE: &str = "wavequery dc fixture: source swept from 0 v to 1 v";
+const MULTI_TITLE: &str = "wavequery multi-plot fixture: ac, dc and tran from one run";
+const RAW_FILES: [&str; 8] = [
+    "dc_ascii.raw",
+    "dc_binary.raw",
+    "tran_ascii.raw",
+    "tran_binary.raw",
+    "ac_ascii.raw",
+    "ac_binary.raw",
+    "multi_ascii.raw",
+    "multi_binary.raw",
+];
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// `args` followed by `extra`.
+fn with<'a>(args: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+    args.iter().chain(extra).copied().collect()
+}
+
+fn wq(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wq"))
+        .args(args)
+        .output()
+        .expect("wq runs")
+}
+
+/// Runs a query that must succeed and returns its stdout and its document.
+fn ok(args: &[&str]) -> (String, Value) {
+    let output = wq(args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    assert!(output.stderr.is_empty(), "{args:?}: {stderr}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(
+        stdout.ends_with('\n') && !stdout[..stdout.len() - 1].contains('\n'),
+        "{args:?}: stdout is one JSON line:\n{stdout}"
+    );
+    let document = serde_json::from_str(&stdout).expect("stdout is JSON");
+    (stdout, document)
+}
+
+/// Runs a query that must fail and returns the message of its diagnostic.
+fn err(args: &[&str], status: i32, code: &str) -> String {
+    let output = wq(args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{args:?}: {stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let diagnostic: Value =
+        serde_json::from_str(&stderr).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    assert_eq!(diagnostic["error"]["code"], code, "{args:?}: {stderr}");
+    diagnostic["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .to_owned()
+}
+
+fn names(document: &Value) -> Vec<&str> {
+    document["signals"]
+        .as_array()
+        .expect("a signal list")
+        .iter()
+        .map(|signal| signal["name"].as_str().expect("a name"))
+        .collect()
+}
+
+fn times(document: &Value) -> Vec<Value> {
+    document["events"]
+        .as_array()
+        .expect("an event list")
+        .iter()
+        .map(|event| event["at"].clone())
+        .collect()
+}
+
+fn prefix(document: &Value, key: &str, count: usize) -> Value {
+    Value::Array(document[key].as_array().expect("a list")[..count].to_vec())
+}
+
+fn close(actual: &Value, expected: f64) {
+    let actual = actual.as_f64().expect("a number");
+    assert!(
+        (actual - expected).abs() <= 1e-12 * expected.abs().max(f64::MIN_POSITIVE),
+        "{actual:e} is not {expected:e}"
+    );
+}
+
+#[test]
+fn info_prints_each_format_in_a_fixed_field_order() {
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ps"}},"#,
+            r#""date":"Tuesday noon","version":"synthetic bench","end_time":20,"scopes":2,"signals":9}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    let first = wq(&["info", &file.arg()]).stdout;
+    assert_eq!(first, expected.as_bytes());
+    assert_eq!(wq(&["info", &file.arg()]).stdout, first);
+
+    let file = Scratch::write(
+        "counter.vcd",
+        "$var wire 1 ! a $end $enddefinitions $end 0! #6 1!",
+    );
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":null,"date":null,"version":null,"#,
+            r#""end_time":6,"scopes":0,"signals":1}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    assert_eq!(wq(&["info", &file.arg()]).stdout, expected.as_bytes());
+
+    let file = fixture("dc_ascii.raw");
+    let expected = format!(
+        concat!(
+            r#"{{"format":"raw","file":"{}","plot":{{"index":0,"plotname":"DC transfer characteristic"}},"#,
+            r#""scale":{{"name":"v(v-sweep)","kind":"voltage"}},"limit":1000,"plots":[{{"index":0,"#,
+            r#""plotname":"DC transfer characteristic","title":"{}","#,
+            r#""date":"Tue Dec 15 23:39:00  2026","flags":["real"],"points":5,"variables":3,"#,
+            r#""scale":{{"name":"v(v-sweep)","kind":"voltage","start":0.0,"end":1.0}}}}],"truncated":false}}"#
+        ),
+        file, DC_TITLE
+    ) + "\n";
+    assert_eq!(wq(&["info", &file]).stdout, expected.as_bytes());
+}
+
+#[test]
+fn info_bounds_the_plot_list() {
+    for name in ["multi_ascii.raw", "multi_binary.raw"] {
+        let file = fixture(name);
+        let (_, full) = ok(&["info", &file]);
+        let plots = full["plots"].as_array().expect("plots").clone();
+        assert_eq!(plots.len(), 3);
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["limit"], 1000);
+        assert_eq!(
+            plots[1],
+            json!({
+                "index": 1,
+                "plotname": "DC transfer characteristic",
+                "title": MULTI_TITLE,
+                "date": "Tue Dec 15 23:39:00  2026",
+                "flags": ["real"],
+                "points": 3,
+                "variables": 4,
+                "scale": {"name": "v(v-sweep)", "kind": "voltage", "start": 0.0, "end": 1.0}
+            })
+        );
+        assert_eq!(plots[0]["plotname"], "AC Analysis");
+        assert_eq!(plots[0]["flags"], json!(["complex"]));
+        assert_eq!(plots[0]["scale"]["name"], "frequency");
+        close(&plots[0]["scale"]["start"]["re"], 1.0);
+        close(&plots[0]["scale"]["end"]["re"], 10.0);
+        assert_eq!(plots[2]["points"], 69);
+
+        for (limit, count, truncated) in [(0, 0, true), (3, 3, false), (2, 2, true)] {
+            let (_, page) = ok(&["info", &file, "--limit", &limit.to_string()]);
+            assert_eq!(page["plots"], Value::Array(plots[..count].to_vec()));
+            assert_eq!(page["truncated"], truncated, "limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn signals_list_vcd_declarations_with_filters_and_limits() {
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ps"}},"limit":1000,"signals":["#,
+            r#"{{"index":0,"name":"top.clk","kind":"wire","width":1,"range":null}},"#,
+            r#"{{"index":1,"name":"top.ready","kind":"reg","width":1,"range":null}},"#,
+            r#"{{"index":2,"name":"top.count[7:0]","kind":"logic","width":8,"range":{{"left":7,"right":0}}}},"#,
+            r#"{{"index":3,"name":"top.monitor","kind":"real","width":64,"range":null}},"#,
+            r#"{{"index":4,"name":"top.valid","kind":"reg","width":1,"range":null}},"#,
+            r#"{{"index":5,"name":"top.rst_n","kind":"wire","width":1,"range":null}},"#,
+            r#"{{"index":6,"name":"top.sink.clk_in","kind":"wire","width":1,"range":null}},"#,
+            r#"{{"index":7,"name":"top.sink.data[0:7]","kind":"wire","width":8,"range":{{"left":0,"right":7}}}},"#,
+            r#"{{"index":8,"name":"top.sink.sensed","kind":"real","width":64,"range":null}}],"truncated":false}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    let (_, full) = ok(&["signals", &file.arg()]);
+    assert_eq!(wq(&["signals", &file.arg()]).stdout, expected.as_bytes());
+    assert_eq!(names(&full).len(), 9);
+    assert_eq!(
+        full["signals"][2],
+        json!({"index":2,"name":"top.count[7:0]","kind":"logic","width":8,"range":{"left":7,"right":0}})
+    );
+
+    for (limit, count, truncated) in [(9, 9, false), (8, 8, true), (0, 0, true)] {
+        let (_, page) = ok(&["signals", &file.arg(), "--limit", &limit.to_string()]);
+        assert_eq!(page["signals"], prefix(&full, "signals", count));
+        assert_eq!(page["truncated"], truncated, "limit {limit}");
+    }
+
+    for (options, expected, truncated) in [
+        (
+            vec!["--scope", "top.sink"],
+            vec!["top.sink.clk_in", "top.sink.data[0:7]", "top.sink.sensed"],
+            false,
+        ),
+        (
+            vec!["--scope", "top.sink", "--limit", "3"],
+            vec!["top.sink.clk_in", "top.sink.data[0:7]", "top.sink.sensed"],
+            false,
+        ),
+        (
+            vec!["--scope", "top.sink", "--limit", "2"],
+            vec!["top.sink.clk_in", "top.sink.data[0:7]"],
+            true,
+        ),
+        (
+            vec!["--scope", "top", "--filter", "clk"],
+            vec!["top.clk", "top.sink.clk_in"],
+            false,
+        ),
+        (vec!["--filter", "[0:7]"], vec!["top.sink.data[0:7]"], false),
+        (
+            vec!["--filter", "clk", "--limit", "1"],
+            vec!["top.clk"],
+            true,
+        ),
+        (vec!["--scope", "sink"], vec![], false),
+        (vec!["--filter", "nomatch"], vec![], false),
+    ] {
+        let (_, page) = ok(&with(&["signals", &file.arg()], &options));
+        assert_eq!(names(&page), expected, "{options:?}");
+        assert_eq!(page["truncated"], truncated, "{options:?}");
+        for signal in page["signals"].as_array().unwrap() {
+            let index = signal["index"].as_u64().unwrap() as usize;
+            assert_eq!(full["signals"][index], *signal);
+        }
+    }
+}
+
+#[test]
+fn signals_list_raw_variables_within_a_limit() {
+    for name in ["dc_ascii.raw", "dc_binary.raw"] {
+        let file = fixture(name);
+        let expected = format!(
+            concat!(
+                r#"{{"format":"raw","file":"{}","plot":{{"index":0,"plotname":"DC transfer characteristic"}},"#,
+                r#""scale":{{"name":"v(v-sweep)","kind":"voltage"}},"limit":1000,"signals":["#,
+                r#"{{"index":0,"name":"v(v-sweep)","kind":"voltage"}},"#,
+                r#"{{"index":1,"name":"v(in)","kind":"voltage"}},"#,
+                r#"{{"index":2,"name":"i(v1)","kind":"current"}}],"truncated":false}}"#
+            ),
+            file
+        ) + "\n";
+        assert_eq!(wq(&["signals", &file]).stdout, expected.as_bytes());
+        for (limit, count, truncated) in [(0, 0, true), (3, 3, false), (2, 2, true)] {
+            let (_, page) = ok(&["signals", &file, "--limit", &limit.to_string()]);
+            assert_eq!(names(&page), ["v(v-sweep)", "v(in)", "i(v1)"][..count]);
+            assert_eq!(page["truncated"], truncated, "limit {limit}");
+            for (index, signal) in page["signals"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(signal["index"], index);
+            }
+        }
+        let (_, page) = ok(&["signals", &file, "--filter", "i("]);
+        assert_eq!(names(&page), ["i(v1)"]);
+        assert_eq!(page["signals"][0]["kind"], "current");
+        let (_, page) = ok(&["signals", &file, "--filter", "(v1)", "--limit", "0"]);
+        assert_eq!(page["truncated"], true);
+    }
+
+    let file = fixture("multi_ascii.raw");
+    let (_, page) = ok(&["signals", &file, "--plot", "AC Analysis", "--limit", "2"]);
+    assert_eq!(names(&page), ["frequency", "v(in)"]);
+    assert_eq!(page["plot"], json!({"index": 0, "plotname": "AC Analysis"}));
+    assert_eq!(
+        page["scale"],
+        json!({"name": "frequency", "kind": "frequency"})
+    );
+    assert_eq!(page["truncated"], true);
+
+    let file = fixture("dc_ascii.raw");
+    assert_eq!(
+        err(&["signals", &file, "--scope", "top"], 1, "unsupported"),
+        format!("`--scope` names a VCD scope; `{file}` holds a SPICE rawfile")
+    );
+}
+
+#[test]
+fn slice_merges_selected_vcd_signals_from_their_initial_values() {
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ps"}},"signals":[{{"index":0,"name":"top.clk"}},{{"index":4,"name":"top.valid"}},{{"index":5,"name":"top.rst_n"}}],"#,
+            r#""start":4,"end":10,"max_events":1000,"#,
+            r#""initial":[{{"index":0,"signal":"top.clk","value":"0"}},"#,
+            r#"{{"index":4,"signal":"top.valid","value":"1"}},"#,
+            r#"{{"index":5,"signal":"top.rst_n","value":"1"}}],"#,
+            r#""events":[{{"at":4,"index":4,"signal":"top.valid","value":"1"}},"#,
+            r#"{{"at":4,"index":5,"signal":"top.rst_n","value":"1"}},"#,
+            r#"{{"at":5,"index":0,"signal":"top.clk","value":"1"}},"#,
+            r#"{{"at":10,"index":0,"signal":"top.clk","value":"0"}}],"truncated":false}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    let args = [
+        "slice",
+        &file.arg(),
+        "--signals",
+        "top.clk,top.valid,top.rst_n",
+        "--start",
+        "4",
+        "--end",
+        "10",
+    ];
+    assert_eq!(wq(&args).stdout, expected.as_bytes());
+
+    let (_, full) = ok(&args);
+    for (max_events, count, truncated) in [(0, 0, true), (4, 4, false), (3, 3, true)] {
+        let (_, page) = ok(&with(&args, &["--max-events", &max_events.to_string()]));
+        assert_eq!(page["events"], prefix(&full, "events", count));
+        assert_eq!(page["truncated"], truncated, "max_events {max_events}");
+        assert_eq!(page["initial"], full["initial"]);
+    }
+
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "top.sink.clk_in,top.clk,top.sink.data[0:7]",
+        "--start",
+        "4",
+        "--end",
+        "10",
+    ]);
+    assert_eq!(
+        page["signals"],
+        json!([
+            {"index": 6, "name": "top.sink.clk_in"},
+            {"index": 7, "name": "top.sink.data[0:7]"}
+        ])
+    );
+    assert_eq!(
+        page["initial"],
+        json!([
+            {"index": 6, "signal": "top.sink.clk_in", "value": "0"},
+            {"index": 7, "signal": "top.sink.data[0:7]", "value": "00000000"}
+        ])
+    );
+    assert_eq!(
+        page["events"],
+        json!([
+            {"at": 5, "index": 6, "signal": "top.sink.clk_in", "value": "1"},
+            {"at": 5, "index": 7, "signal": "top.sink.data[0:7]", "value": "00000001"},
+            {"at": 10, "index": 6, "signal": "top.sink.clk_in", "value": "0"}
+        ])
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "#6,#2",
+        "--start",
+        "4",
+        "--end",
+        "10",
+    ]);
+    assert_eq!(
+        page["signals"],
+        json!([
+            {"index": 6, "name": "top.sink.clk_in"},
+            {"index": 2, "name": "top.count[7:0]"}
+        ])
+    );
+
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "top.monitor",
+        "--start",
+        "5",
+        "--end",
+        "5",
+    ]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 3, "signal": "top.monitor", "value": 0.25}])
+    );
+    assert_eq!(
+        page["events"],
+        json!([{"at": 5, "index": 3, "signal": "top.monitor", "value": 0.25}])
+    );
+
+    let file = Scratch::write(
+        "late.vcd",
+        "$scope module m $end $var wire 1 ! a $end $var wire 1 ? b $end $upscope $end $enddefinitions $end 0! #5 1? #6 1!",
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m.a,m.b",
+        "--start",
+        "0",
+        "--end",
+        "10",
+    ]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 0, "signal": "m.a", "value": "0"}, {"index": 1, "signal": "m.b", "value": null}])
+    );
+    assert_eq!(times(&page), [json!(0), json!(5), json!(6)]);
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m.b",
+        "--start",
+        "20",
+        "--end",
+        "30",
+    ]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 1, "signal": "m.b", "value": "1"}])
+    );
+    assert_eq!(page["events"], json!([]));
+
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file.arg(),
+                "--signals",
+                "m.a",
+                "--start",
+                "10",
+                "--end",
+                "0"
+            ],
+            1,
+            "invalid_window"
+        ),
+        "`--start` 10 is after `--end` 0"
+    );
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file.arg(),
+                "--signals",
+                "m.a",
+                "--start",
+                "1.5",
+                "--end",
+                "10"
+            ],
+            2,
+            "invalid_arguments"
+        ),
+        "`--start` expects whole ticks for a VCD file, got `1.5`"
+    );
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file.arg(),
+                "--signals",
+                "m.a",
+                "--start",
+                "-1",
+                "--end",
+                "10"
+            ],
+            2,
+            "invalid_arguments"
+        ),
+        "`--start` expects whole ticks for a VCD file, got `-1`"
+    );
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file.arg(),
+                "--signals",
+                "m.a,m.nope",
+                "--start",
+                "0",
+                "--end",
+                "10"
+            ],
+            1,
+            "unknown_signal"
+        ),
+        format!("no VCD signal named `m.nope` in `{}`", file.arg())
+    );
+}
+
+#[test]
+fn slice_filters_before_it_counts_against_the_cap() {
+    let mut input = String::from(
+        "$scope module m $end $var wire 1 ! busy $end $var wire 1 ? late $end $upscope $end $enddefinitions $end 0! 0?\n",
+    );
+    let mut level = 1;
+    for tick in 1..=50 {
+        input.push_str(&format!("#{tick} {level}!\n"));
+        level = 1 - level;
+    }
+    input.push_str("#100 1?\n");
+    let file = Scratch::write("busy.vcd", input);
+
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m.late",
+        "--start",
+        "1",
+        "--end",
+        "200",
+        "--max-events",
+        "1",
+    ]);
+    assert_eq!(
+        page["events"],
+        json!([{"at": 100, "index": 1, "signal": "m.late", "value": "1"}])
+    );
+    assert_eq!(page["truncated"], false);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 1, "signal": "m.late", "value": "0"}])
+    );
+
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m.busy",
+        "--start",
+        "1",
+        "--end",
+        "200",
+        "--max-events",
+        "1",
+    ]);
+    assert_eq!(
+        page["events"],
+        json!([{"at": 1, "index": 0, "signal": "m.busy", "value": "1"}])
+    );
+    assert_eq!(page["truncated"], true);
+
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m.late,m.busy",
+        "--start",
+        "49",
+        "--end",
+        "100",
+        "--max-events",
+        "3",
+    ]);
+    assert_eq!(
+        page["events"],
+        json!([
+            {"at": 49, "index": 0, "signal": "m.busy", "value": "1"},
+            {"at": 50, "index": 0, "signal": "m.busy", "value": "0"},
+            {"at": 100, "index": 1, "signal": "m.late", "value": "1"}
+        ])
+    );
+    assert_eq!(page["truncated"], false);
+}
+
+#[test]
+fn slice_returns_native_raw_samples() {
+    for name in ["dc_ascii.raw", "dc_binary.raw"] {
+        let file = fixture(name);
+        let expected = format!(
+            concat!(
+                r#"{{"format":"raw","file":"{}","plot":{{"index":0,"plotname":"DC transfer characteristic"}},"#,
+                r#""scale":{{"name":"v(v-sweep)","kind":"voltage"}},"signals":[{{"index":1,"name":"v(in)"}},{{"index":2,"name":"i(v1)"}}],"#,
+                r#""start":0.25,"end":0.75,"max_events":1000,"#,
+                r#""initial":[{{"index":1,"signal":"v(in)","value":0.25}},"#,
+                r#"{{"index":2,"signal":"i(v1)","value":-0.00025}}],"#,
+                r#""events":[{{"at":0.25,"index":1,"signal":"v(in)","value":0.25}},{{"at":0.25,"index":2,"signal":"i(v1)","value":-0.00025}},"#,
+                r#"{{"at":0.5,"index":1,"signal":"v(in)","value":0.5}},{{"at":0.5,"index":2,"signal":"i(v1)","value":-0.0005}},"#,
+                r#"{{"at":0.75,"index":1,"signal":"v(in)","value":0.75}},{{"at":0.75,"index":2,"signal":"i(v1)","value":-0.00075}}],"truncated":false}}"#
+            ),
+            file
+        ) + "\n";
+        let args = [
+            "slice",
+            &file,
+            "--signals",
+            "v(in), i(v1)",
+            "--start",
+            "0.25",
+            "--end",
+            "0.75",
+        ];
+        assert_eq!(wq(&args).stdout, expected.as_bytes());
+
+        let (_, page) = ok(&[
+            "slice",
+            &file,
+            "--signals",
+            "v(in)",
+            "--start",
+            "-1",
+            "--end",
+            "0",
+        ]);
+        assert_eq!(
+            page["initial"],
+            json!([{"index": 1, "signal": "v(in)", "value": null}])
+        );
+        assert_eq!(
+            page["events"],
+            json!([{"at": 0.0, "index": 1, "signal": "v(in)", "value": 0.0}])
+        );
+    }
+
+    let file = fixture("tran_interp_ascii.raw");
+    let args = [
+        "slice",
+        &file,
+        "--signals",
+        "v(in),v(out)",
+        "--start",
+        "5e-7",
+        "--end",
+        "2e-6",
+    ];
+    let (_, full) = ok(&args);
+    assert_eq!(
+        full["initial"],
+        json!([{"index": 1, "signal": "v(in)", "value": 0.0}, {"index": 2, "signal": "v(out)", "value": 0.0}])
+    );
+    assert_eq!(
+        full["events"],
+        json!([
+            {"at": 1e-6, "index": 1, "signal": "v(in)", "value": 1.0},
+            {"at": 1e-6, "index": 2, "signal": "v(out)", "value": 0.0004998332893615752},
+            {"at": 2e-6, "index": 1, "signal": "v(in)", "value": 1.0},
+            {"at": 2e-6, "index": 2, "signal": "v(out)", "value": 0.001498833864667352}
+        ])
+    );
+    for (max_events, count, truncated) in [(0, 0, true), (4, 4, false), (3, 3, true)] {
+        let (_, page) = ok(&with(&args, &["--max-events", &max_events.to_string()]));
+        assert_eq!(page["events"], prefix(&full, "events", count));
+        assert_eq!(page["truncated"], truncated, "max_events {max_events}");
+    }
+    let (_, page) = ok(&[
+        "slice",
+        &file,
+        "--signals",
+        "v(out)",
+        "--start",
+        "1e-6",
+        "--end",
+        "1e-6",
+    ]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 2, "signal": "v(out)", "value": 0.0004998332893615752}])
+    );
+    assert_eq!(
+        page["events"],
+        json!([{"at": 1e-6, "index": 2, "signal": "v(out)", "value": 0.0004998332893615752}])
+    );
+
+    let file = fixture("ac_ascii.raw");
+    let (_, page) = ok(&[
+        "slice",
+        &file,
+        "--signals",
+        "frequency,v(out)",
+        "--start",
+        "10",
+        "--end",
+        "100",
+    ]);
+    assert_eq!(page["events"].as_array().unwrap().len(), 4);
+    close(&page["initial"][0]["value"]["re"], 10.0);
+    close(&page["events"][0]["value"]["re"], 10.0);
+    close(&page["events"][1]["value"]["re"], 0.9960676824071726);
+    close(&page["events"][1]["value"]["im"], -0.0625847782705717);
+    close(&page["events"][3]["value"]["re"], 0.7169568003248976);
+    assert_eq!(page["events"][0]["signal"], "frequency");
+    assert_eq!(page["events"][1]["signal"], "v(out)");
+    close(&page["events"][1]["at"]["re"], 10.0);
+    close(&page["events"][3]["at"]["re"], 100.0);
+
+    let file = fixture("multi_binary.raw");
+    let (_, page) = ok(&[
+        "slice",
+        &file,
+        "--plot",
+        "2",
+        "--signals",
+        "v(out)",
+        "--start",
+        "0",
+        "--end",
+        "0",
+    ]);
+    assert_eq!(
+        page["plot"],
+        json!({"index": 2, "plotname": "Transient Analysis"})
+    );
+    assert_eq!(page["scale"], json!({"name": "time", "kind": "time"}));
+    assert_eq!(
+        page["events"],
+        json!([{"at": 0.0, "index": 2, "signal": "v(out)", "value": 0.0}])
+    );
+
+    let file = fixture("dc_ascii.raw");
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file,
+                "--signals",
+                "v(in),v(nope)",
+                "--start",
+                "0",
+                "--end",
+                "1"
+            ],
+            1,
+            "unknown_signal"
+        ),
+        format!("no variable named `v(nope)` in `{file}` plot 0")
+    );
+    assert_eq!(
+        err(
+            &[
+                "slice",
+                &file,
+                "--signals",
+                "v(in)",
+                "--start",
+                "0.75",
+                "--end",
+                "0.25"
+            ],
+            1,
+            "invalid_window"
+        ),
+        "`--start` 0.75 is after `--end` 0.25"
+    );
+}
+
+#[test]
+fn transitions_page_through_one_vcd_signal() {
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ps"}},"signal":"top.sink.clk_in","#,
+            r#""start":0,"end":20,"max_events":1000,"#,
+            r#""events":[{{"at":0,"value":"x"}},{{"at":2,"value":"0"}},{{"at":5,"value":"1"}},"#,
+            r#"{{"at":10,"value":"0"}},{{"at":15,"value":"1"}},{{"at":20,"value":"0"}}],"truncated":false}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    let args = ["transitions", &file.arg(), "--signal", "top.sink.clk_in"];
+    assert_eq!(wq(&args).stdout, expected.as_bytes());
+
+    let (_, full) = ok(&args);
+    for (max_events, count, truncated) in [(0, 0, true), (6, 6, false), (5, 5, true)] {
+        let (_, page) = ok(&with(&args, &["--max-events", &max_events.to_string()]));
+        assert_eq!(times(&page), times(&full)[..count]);
+        assert_eq!(page["truncated"], truncated, "max_events {max_events}");
+    }
+    let (_, page) = ok(&with(&args, &["--start", "5", "--end", "15"]));
+    assert_eq!(
+        page["events"],
+        json!([{"at": 5, "value": "1"}, {"at": 10, "value": "0"}, {"at": 15, "value": "1"}])
+    );
+    assert_eq!(page["start"], 5);
+    assert_eq!(page["end"], 15);
+    let (_, page) = ok(&["transitions", &file.arg(), "--signal", "#7", "--end", "5"]);
+    assert_eq!(page["signal"], "top.sink.data[0:7]");
+    assert_eq!(
+        page["events"],
+        json!([
+            {"at": 0, "value": "xxxxxxxx"},
+            {"at": 2, "value": "00000000"},
+            {"at": 5, "value": "00000001"}
+        ])
+    );
+
+    for name in RAW_FILES {
+        let file = fixture(name);
+        assert_eq!(
+            err(
+                &["transitions", &file, "--signal", "v(in)"],
+                1,
+                "unsupported"
+            ),
+            format!("`transitions` reads VCD files; `{file}` holds a SPICE rawfile")
+        );
+    }
+}
+
+#[test]
+fn crossings_interpolate_real_signals() {
+    let file = fixture("tran_interp_ascii.raw");
+    let expected = format!(
+        concat!(
+            r#"{{"format":"raw","file":"{}","plot":{{"index":0,"plotname":"Transient Analysis"}},"#,
+            r#""scale":{{"name":"time","kind":"time"}},"signal":"v(in)","threshold":0.5,"#,
+            r#""edge":"either","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[5e-7],"truncated":false}}"#
+        ),
+        file
+    ) + "\n";
+    let args = [
+        "crossings",
+        &file,
+        "--signal",
+        "v(in)",
+        "--threshold",
+        "0.5",
+    ];
+    assert_eq!(wq(&args).stdout, expected.as_bytes());
+
+    for (options, expected, truncated) in [
+        (vec!["--edge", "rising"], json!([5e-7]), false),
+        (vec!["--edge", "falling"], json!([]), false),
+        (vec!["--limit", "0"], json!([]), true),
+        (vec!["--limit", "1"], json!([5e-7]), false),
+        (
+            vec!["--start", "5e-7", "--end", "5e-7"],
+            json!([5e-7]),
+            false,
+        ),
+        (vec!["--start", "6e-7"], json!([]), false),
+        (vec!["--end", "4e-7"], json!([]), false),
+    ] {
+        let (_, page) = ok(&with(&args, &options));
+        assert_eq!(page["crossings"], expected, "{options:?}");
+        assert_eq!(page["truncated"], truncated, "{options:?}");
+    }
+    let (_, page) = ok(&with(&args, &["--start", "5e-7", "--end", "2e-6"]));
+    assert_eq!(page["start"], 5e-7);
+    assert_eq!(page["end"], 2e-6);
+
+    let args = ["crossings", &file, "--signal", "#2", "--threshold", "0.001"];
+    let (_, page) = ok(&args);
+    let v0 = 0.0004998332893615752_f64;
+    let v1 = 0.001498833864667352_f64;
+    close(
+        &page["crossings"][0],
+        1e-6 + (0.001 - v0) / (v1 - v0) * 1e-6,
+    );
+    assert_eq!(page["signal"], "v(out)");
+    assert_eq!(page["start"], 0.0);
+    assert_eq!(page["end"], 2e-6);
+
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let args = [
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "top.monitor",
+        "--threshold",
+        "0",
+        "--edge",
+        "rising",
+    ];
+    let (_, page) = ok(&args);
+    close(&page["crossings"][0], 12.5 / 12.75 * 5.0);
+    assert_eq!(page["start"], 0.0);
+    assert_eq!(page["end"], 5.0);
+    assert_eq!(page["edge"], "rising");
+    let (_, page) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "top.sink.sensed",
+        "--threshold",
+        "0",
+        "--edge",
+        "rising",
+    ]);
+    assert_eq!(page["signal"], "top.sink.sensed");
+    close(&page["crossings"][0], 12.5 / 12.75 * 5.0);
+
+    assert_eq!(
+        err(
+            &[
+                "crossings",
+                &file.arg(),
+                "--signal",
+                "top.clk",
+                "--threshold",
+                "1"
+            ],
+            1,
+            "not_a_real_signal"
+        ),
+        format!(
+            "`top.clk` of `{}` is a wire; `crossings` needs a real signal",
+            file.arg()
+        )
+    );
+    let ac = fixture("ac_ascii.raw");
+    assert_eq!(
+        err(
+            &["crossings", &ac, "--signal", "v(out)", "--threshold", "0.5"],
+            1,
+            "complex_signal"
+        ),
+        format!("`v(out)` of `{ac}` plot 0 is complex; `crossings` needs a real signal")
+    );
+    assert_eq!(
+        err(
+            &[
+                "crossings",
+                &file.arg(),
+                "--signal",
+                "top.nope",
+                "--threshold",
+                "1"
+            ],
+            1,
+            "unknown_signal"
+        ),
+        format!("no VCD signal named `top.nope` in `{}`", file.arg())
+    );
+    assert_eq!(
+        err(
+            &[
+                "crossings",
+                &file.arg(),
+                "--signal",
+                "top.monitor",
+                "--threshold",
+                "1",
+                "--start",
+                "4",
+                "--end",
+                "3"
+            ],
+            1,
+            "invalid_window"
+        ),
+        "`--start` 4 is after `--end` 3"
+    );
+}
+
+#[test]
+fn crossings_keep_the_hysteresis_state_of_earlier_samples() {
+    let file = Scratch::write(
+        "hysteresis.vcd",
+        "$var real 64 $ v $end $enddefinitions $end r0 $ #1 r0.9 $ #2 r1.2 $ #3 r1.2 $",
+    );
+    let args = [
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "v",
+        "--threshold",
+        "1",
+        "--hysteresis",
+        "0.5",
+    ];
+    let (_, page) = ok(&args);
+    assert_eq!(page["crossings"].as_array().unwrap().len(), 1);
+    close(&page["crossings"][0], 4.0 / 3.0);
+    assert_eq!(page["hysteresis"], 0.5);
+    let (_, page) = ok(&with(&args, &["--start", "1.2"]));
+    assert_eq!(page["crossings"].as_array().unwrap().len(), 1);
+    let (_, page) = ok(&with(&args, &["--start", "1.4"]));
+    assert_eq!(page["crossings"], json!([]));
+}
+
+#[test]
+fn measure_summarises_a_real_signal_over_a_window() {
+    let file = fixture("dc_ascii.raw");
+    let args = [
+        "measure", &file, "--signal", "v(in)", "--start", "0.25", "--end", "0.75",
+    ];
+    let (text, page) = ok(&args);
+    for (key, expected) in [
+        ("min", 0.25),
+        ("max", 0.75),
+        ("peak_to_peak", 0.5),
+        ("mean", 0.5),
+        ("rms", (13.0 / 48.0_f64).sqrt()),
+    ] {
+        close(&page[key], expected);
+    }
+    assert!(page.get("settling_time").is_none());
+    assert!(text.contains(concat!(
+        r#""signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"#,
+        r#""peak_to_peak":0.5,"mean":0.5,"rms":"#
+    )));
+    assert!(text.ends_with("}\n"));
+
+    let (_, page) = ok(&["measure", &file, "--signal", "i(v1)"]);
+    assert_eq!(page["start"], 0.0);
+    assert_eq!(page["end"], 1.0);
+    close(&page["min"], -0.001);
+    close(&page["max"], 0.0);
+    close(&page["peak_to_peak"], 0.001);
+    close(&page["mean"], -0.0005);
+    close(&page["rms"], (1.3125e-6 / 4.0 + 6.25e-8 / 12.0_f64).sqrt());
+
+    let (_, page) = ok(&[
+        "measure", &file, "--signal", "v(in)", "--start", "0.5", "--end", "0.5",
+    ]);
+    for key in ["min", "max", "mean", "rms"] {
+        assert_eq!(page[key], 0.5);
+    }
+    assert_eq!(page["peak_to_peak"], 0.0);
+
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    let (_, page) = ok(&["measure", &file.arg(), "--signal", "top.monitor"]);
+    assert_eq!(page["start"], 0.0);
+    assert_eq!(page["end"], 5.0);
+    assert_eq!(page["min"], -12.5);
+    assert_eq!(page["max"], 0.25);
+    close(&page["mean"], -6.125);
+    close(&page["rms"], 51.0625_f64.sqrt());
+    let (_, page) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "top.monitor",
+        "--start",
+        "0",
+        "--end",
+        "4",
+    ]);
+    assert_eq!(page["min"], -12.5);
+    close(&page["max"], -12.5 + 12.75 * 0.8);
+
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "top.clk"],
+            1,
+            "not_a_real_signal"
+        ),
+        format!(
+            "`top.clk` of `{}` is a wire; `measure` needs a real signal",
+            file.arg()
+        )
+    );
+    let file = fixture("ac_ascii.raw");
+    assert_eq!(
+        err(
+            &["measure", &file, "--signal", "v(in)"],
+            1,
+            "complex_signal"
+        ),
+        format!("`v(in)` of `{file}` plot 0 is complex; `measure` needs a real signal")
+    );
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    assert_eq!(
+        err(
+            &[
+                "measure",
+                &file.arg(),
+                "--signal",
+                "top.monitor",
+                "--start",
+                "4",
+                "--end",
+                "3"
+            ],
+            1,
+            "invalid_window"
+        ),
+        "`--start` 4 is after `--end` 3"
+    );
+    assert!(err(
+        &[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "top.monitor",
+            "--start",
+            "-1"
+        ],
+        1,
+        "invalid_window"
+    )
+    .contains("sampled"));
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "#5", "--start", "-1"],
+            1,
+            "not_a_real_signal"
+        ),
+        format!(
+            "`top.rst_n` of `{}` is a wire; `measure` needs a real signal",
+            file.arg()
+        )
+    );
+}
+
+#[test]
+fn measure_reports_settling_time() {
+    let step = |values: &[f64]| {
+        raw_file(
+            "Transient Analysis",
+            &[("time", "time"), ("v(out)", "voltage")],
+            &values
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| vec![Sample::Real(i as f64), Sample::Real(v)])
+                .collect::<Vec<_>>(),
+            false,
+        )
+    };
+    let settling = |file: &Scratch, tolerance: &str| {
+        ok(&[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "v(out)",
+            "--settling-target",
+            "1",
+            "--settling-tol",
+            tolerance,
+        ])
+    };
+    let wiggle = Scratch::write("wiggle.raw", step(&[0.0, 1.0, 0.9, 1.1, 1.0]));
+    let (text, page) = settling(&wiggle, "0.05");
+    close(&page["settling_time"], 3.5);
+    assert!(text.contains("\"rms\":"));
+    assert!(text.ends_with(&format!(
+        "\"settling_time\":{}}}\n",
+        page["settling_time"].as_f64().unwrap()
+    )));
+    let (_, page) = settling(&wiggle, "0.2");
+    close(&page["settling_time"], 0.8);
+    let (_, page) = settling(&wiggle, "0");
+    assert_eq!(page["settling_time"], 4.0);
+
+    let hold = Scratch::write("hold.raw", step(&[0.0, 1.0, 1.0, 1.0]));
+    let (_, page) = settling(&hold, "0");
+    assert_eq!(page["settling_time"], 1.0);
+
+    let drift = Scratch::write("drift.raw", step(&[0.0, 1.0, 0.9, 1.1, 1.1]));
+    let (_, page) = settling(&drift, "0.05");
+    assert_eq!(page["settling_time"], Value::Null);
+}
+
+#[test]
+fn names_resolve_exactly_and_are_never_guessed() {
+    let file = Scratch::write(
+        "dotted.vcd",
+        concat!(
+            "$scope module a $end $var wire 1 ! b.c $end\n",
+            "$scope module b $end $var wire 1 ? c $end $upscope $end $upscope $end\n",
+            "$scope module f $end $scope function b $end $scope begin p $end\n",
+            "$var event 1 !! \\pulse[7].a $end\n",
+            "$upscope $end $upscope $end $upscope $end $enddefinitions $end 0! 1? x!!\n"
+        ),
+    );
+    let (_, page) = ok(&["signals", &file.arg()]);
+    assert_eq!(names(&page), ["a.b.c", "a.b.c", "f.b.p.\\pulse[7].a"]);
+
+    assert_eq!(
+        err(
+            &["transitions", &file.arg(), "--signal", "a.b.c"],
+            1,
+            "ambiguous_signal"
+        ),
+        format!(
+            "`a.b.c` names 2 different signals of `{}`: #0, #1; select one as `#0`",
+            file.arg()
+        )
+    );
+    for (selector, index) in [("#0", 0), ("#1", 1)] {
+        let (_, page) = ok(&["transitions", &file.arg(), "--signal", selector]);
+        assert_eq!(page["signal"], "a.b.c");
+        assert_eq!(
+            page["events"],
+            json!([{"at": 0, "value": if index == 0 { "0" } else { "1" }}])
+        );
+    }
+    let (_, page) = ok(&["transitions", &file.arg(), "--signal", "f.b.p.\\pulse[7].a"]);
+    assert_eq!(page["signal"], "f.b.p.\\pulse[7].a");
+    assert_eq!(page["events"], json!([{"at": 0, "value": "x"}]));
+
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    for (name, message) in [
+        ("TOP.clk", "no VCD signal named `TOP.clk` in `<file>`"),
+        ("top.count", "no VCD signal named `top.count` in `<file>`"),
+        ("clk", "no VCD signal named `clk` in `<file>`"),
+        ("#9", "no VCD signal number 9 in `<file>` (9 signals)"),
+        ("#x", "no VCD signal named `#x` in `<file>`"),
+    ] {
+        assert_eq!(
+            err(
+                &["transitions", &file.arg(), "--signal", name],
+                1,
+                "unknown_signal"
+            ),
+            message.replace("<file>", &file.arg())
+        );
+    }
+
+    let file = fixture("dc_ascii.raw");
+    for (name, message) in [
+        ("V(IN)", "no variable named `V(IN)` in `<file>` plot 0"),
+        (
+            "#3",
+            "no variable number 3 in `<file>` plot 0 (3 variables)",
+        ),
+    ] {
+        assert_eq!(
+            err(
+                &["crossings", &file, "--signal", name, "--threshold", "1"],
+                1,
+                "unknown_signal"
+            ),
+            message.replace("<file>", &file)
+        );
+    }
+    let (_, page) = ok(&["crossings", &file, "--signal", "#1", "--threshold", "0.5"]);
+    assert_eq!(page["signal"], "v(in)");
+    assert_eq!(page["crossings"], json!([0.5]));
+}
+
+#[test]
+fn plots_are_selected_by_index_or_by_an_unambiguous_name() {
+    let plot = |name: &str| {
+        raw_file(
+            name,
+            &[("v(v-sweep)", "voltage"), ("v(out)", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(0.0)],
+                vec![Sample::Real(1.0), Sample::Real(1.0)],
+            ],
+            false,
+        )
+    };
+    let mut bytes = plot("Operating Point");
+    bytes.extend(plot("DC transfer characteristic"));
+    bytes.extend(plot("Operating Point"));
+    let file = Scratch::write("three.raw", bytes);
+
+    let (_, page) = ok(&["info", &file.arg()]);
+    assert_eq!(page["plots"].as_array().unwrap().len(), 3);
+    for (selector, index, plotname) in [
+        ("2", 2, "Operating Point"),
+        (
+            "DC transfer characteristic",
+            1,
+            "DC transfer characteristic",
+        ),
+        ("0", 0, "Operating Point"),
+    ] {
+        let (_, page) = ok(&["signals", &file.arg(), "--plot", selector]);
+        assert_eq!(
+            page["plot"],
+            json!({"index": index, "plotname": plotname}),
+            "{selector}"
+        );
+        let (_, page) = ok(&["--plot", selector, "signals", &file.arg()]);
+        assert_eq!(page["plot"]["index"], index, "{selector} before the verb");
+    }
+    let (_, page) = ok(&["signals", &file.arg()]);
+    assert_eq!(
+        page["plot"],
+        json!({"index": 0, "plotname": "Operating Point"})
+    );
+
+    assert_eq!(
+        err(&["signals", &file.arg(), "--plot", "3"], 1, "unknown_plot"),
+        format!("`{}` holds 3 plots; there is no plot 3", file.arg())
+    );
+    assert_eq!(
+        err(
+            &["signals", &file.arg(), "--plot", "Operating Point"],
+            1,
+            "ambiguous_plot"
+        ),
+        format!(
+            "2 plots of `{}` are named `Operating Point`; select one by index: 0, 2",
+            file.arg()
+        )
+    );
+    assert_eq!(
+        err(
+            &["signals", &file.arg(), "--plot", "Transient Analysis"],
+            1,
+            "unknown_plot"
+        ),
+        format!(
+            "no plot of `{}` is named `Transient Analysis`; run `wq info` to list them",
+            file.arg()
+        )
+    );
+}
+
+#[test]
+fn formats_are_detected_from_content_and_overridden_by_flag() {
+    let file = Scratch::write("trace.raw", counter_trace(4));
+    let (_, page) = ok(&["info", &file.arg()]);
+    assert_eq!(page["format"], "vcd");
+    let file = Scratch::write(
+        "trace.vcd",
+        std::fs::read(fixture("dc_binary.raw")).unwrap(),
+    );
+    let (_, page) = ok(&["info", &file.arg()]);
+    assert_eq!(page["format"], "raw");
+
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    assert!(err(&["--format", "raw", "info", &file.arg()], 2, "invalid_raw").contains("Title:"));
+    ok(&["info", &file.arg(), "--format", "vcd"]);
+
+    let file = fixture("dc_ascii.raw");
+    assert_eq!(
+        err(&["--format", "vcd", "info", &file], 2, "invalid_vcd"),
+        format!("`{file}`: VCD line 1: expected a VCD header directive")
+    );
+    ok(&["info", &file, "--format", "raw"]);
+
+    for contents in ["", "   \n\n", "hello world\n", "#100\n"] {
+        let file = Scratch::write("mystery.dat", contents);
+        assert_eq!(
+            err(&["info", &file.arg()], 2, "undetectable_format"),
+            "cannot tell the format of `<file>` from its first bytes; pass `--format vcd` or `--format raw`"
+                .replace("<file>", &file.arg())
+        );
+    }
+    let file = Scratch::write("mystery.dat", "hello world\n");
+    assert!(err(&["--format", "raw", "info", &file.arg()], 2, "invalid_raw").contains("Title:"));
+    assert!(
+        err(&["--format", "vcd", "info", &file.arg()], 2, "invalid_vcd").contains("VCD line 1")
+    );
+}
+
+#[test]
+fn options_take_inline_values_and_sit_anywhere() {
+    let multi = fixture("multi_ascii.raw");
+    let (_, page) = ok(&["--plot=1", "signals", &multi, "--filter=v("]);
+    assert_eq!(page["plot"]["index"], 1);
+    assert_eq!(names(&page), ["v(v-sweep)", "v(in)", "v(out)"]);
+    assert_eq!(page["truncated"], false);
+    let (_, page) = ok(&["signals", "--plot", "1", &multi, "--limit=2"]);
+    assert_eq!(names(&page), ["v(v-sweep)", "v(in)"]);
+    assert_eq!(page["truncated"], true);
+
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let file = scratch.arg();
+    ok(&["--format=auto", "info", &file]);
+    ok(&[
+        "--format",
+        "vcd",
+        "--max-events=1",
+        "transitions",
+        "--signal=top.clk",
+        &file,
+    ]);
+    let (_, page) = ok(&["info", &file, "--limit", "0"]);
+    assert_eq!(page["signals"], 9);
+}
+
+#[test]
+fn every_verb_runs_on_every_supported_combination() {
+    for name in RAW_FILES {
+        let file = fixture(name);
+        let complex = name.starts_with("ac_");
+        for verb in [
+            "info",
+            "signals",
+            "slice",
+            "transitions",
+            "crossings",
+            "measure",
+        ] {
+            let mut args = vec![verb, file.as_str()];
+            let analog = matches!(verb, "crossings" | "measure");
+            if name.starts_with("multi_") && analog {
+                args.extend(["--plot", "2"].iter().copied());
+            }
+            match verb {
+                "slice" => args.extend(
+                    ["--signals", "v(in)", "--start", "0", "--end", "1"]
+                        .iter()
+                        .copied(),
+                ),
+                "transitions" => args.extend(["--signal", "v(in)"].iter().copied()),
+                "crossings" => {
+                    args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
+                }
+                "measure" => args.extend(["--signal", "v(in)"].iter().copied()),
+                _ => {}
+            }
+            let output = wq(&args);
+            let refused =
+                verb == "transitions" || (complex && matches!(verb, "crossings" | "measure"));
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(refused)),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if refused {
+                let diagnostic: Value =
+                    serde_json::from_slice(&output.stderr).expect("JSON diagnostic");
+                assert_eq!(
+                    diagnostic["error"]["code"],
+                    if verb == "transitions" {
+                        "unsupported"
+                    } else {
+                        "complex_signal"
+                    },
+                    "{args:?}"
+                );
+            }
+        }
+    }
+    let vcd = Scratch::write("counter.vcd", counter_trace(4));
+    let file = vcd.arg();
+    for args in [
+        vec!["info", &file],
+        vec!["signals", &file],
+        vec![
+            "slice",
+            &file,
+            "--signals",
+            "top.clk,top.monitor",
+            "--start",
+            "0",
+            "--end",
+            "20",
+        ],
+        vec!["transitions", &file, "--signal", "top.clk"],
+        vec![
+            "crossings",
+            &file,
+            "--signal",
+            "top.monitor",
+            "--threshold",
+            "0",
+        ],
+        vec!["measure", &file, "--signal", "top.monitor"],
+    ] {
+        ok(&args);
+    }
+    assert_eq!(
+        err(&["--plot", "0", "info", &file], 1, "unsupported"),
+        format!("`--plot` selects a plot of a SPICE rawfile; `{file}` is a VCD file")
+    );
+}
+
+#[test]
+fn invalid_options_are_usage_errors() {
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let file = scratch.arg();
+    let file = file.as_str();
+    for (args, message) in [
+        (vec![], "expected a verb and a file"),
+        (vec!["info"], "`info` needs a file"),
+        (vec!["bogus", file], "unknown verb `bogus`"),
+        (vec![file], "unknown verb `{file}`"),
+        (vec!["info", file, "extra"], "unexpected argument `extra`"),
+        (vec!["info", file, "--nope"], "unrecognized option `--nope`"),
+        (vec!["info", file, "-n"], "unrecognized option `-n`"),
+        (vec!["info", file, "--limit"], "`--limit` needs a value"),
+        (
+            vec!["info", file, "--limit", "-1"],
+            "`--limit` expects a non-negative whole number, got `-1`",
+        ),
+        (
+            vec!["info", file, "--format", "xml"],
+            "`--format` expects auto, vcd or raw, got `xml`",
+        ),
+        (
+            vec!["info", file, "--threshold", "1"],
+            "`info` takes no `--threshold`",
+        ),
+        (
+            vec!["slice", file, "--start", "0", "--end", "5"],
+            "`slice` needs `--signals`",
+        ),
+        (
+            vec!["slice", file, "--signals", "top.clk", "--end", "5"],
+            "`slice` needs `--start`",
+        ),
+        (
+            vec!["slice", file, "--signals", "top.clk", "--start", "0"],
+            "`slice` needs `--end`",
+        ),
+        (
+            vec![
+                "slice",
+                file,
+                "--signals",
+                " , ",
+                "--start",
+                "0",
+                "--end",
+                "5",
+            ],
+            "`--signals` needs at least one name",
+        ),
+        (
+            vec![
+                "slice",
+                file,
+                "--signals",
+                "top.clk",
+                "--start",
+                "nan",
+                "--end",
+                "5",
+            ],
+            "`--start` expects a finite number, got `nan`",
+        ),
+        (
+            vec![
+                "slice",
+                file,
+                "--signals",
+                "top.clk",
+                "--start",
+                "0",
+                "--end",
+                "inf",
+            ],
+            "`--end` expects a finite number, got `inf`",
+        ),
+        (vec!["transitions", file], "`transitions` needs `--signal`"),
+        (
+            vec!["transitions", file, "--signal", ""],
+            "`--signal` needs a name",
+        ),
+        (
+            vec!["transitions", file, "--signal", "a", "--start", "x"],
+            "`--start` expects a non-negative whole tick, got `x`",
+        ),
+        (
+            vec!["transitions", file, "--signal", "a", "--end", "-3"],
+            "`--end` expects a non-negative whole tick, got `-3`",
+        ),
+        (
+            vec!["crossings", file, "--signal", "top.monitor"],
+            "`crossings` needs `--threshold`",
+        ),
+        (
+            vec![
+                "crossings",
+                file,
+                "--signal",
+                "top.monitor",
+                "--threshold",
+                "1",
+                "--edge",
+                "up",
+            ],
+            "`--edge` expects rising, falling or either, got `up`",
+        ),
+        (
+            vec![
+                "crossings",
+                file,
+                "--signal",
+                "top.monitor",
+                "--threshold",
+                "1",
+                "--hysteresis",
+                "-0.5",
+            ],
+            "`--hysteresis` expects a finite non-negative number, got `-0.5`",
+        ),
+        (
+            vec![
+                "crossings",
+                file,
+                "--signal",
+                "top.monitor",
+                "--threshold",
+                "1",
+                "--hysteresis",
+                "nan",
+            ],
+            "`--hysteresis` expects a finite non-negative number, got `nan`",
+        ),
+        (
+            vec![
+                "measure",
+                file,
+                "--signal",
+                "top.monitor",
+                "--settling-target",
+                "1",
+            ],
+            "`--settling-target` and `--settling-tol` go together",
+        ),
+        (
+            vec![
+                "measure",
+                file,
+                "--signal",
+                "top.monitor",
+                "--settling-tol",
+                "1",
+            ],
+            "`--settling-target` and `--settling-tol` go together",
+        ),
+        (
+            vec![
+                "measure",
+                file,
+                "--signal",
+                "top.monitor",
+                "--settling-target",
+                "1",
+                "--settling-tol",
+                "-1",
+            ],
+            "`--settling-tol` expects a finite non-negative number, got `-1`",
+        ),
+        (
+            vec!["--plot", "", "info", file],
+            "`--plot` needs a plot index or name",
+        ),
+    ] {
+        assert_eq!(
+            err(&args, 2, "invalid_arguments"),
+            message.replace("{file}", file),
+            "{args:?}"
+        );
+    }
+
+    let output = wq(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(help.starts_with("wq:"));
+    assert!(help.contains("usage: wq"));
+    for verb in [
+        "info",
+        "signals",
+        "slice",
+        "transitions",
+        "crossings",
+        "measure",
+    ] {
+        assert!(help.contains(verb), "{verb}");
+    }
+    let output = wq(&["info", file, "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), help);
+}
+
+#[test]
+fn failures_are_json_diagnostics_with_a_nonzero_exit() {
+    assert!(err(
+        &["info", "/nonexistent/wq-dir/x.vcd"],
+        2,
+        "cannot_read_file"
+    )
+    .contains("x.vcd"));
+    assert!(err(&["info", "/"], 2, "cannot_read_file").contains("`: cannot read file: "));
+    assert!(err(
+        &["info", &fixture("tran_interp_binary.raw")],
+        2,
+        "invalid_raw"
+    )
+    .contains("plot header lacks `Title:`"));
+    let file = Scratch::write("broken.vcd", "$enddefinitions $end\n#20\n#12\n");
+    assert_eq!(
+        err(&["info", &file.arg()], 2, "invalid_vcd"),
+        format!("`{}`: VCD line 3: timestamp 12 precedes 20", file.arg())
+    );
+    let file = Scratch::write("broken.vcd", "$var wire 1 ! a $end");
+    assert_eq!(
+        err(
+            &["transitions", &file.arg(), "--signal", "a"],
+            2,
+            "invalid_vcd"
+        ),
+        format!(
+            "`{}`: VCD line 1: unexpected end of file reading $enddefinitions",
+            file.arg()
+        )
+    );
+}
+
+#[test]
+fn non_finite_numbers_are_reported_not_hidden() {
+    let file = Scratch::write(
+        "nan.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("time", "time"), ("v(x)", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(1.0)],
+                vec![Sample::Real(1.0), Sample::Real(f64::NAN)],
+                vec![Sample::Real(2.0), Sample::Real(f64::INFINITY)],
+            ],
+            true,
+        ),
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "v(x)",
+        "--start",
+        "0",
+        "--end",
+        "2",
+    ]);
+    assert_eq!(
+        page["events"],
+        json!([
+            {"at": 0.0, "index": 1, "signal": "v(x)", "value": 1.0},
+            {"at": 1.0, "index": 1, "signal": "v(x)", "value": "NaN"},
+            {"at": 2.0, "index": 1, "signal": "v(x)", "value": "Infinity"}
+        ])
+    );
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "v(x)"],
+            1,
+            "invalid_waveform"
+        ),
+        format!(
+            "`v(x)` of `{}`: sample 1 is not a finite number",
+            file.arg()
+        )
+    );
+    assert_eq!(
+        err(
+            &[
+                "crossings",
+                &file.arg(),
+                "--signal",
+                "v(x)",
+                "--threshold",
+                "1"
+            ],
+            1,
+            "invalid_waveform"
+        ),
+        format!(
+            "`v(x)` of `{}`: sample 1 is not a finite number",
+            file.arg()
+        )
+    );
+
+    let file = Scratch::write(
+        "nan.vcd",
+        "$var real 64 $ m $end $enddefinitions $end r0 $ #1 rNaN $ #2 rinf $",
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "m",
+        "--start",
+        "0",
+        "--end",
+        "2",
+    ]);
+    assert_eq!(
+        page["events"],
+        json!([
+            {"at": 0, "index": 0, "signal": "m", "value": 0.0},
+            {"at": 1, "index": 0, "signal": "m", "value": "NaN"},
+            {"at": 2, "index": 0, "signal": "m", "value": "Infinity"}
+        ])
+    );
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "m"],
+            1,
+            "invalid_waveform"
+        ),
+        format!("`m` of `{}`: sample 1 is not a finite number", file.arg())
+    );
+
+    let file = Scratch::write(
+        "twice.vcd",
+        "$var real 64 $ m $end $enddefinitions $end r1 $ #5 r2 $ r3 $",
+    );
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "m"],
+            1,
+            "invalid_waveform"
+        ),
+        format!(
+            "`m` of `{}`: time at sample 2 does not exceed the previous one",
+            file.arg()
+        )
+    );
+
+    let file = Scratch::write(
+        "fold.raw",
+        raw_file(
+            "DC transfer characteristic",
+            &[("v(v-sweep)", "voltage"), ("v(out)", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(0.0)],
+                vec![Sample::Real(1.0), Sample::Real(1.0)],
+                vec![Sample::Real(0.5), Sample::Real(0.5)],
+            ],
+            false,
+        ),
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "v(out)",
+        "--start",
+        "0",
+        "--end",
+        "1",
+    ]);
+    assert_eq!(times(&page), [json!(0.0), json!(0.5), json!(1.0)]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 1, "signal": "v(out)", "value": 0.0}])
+    );
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "v(out)"],
+            1,
+            "invalid_waveform"
+        ),
+        format!(
+            "`v(out)` of `{}`: time at sample 2 does not exceed the previous one",
+            file.arg()
+        )
+    );
+
+    let file = Scratch::write(
+        "empty.raw",
+        raw_file("Operating Point", &[("v(out)", "voltage")], &[], false),
+    );
+    let (_, page) = ok(&[
+        "slice",
+        &file.arg(),
+        "--signals",
+        "v(out)",
+        "--start",
+        "0",
+        "--end",
+        "1",
+    ]);
+    assert_eq!(
+        page["initial"],
+        json!([{"index": 0, "signal": "v(out)", "value": null}])
+    );
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["truncated"], false);
+    let (_, page) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "v(out)",
+        "--threshold",
+        "0.5",
+    ]);
+    assert_eq!(page["start"], Value::Null);
+    assert_eq!(page["end"], Value::Null);
+    assert_eq!(page["crossings"], json!([]));
+    assert_eq!(
+        err(
+            &["measure", &file.arg(), "--signal", "v(out)"],
+            1,
+            "invalid_window"
+        ),
+        format!("`v(out)` of `{}` holds no samples to measure", file.arg())
+    );
+}
+
+#[test]
+fn raw_slice_orders_and_pages_a_descending_sweep() {
+    let file = Scratch::write(
+        "descending.raw",
+        raw_file(
+            "DC transfer characteristic",
+            &[("x", "voltage"), ("y", "voltage")],
+            &[
+                vec![Sample::Real(2.0), Sample::Real(20.0)],
+                vec![Sample::Real(1.0), Sample::Real(10.0)],
+                vec![Sample::Real(0.0), Sample::Real(0.0)],
+            ],
+            false,
+        ),
+    );
+    let path = file.arg();
+    let args = [
+        "slice",
+        &path,
+        "--signals",
+        "y",
+        "--start",
+        "1",
+        "--end",
+        "1",
+    ];
+    let (_, exact) = ok(&with(&args, &["--max-events", "1"]));
+    assert_eq!(exact["initial"][0]["value"], 10.0);
+    assert_eq!(times(&exact), [json!(1.0)]);
+    assert_eq!(exact["events"][0]["value"], 10.0);
+    assert_eq!(exact["truncated"], false);
+    let (_, zero) = ok(&with(&args, &["--max-events", "0"]));
+    assert_eq!(zero["events"], json!([]));
+    assert_eq!(zero["truncated"], true);
+
+    let (_, full) = ok(&with(&args, &["--start", "0.5", "--end", "2"]));
+    assert_eq!(full["initial"][0]["value"], 0.0);
+    assert_eq!(times(&full), [json!(1.0), json!(2.0)]);
+    let (_, short) = ok(&with(&args, &["--end", "2", "--max-events", "1"]));
+    assert_eq!(short["events"], prefix(&full, "events", 1));
+    assert_eq!(short["truncated"], true);
+}
+
+#[test]
+fn vcd_slice_keeps_exact_large_tick_bounds() {
+    let file = Scratch::write(
+        "large-ticks.vcd",
+        "$var wire 1 ! q $end $enddefinitions $end #9007199254740992 0! #9007199254740993 1! #18446744073709551615 0!",
+    );
+    let path = file.arg();
+    for (tick, value) in [(9_007_199_254_740_993u64, "1"), (u64::MAX, "0")] {
+        let bound = tick.to_string();
+        let (_, page) = ok(&[
+            "slice",
+            &path,
+            "--signals",
+            "q",
+            "--start",
+            &bound,
+            "--end",
+            &bound,
+            "--max-events",
+            "1",
+        ]);
+        assert_eq!(page["start"], tick);
+        assert_eq!(page["end"], tick);
+        assert_eq!(page["initial"][0]["value"], value);
+        assert_eq!(times(&page), [json!(tick)]);
+        assert_eq!(page["events"][0]["value"], value);
+        assert_eq!(page["truncated"], false);
+    }
+}
+
+#[test]
+fn vcd_analog_queries_diagnose_unrepresentable_sample_ticks() {
+    let file = Scratch::write(
+        "large-real-ticks.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #9007199254740992 r0 ! #9007199254740993 r1 !",
+    );
+    let path = file.arg();
+    for args in [
+        vec!["measure", &path, "--signal", "q"],
+        vec!["crossings", &path, "--signal", "q", "--threshold", "0.5"],
+    ] {
+        let message = err(&args, 1, "coordinate_precision");
+        assert!(message.contains("9007199254740993"), "{message}");
+    }
+}
+
+fn large_real_ramp() -> Scratch {
+    Scratch::write(
+        "large-real-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #9007199254740992 r0 ! #9007199254740994 r2 !",
+    )
+}
+
+#[test]
+fn vcd_analog_windows_diagnose_rounded_bounds() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    for args in [
+        vec!["measure", &path, "--signal", "q"],
+        vec!["crossings", &path, "--signal", "q", "--threshold", "1"],
+    ] {
+        for bound in [
+            "9007199254740993",
+            "9.007199254740993e15",
+            "9007199254740992.5",
+        ] {
+            err(
+                &with(&args, &["--start", bound, "--end", bound]),
+                1,
+                "coordinate_precision",
+            );
+        }
+        err(
+            &with(
+                &args,
+                &["--start", "9007199254740993", "--end", "9007199254740992"],
+            ),
+            1,
+            "invalid_window",
+        );
+    }
+}
+
+#[test]
+fn vcd_crossings_filter_before_rounding_the_timestamp() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    let args = ["crossings", &path, "--signal", "q", "--threshold", "1"];
+    for boundary in ["9007199254740992", "9007199254740994"] {
+        let (_, page) = ok(&with(
+            &args,
+            &["--start", boundary, "--end", boundary, "--limit", "0"],
+        ));
+        assert_eq!(page["truncated"], false);
+        assert_eq!(page["crossings"], json!([]));
+    }
+    err(&args, 1, "coordinate_precision");
+    let (_, page) = ok(&with(
+        &args,
+        &["--threshold", "2", "--start", "9007199254740994"],
+    ));
+    assert_eq!(page["crossings"], json!([9007199254740994u64]));
+
+    // On a falling segment the crossing at tick 2^53 + 3 rounds up to
+    // 2^53 + 4. The window starts there, strictly inside the segment.
+    let falling = Scratch::write(
+        "large-falling.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #9007199254740992 r8 ! #9007199254741000 r0 !",
+    );
+    let (_, page) = ok(&[
+        "crossings",
+        &falling.arg(),
+        "--signal",
+        "q",
+        "--threshold",
+        "5",
+        "--start",
+        "9007199254740996",
+    ]);
+    assert_eq!(page["crossings"], json!([]));
+}
+
+#[test]
+fn decimal_vcd_crossing_boundaries_are_inclusive_before_pagination() {
+    let file = Scratch::write(
+        "decimal-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r10 !",
+    );
+    let path = file.arg();
+    for (threshold, bound, expected) in [("1", "1e-1", 0.1), ("3", "0.30", 0.3)] {
+        let args = [
+            "crossings",
+            &path,
+            "--signal",
+            "q",
+            "--threshold",
+            threshold,
+            "--start",
+            bound,
+            "--end",
+            bound,
+        ];
+        let (_, page) = ok(&with(&args, &["--limit", "1"]));
+        assert_eq!(page["crossings"], json!([expected]));
+        assert_eq!(page["truncated"], false);
+        let (_, page) = ok(&with(&args, &["--limit", "0"]));
+        assert_eq!(page["crossings"], json!([]));
+        assert_eq!(page["truncated"], true);
+    }
+}
+
+#[test]
+fn crossing_timestamps_match_exact_point_windows() {
+    let vcd = Scratch::write(
+        "integer-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #49 r49 !",
+    );
+    let raw = Scratch::write(
+        "integer-point.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(0.0)],
+                vec![Sample::Real(49.0), Sample::Real(49.0)],
+            ],
+            false,
+        ),
+    );
+    let fractional = Scratch::write(
+        "fractional-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #3 r30 !",
+    );
+    let large_fractional = Scratch::write(
+        "large-fractional-point.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #562949953421312 r0 ! #562949953421313 r25 !",
+    );
+    for (file, threshold, bound) in [
+        (&vcd, "1", "1.0"),
+        (&raw, "1", "1.0"),
+        (&fractional, "3", "0.3"),
+        (&large_fractional, "3", "562949953421312.12"),
+    ] {
+        let (text, page) = ok(&[
+            "crossings",
+            &file.arg(),
+            "--signal",
+            "q",
+            "--threshold",
+            threshold,
+            "--start",
+            bound,
+            "--end",
+            bound,
+            "--limit",
+            "1",
+        ]);
+        assert_eq!(page["crossings"], json!([page["start"]]));
+        // Some JSON parsers round two different decimal spellings to the
+        // same float. Check the reported coordinate itself as well.
+        assert!(
+            text.contains(&format!(r#""crossings":[{bound}]"#)),
+            "{text}"
+        );
+        assert_eq!(page["start"], page["end"]);
+        assert_eq!(page["truncated"], false);
+    }
+}
+
+#[test]
+fn large_exact_event_times_survive_interpolation() {
+    // The level 1 occurs at 2^53 ticks exactly.
+    let file = Scratch::write(
+        "large-exact-event.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #441352763482308608 r49 !",
+    );
+    let (_, page) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--threshold",
+        "1",
+    ]);
+    assert_eq!(page["crossings"], json!([9_007_199_254_740_992u64]));
+    let (_, page) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--settling-target",
+        "49",
+        "--settling-tol",
+        "48",
+    ]);
+    assert_eq!(page["settling_time"], json!(9_007_199_254_740_992u64));
+}
+
+#[test]
+fn fractional_vcd_measurement_detects_a_changed_offset_from_the_sample() {
+    let file = Scratch::write(
+        "fractional-tick.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #1125899906842624 r0 ! #1125899906842625 r100 !",
+    );
+    let path = file.arg();
+    let args = ["measure", &path, "--signal", "q"];
+    let bound = "1125899906842624.2";
+    err(
+        &with(&args, &["--start", bound, "--end", bound]),
+        1,
+        "coordinate_precision",
+    );
+
+    // The crossing is exactly one quarter of a tick into the segment.
+    // The shorter decimal rounds to that time but is strictly earlier.
+    let crossings = ["crossings", &path, "--signal", "q", "--threshold", "25"];
+    let (_, page) = ok(&with(&crossings, &["--end", bound, "--limit", "0"]));
+    assert_eq!(page["crossings"], json!([]));
+    assert_eq!(page["truncated"], false);
+
+    let exact = "1125899906842624.25";
+    let (text, page) = ok(&with(&args, &["--start", exact, "--end", exact]));
+    assert_eq!(page["mean"], 25.0);
+    assert!(text.contains(&format!(r#""start":{exact},"end":{exact}"#)));
+    let (text, _) = ok(&with(&crossings, &["--start", exact, "--end", exact]));
+    assert!(text.contains(&format!(r#""crossings":[{exact}]"#)));
+}
+
+#[test]
+fn fractional_settling_includes_the_exact_end_of_a_vcd_window() {
+    let file = Scratch::write(
+        "settling-ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r10 !",
+    );
+    let path = file.arg();
+    let args = [
+        "measure",
+        &path,
+        "--signal",
+        "q",
+        "--settling-target",
+        "4",
+        "--settling-tol",
+        "1",
+    ];
+    for (end, expected) in [
+        ("0.29", Value::Null),
+        ("0.3", json!(0.3)),
+        ("0.31", json!(0.3)),
+    ] {
+        let (_, page) = ok(&with(&args, &["--end", end]));
+        assert_eq!(page["settling_time"], expected);
+    }
+}
+
+#[test]
+fn fractional_settling_echoes_the_exact_start_of_a_vcd_window() {
+    let file = Scratch::write(
+        "settled.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #1125899906842624 r1 ! #1125899906842625 r1 !",
+    );
+    let start = "1125899906842624.2";
+    for end in [start, "1125899906842625"] {
+        let (text, _) = ok(&[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "q",
+            "--start",
+            start,
+            "--end",
+            end,
+            "--settling-target",
+            "1",
+            "--settling-tol",
+            "0",
+        ]);
+        // JSON parsers using f64 cannot distinguish .2 and .25 at this tick.
+        assert!(
+            text.trim_end()
+                .ends_with(&format!(r#""settling_time":{start}}}"#)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fractional_measurement_weights_a_flat_vcd_segment_by_its_requested_duration() {
+    // The same one-tick ramp with 0.8 ticks of plateau before or after it.
+    for (samples, flag, bound) in [
+        (
+            "#1125899906842624 r0 ! #1125899906842625 r0 ! #1125899906842626 r100 !",
+            "--start",
+            "1125899906842624.2",
+        ),
+        (
+            "#1125899906842624 r100 ! #1125899906842625 r0 ! #1125899906842626 r0 !",
+            "--end",
+            "1125899906842625.8",
+        ),
+    ] {
+        let file = Scratch::write(
+            "plateau.vcd",
+            format!("$var real 64 ! q $end $enddefinitions $end {samples}"),
+        );
+        let (_, page) = ok(&["measure", &file.arg(), "--signal", "q", flag, bound]);
+        close(&page["mean"], 50.0 / 1.8);
+        close(&page["rms"], (10000.0_f64 / (3.0 * 1.8)).sqrt());
+    }
+}
+
+#[test]
+fn raw_crossings_use_the_original_segment_at_adjacent_scale_values() {
+    let file = Scratch::write(
+        "adjacent-scale.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(1.0), Sample::Real(0.0)],
+                vec![Sample::Real(1.0_f64.next_up()), Sample::Real(2.0)],
+            ],
+            false,
+        ),
+    );
+    let path = file.arg();
+    let args = ["crossings", &path, "--signal", "q", "--threshold", "1"];
+    for bound in ["1", "1.0000000000000002"] {
+        for limit in ["0", "1"] {
+            let (_, page) = ok(&with(
+                &args,
+                &["--start", bound, "--end", bound, "--limit", limit],
+            ));
+            assert_eq!(page["crossings"], json!([]));
+            assert_eq!(page["truncated"], false);
+        }
+    }
+    let (_, page) = ok(&with(
+        &args,
+        &["--start", "1", "--end", "1.0000000000000002"],
+    ));
+    assert_eq!(page["crossings"], json!([1.0]));
+    assert_eq!(page["truncated"], false);
+}
+
+#[test]
+fn vcd_measure_checks_interpolated_settling_times_and_writes_exact_ticks() {
+    let file = large_real_ramp();
+    let path = file.arg();
+    let args = ["measure", &path, "--signal", "q", "--settling-target", "2"];
+    err(
+        &with(&args, &["--settling-tol", "1"]),
+        1,
+        "coordinate_precision",
+    );
+    let (_, page) = ok(&with(&args, &["--settling-tol", "0"]));
+    assert_eq!(page["settling_time"], 9_007_199_254_740_994u64);
+
+    let tick = 999_999_999_999_999_872u64;
+    let file = Scratch::write(
+        "large-exact.vcd",
+        format!("$var real 64 ! q $end $enddefinitions $end #{tick} r2 !"),
+    );
+    let (_, page) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "q",
+        "--start",
+        &tick.to_string(),
+    ]);
+    assert_eq!(page["start"], tick);
+    assert_eq!(page["end"], tick);
+}
+
+#[test]
+fn nonnumeric_hash_names_round_trip_from_the_listing() {
+    let raw = include_str!("fixtures/dc_ascii.raw").replace("v(in)", "#sense");
+    let raw = Scratch::write("hash-name.raw", raw);
+    let vcd = Scratch::write(
+        "hash-name.vcd",
+        "$var real 64 ! #+1 $end $enddefinitions $end r1 !",
+    );
+    for (file, index, expected_name) in [(raw, 1, "#sense"), (vcd, 0, "#+1")] {
+        let path = file.arg();
+        let (_, listing) = ok(&["signals", &path]);
+        let name = names(&listing)[index];
+        assert_eq!(name, expected_name);
+        let (_, by_name) = ok(&["measure", &path, "--signal", name]);
+        let (_, by_index) = ok(&["measure", &path, "--signal", &format!("#{index}")]);
+        assert_eq!(by_name, by_index);
+    }
+}
+
+#[test]
+fn slices_preserve_listing_indices_for_duplicate_names() {
+    let vcd = Scratch::write(
+        "duplicate-names.vcd",
+        concat!(
+            "$scope module a $end $var wire 1 ! b.c $end ",
+            "$scope module b $end $var wire 1 ? c $end $upscope $end $upscope $end ",
+            "$enddefinitions $end 0! 1? #1 1!"
+        ),
+    );
+    let raw = Scratch::write(
+        "duplicate-names.raw",
+        raw_file(
+            "DC transfer characteristic",
+            &[("x", "voltage"), ("y", "voltage"), ("y", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(1.0), Sample::Real(2.0)],
+                vec![Sample::Real(1.0), Sample::Real(3.0), Sample::Real(4.0)],
+            ],
+            true,
+        ),
+    );
+    for (path, selectors, name, indices, events) in [
+        (vcd.arg(), "#1,#0", "a.b.c", [1, 0], vec![1, 0, 0]),
+        (raw.arg(), "#2,#1", "y", [2, 1], vec![2, 1, 2, 1]),
+    ] {
+        let (_, page) = ok(&[
+            "slice",
+            &path,
+            "--signals",
+            selectors,
+            "--start",
+            "0",
+            "--end",
+            "1",
+        ]);
+        assert_eq!(
+            page["signals"],
+            json!([
+                {"index": indices[0], "name": name},
+                {"index": indices[1], "name": name}
+            ])
+        );
+        for (row, index) in page["initial"].as_array().unwrap().iter().zip(indices) {
+            assert_eq!(row["index"], index);
+            assert_eq!(row["signal"], name);
+        }
+        let rows = page["events"].as_array().unwrap();
+        assert_eq!(rows.len(), events.len());
+        for (row, index) in rows.iter().zip(events) {
+            assert_eq!(row["index"], index);
+            assert_eq!(row["signal"], name);
+        }
+    }
+}
+
+#[test]
+fn crossings_validate_one_sided_windows_after_defaulting() {
+    let path = fixture("dc_ascii.raw");
+    let args = [
+        "crossings",
+        &path,
+        "--signal",
+        "v(in)",
+        "--threshold",
+        "0.5",
+    ];
+    for (bounds, message) in [
+        (["--start", "2"], "`--start` 2 is after `--end` 1"),
+        (["--end", "-1"], "`--start` 0 is after `--end` -1"),
+    ] {
+        assert_eq!(err(&with(&args, &bounds), 1, "invalid_window"), message);
+    }
+}
+
+#[test]
+fn option_values_that_spell_help_are_consumed_as_values() {
+    let path = fixture("dc_ascii.raw");
+    for value in ["-h", "--help"] {
+        let (_, page) = ok(&["signals", &path, "--filter", value]);
+        assert_eq!(page["signals"], json!([]));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn info_opens_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = fixture("dc_ascii.raw");
+    let file = Scratch::write("non-utf8.raw", std::fs::read(fixture).unwrap());
+    let mut path = file.path().as_os_str().to_os_string();
+    path.push(std::ffi::OsStr::from_bytes(b"-\xff"));
+    std::fs::rename(file.path(), &path).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_wq"))
+        .arg("info")
+        .arg(&path)
+        .output();
+    std::fs::remove_file(path).unwrap();
+    let output = result.unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["format"], "raw");
+    assert_eq!(page["plots"][0]["title"], DC_TITLE);
+}
+
+#[test]
+fn auto_detection_reads_a_split_raw_signature() {
+    let payload = std::fs::read(fixture("dc_ascii.raw")).unwrap();
+    for padding in [4091, 4093, 4095, 4096, 65535] {
+        let mut bytes = vec![b'\n'; padding];
+        bytes.extend_from_slice(&payload);
+        let file = Scratch::write("padded.raw", bytes);
+        let (_, page) = ok(&["info", &file.arg()]);
+        assert_eq!(page["format"], "raw");
+        assert_eq!(page["plots"][0]["title"], DC_TITLE);
+    }
+}
+
+#[test]
+fn vcd_point_measurement_ignores_redundant_collinear_samples() {
+    let sparse = Scratch::write(
+        "ramp-sparse.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #3 r3 !",
+    );
+    let dense = Scratch::write(
+        "ramp-dense.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r1 ! #3 r3 !",
+    );
+    for (start, end) in [("0.21", "0.21"), ("0.21", "2")] {
+        let mut pages = Vec::new();
+        for file in [&sparse, &dense] {
+            let path = file.arg();
+            let (_, page) = ok(&[
+                "measure", &path, "--signal", "q", "--start", start, "--end", end,
+            ]);
+            pages.push(page);
+        }
+        for key in ["min", "max", "mean", "rms", "start", "end"] {
+            assert_eq!(pages[0][key], pages[1][key], "{start}..{end} {key}");
+        }
+        assert_eq!(pages[0]["min"], 0.21);
+    }
+}
+
+#[test]
+fn point_measurement_agrees_with_the_crossing_at_the_same_coordinate() {
+    // The signal is exactly 2^52 * (t - 1), so it is zero at t = 1.
+    let (v0, v1) = (-4503599627370496.0_f64, 216172782113783808.0_f64);
+    let vcd = Scratch::write(
+        "exact-zero.vcd",
+        format!("$var real 64 ! q $end $enddefinitions $end #0 r{v0:.0} ! #49 r{v1:.0} !"),
+    );
+    let raw = Scratch::write(
+        "exact-zero.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &[
+                vec![Sample::Real(0.0), Sample::Real(v0)],
+                vec![Sample::Real(49.0), Sample::Real(v1)],
+            ],
+            false,
+        ),
+    );
+    for file in [&vcd, &raw] {
+        let path = file.arg();
+        let (_, page) = ok(&[
+            "measure",
+            &path,
+            "--signal",
+            "q",
+            "--start",
+            "1",
+            "--end",
+            "1",
+            "--settling-target",
+            "0",
+            "--settling-tol",
+            "0",
+        ]);
+        for key in ["min", "max", "mean", "rms"] {
+            assert_eq!(page[key], 0.0, "{key}");
+        }
+        assert_eq!(page["settling_time"].as_f64(), Some(1.0));
+        let (_, page) = ok(&["crossings", &path, "--signal", "q", "--threshold", "0"]);
+        assert_eq!(page["crossings"], json!([1.0]));
+    }
+}

@@ -6,7 +6,8 @@ analyzer exports — with structured JSON output and zero GUI required.
 
 **Status:** The Rust library supports indexed VCD queries, ASCII and binary
 SPICE rawfile reading, analog measurements, and declarative batch assertions
-over VCD traces and rawfile sweeps. FST support and the CLI are planned.
+over VCD traces and rawfile sweeps. The `wq` CLI answers bounded JSON queries
+over both formats ([CLI guide](wavequery/README.md)). FST support is planned.
 
 ## Why build this
 

@@ -1,40 +1,9 @@
-use std::fmt::Write;
+mod common;
+
+use common::counter_trace;
 use std::io::{BufReader, Cursor};
 use wavequery::model::{BitRange, Logic, ScopeKind, TimeUnit, Timescale, Value};
 use wavequery::{parse_vcd, vcd::ErrorKind};
-
-// After reset, valid stays asserted. Ready alternates on falling edges.
-// Each accepted transfer increments the bus and steps the analog monitor.
-fn counter_trace(half_cycles: u32) -> String {
-    let mut input = String::from(
-        "$date Tuesday noon $end\n$version synthetic bench $end\n$timescale 10 ps $end\n\
-         $scope module top $end\n\
-         $var wire 1 ! clk $end\n$var reg 1 \" ready $end\n\
-         $var logic 8 # count [7:0] $end\n$var real 64 $ monitor $end\n\
-         $var reg 1 % valid $end\n$var wire 1 & rst_n $end\n\
-         $scope task sink $end\n$var wire 1 ! clk_in $end\n\
-         $var wire 8 # data [0:7] $end\n$var real 64 $ sensed $end\n\
-         $upscope $end\n$upscope $end\n$enddefinitions $end\n\
-         $dumpvars\nx! z\" bx # r-1.25e1 $ 0% x&\n$end\n\
-         #1 z&\n#2 0& b0 # 0!\n#4 1& 1% 1\"\n",
-    );
-    let mut count = 0u8;
-    let mut ready = true;
-    for edge in 1..=half_cycles {
-        writeln!(input, "#{}", 5 * u64::from(edge)).unwrap();
-        if edge % 2 == 0 {
-            ready = !ready;
-            writeln!(input, "{}\" 0!", u8::from(ready)).unwrap();
-        } else {
-            if ready {
-                count = count.wrapping_add(1);
-                writeln!(input, "r{} $ b{count:b} #", f64::from(count) / 4.0).unwrap();
-            }
-            input.push_str("1!\n");
-        }
-    }
-    input
-}
 
 #[test]
 fn hierarchy_aliases_and_sampled_values() {

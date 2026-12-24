@@ -2940,3 +2940,123 @@ fn bounds_parsed_from_json_text_keep_adjacent_floats_distinct() {
     let at = manifest(&edge, r#""min": 0.9999999999999999"#).run();
     assert!(at.pass, "a value equal to the minimum must pass");
 }
+
+/// The verdicts of one maximum (or minimum) on `v(out)` over `window`, from
+/// `bounds` and from `overshoot` against `target` with no tolerance.
+fn edge_verdicts(
+    points: &[(f64, f64)],
+    window: (f64, f64),
+    side: &str,
+    bound: f64,
+    target: f64,
+) -> (usize, usize) {
+    let dir = TempDir::new();
+    let points: Vec<_> = points.iter().map(|&(t, v)| (t, 0.0, v)).collect();
+    let raw = dir.write("edge.raw", text(&points));
+    let excursion = if side == "max" {
+        bound - target
+    } else {
+        target - bound
+    };
+    let (start, end) = window;
+    let mut bounds =
+        json!({"id":"bounds","kind":"bounds","signal":"v(out)","start":start,"end":end});
+    bounds[side] = json!(bound);
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            bounds,
+            {"id":"overshoot","kind":"overshoot","signal":"v(out)","target":target,"max":excursion,"start":start,"end":end}
+        ]
+    }));
+    assert_eq!(report.errored, 0);
+    (report.passed, report.failed)
+}
+
+#[test]
+fn window_edges_give_one_verdict_with_or_without_a_sample_there() {
+    let above_one = 1.0 + f64::EPSILON;
+    let below_one = 1.0 - f64::EPSILON / 2.0;
+    // out(t) = t, sampled only far away and also at the edge under test.
+    let coarse: &[(f64, f64)] = &[(0.0, 0.0), (49.0, 49.0)];
+    let fine: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0), (49.0, 49.0)];
+    for grid in [coarse, fine] {
+        // The end of the window.
+        for (bound, verdicts) in [(below_one, (0, 2)), (1.0, (2, 0))] {
+            assert_eq!(edge_verdicts(grid, (0.0, 1.0), "max", bound, 0.0), verdicts);
+        }
+        // The start of the window.
+        for (bound, verdicts) in [(above_one, (0, 2)), (1.0, (2, 0))] {
+            assert_eq!(edge_verdicts(grid, (1.0, 2.0), "min", bound, 2.0), verdicts);
+        }
+    }
+    // out(t) = t - 1 is exactly zero at the edge, so it is within a limit of 0.
+    let coarse: &[(f64, f64)] = &[(0.0, -1.0), (5.0, 4.0)];
+    let fine: &[(f64, f64)] = &[(0.0, -1.0), (1.0, 0.0), (5.0, 4.0)];
+    for grid in [coarse, fine] {
+        assert_eq!(edge_verdicts(grid, (0.0, 1.0), "max", 0.0, -1.0), (2, 0));
+        assert_eq!(edge_verdicts(grid, (1.0, 2.0), "min", 0.0, 1.0), (2, 0));
+    }
+}
+
+#[test]
+fn window_edges_are_not_decided_on_a_value_rounded_onto_the_limit() {
+    // Thirds have no `f64`: 4.0 / 3.0 lies below 4/3 and 5.0 / 3.0 above 5/3.
+    let (low, high) = (4.0 / 3.0, 5.0 / 3.0);
+    let rising: &[(f64, f64)] = &[(0.0, 1.0), (3.0, 2.0)];
+    let falling: &[(f64, f64)] = &[(0.0, 2.0), (3.0, 1.0)];
+    for (grid, window, side, bound, target) in [
+        (rising, (0.0, 1.0), "max", low, 0.0),
+        (falling, (2.0, 3.0), "max", low, 0.0),
+        (falling, (0.0, 1.0), "min", high, 2.0),
+        (rising, (2.0, 3.0), "min", high, 2.0),
+    ] {
+        assert_eq!(
+            edge_verdicts(grid, window, side, bound, target),
+            (0, 2),
+            "{side} over {window:?}"
+        );
+        // The neighbouring `f64` really does hold: no tolerance is applied.
+        let outward = if side == "max" {
+            f64::from_bits(bound.to_bits() + 1)
+        } else {
+            f64::from_bits(bound.to_bits() - 1)
+        };
+        assert_eq!(
+            edge_verdicts(grid, window, side, outward, target),
+            (2, 0),
+            "{side} over {window:?}"
+        );
+    }
+}
+
+#[test]
+fn a_point_window_between_samples_is_decided_exactly() {
+    let dir = TempDir::new();
+    // out(1) = 4/3 on one trace and -4/3 on its mirror.
+    for (name, sign) in [("up.raw", 1.0), ("down.raw", -1.0)] {
+        let raw = dir.write(name, text(&[(0.0, 0.0, sign), (3.0, 0.0, 2.0 * sign)]));
+        let mean = if sign > 0.0 {
+            json!({"max": 4.0 / 3.0})
+        } else {
+            json!({"min": -4.0 / 3.0})
+        };
+        let mut mean_check =
+            json!({"id":"mean","kind":"mean","signal":"v(out)","start":1.0,"end":1.0});
+        for (key, value) in mean.as_object().unwrap() {
+            mean_check[key] = value.clone();
+        }
+        let report = run(&json!({
+            "targets": files(&[&raw]),
+            "assertions": [
+                mean_check,
+                {"id":"rms","kind":"rms","signal":"v(out)","max":4.0 / 3.0,"start":1.0,"end":1.0}
+            ]
+        }));
+        assert_eq!(
+            (report.passed, report.failed, report.errored),
+            (0, 2, 0),
+            "{name}"
+        );
+    }
+}
