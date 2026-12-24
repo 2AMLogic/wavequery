@@ -157,7 +157,8 @@ crossings are returned and default to the sampled range. The window includes
 both endpoints. Membership is checked on the original segment before the
 timestamp is rounded or counted against the limit. VCD bounds retain their
 decimal value and rawfile bounds use the plot's native floating-point scale.
-The search starts at the first sample to preserve hysteresis history.
+The search starts at the first sample to preserve hysteresis history and
+ends at the first crossing past `--end`.
 
     wq crossings tran.raw --signal 'v(out)' --threshold 0.001 --edge rising
     {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[1.5006670896914472e-6],"truncated":false}

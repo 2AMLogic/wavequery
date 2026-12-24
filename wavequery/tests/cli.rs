@@ -989,6 +989,74 @@ fn crossings_keep_the_hysteresis_state_of_earlier_samples() {
 }
 
 #[test]
+fn crossings_return_every_hit_up_to_the_end_bound() {
+    let vcd = Scratch::write(
+        "toggle.vcd",
+        "$timescale 1 ps $end\n$scope module top $end\n$var real 64 ! q $end\n$upscope $end\n\
+         $enddefinitions $end\n#0 r0 !\n#1 r1 !\n#2 r0 !\n#3 r1 !\n#4 r0 !\n#5 r1 !\n#6 r0 !\n",
+    );
+    let raw = Scratch::write(
+        "toggle.raw",
+        raw_file(
+            "Transient Analysis",
+            &[("t", "time"), ("q", "voltage")],
+            &(0..=6)
+                .map(|t| vec![Sample::Real(t as f64), Sample::Real(f64::from(t % 2))])
+                .collect::<Vec<_>>(),
+            false,
+        ),
+    );
+    // The level equals every peak, so each one gives a rising and a falling
+    // crossing at the same timestamp.
+    for (file, signal) in [(&vcd, "top.q"), (&raw, "q")] {
+        let args = [
+            "crossings",
+            &file.arg(),
+            "--signal",
+            signal,
+            "--threshold",
+            "1",
+        ];
+        for (options, expected, truncated) in [
+            // The window ends before the first crossing.
+            (vec!["--end", "0"], json!([]), false),
+            (vec!["--end", "0.5"], json!([]), false),
+            (vec!["--end", "0.5", "--limit", "0"], json!([]), false),
+            // It ends exactly on the first crossing, where two hits share a
+            // timestamp.
+            (vec!["--end", "1"], json!([1.0, 1.0]), false),
+            (vec!["--end", "1", "--limit", "1"], json!([1.0]), true),
+            (vec!["--end", "1", "--limit", "2"], json!([1.0, 1.0]), false),
+            // It ends before the last crossing.
+            (vec!["--end", "4"], json!([1.0, 1.0, 3.0, 3.0]), false),
+            (
+                vec!["--end", "4", "--limit", "3"],
+                json!([1.0, 1.0, 3.0]),
+                true,
+            ),
+            (
+                vec!["--end", "4", "--limit", "4"],
+                json!([1.0, 1.0, 3.0, 3.0]),
+                false,
+            ),
+            (vec!["--end", "4", "--limit", "0"], json!([]), true),
+            // It ends exactly on the last crossing.
+            (
+                vec!["--end", "5"],
+                json!([1.0, 1.0, 3.0, 3.0, 5.0, 5.0]),
+                false,
+            ),
+            (vec!["--start", "2", "--end", "4"], json!([3.0, 3.0]), false),
+            (vec!["--start", "3", "--end", "4"], json!([3.0, 3.0]), false),
+        ] {
+            let (_, page) = ok(&with(&args, &options));
+            assert_eq!(page["crossings"], expected, "{options:?}");
+            assert_eq!(page["truncated"], truncated, "{options:?}");
+        }
+    }
+}
+
+#[test]
 fn measure_summarises_a_real_signal_over_a_window() {
     let file = fixture("dc_ascii.raw");
     let args = [
