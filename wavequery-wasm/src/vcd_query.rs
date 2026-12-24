@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use wavequery::diff::{diff_vcd, VcdDiffOptions, VcdMismatchKind};
 use wavequery::model::{
-    BitRange, Declaration, Logic, PackedVector, ScopeKind, SignalId, TimeUnit, Timescale, Trace,
-    Transition, Value, VarKind,
+    Declaration, Logic, PackedVector, ScopeKind, SignalId, TimeUnit, Timescale, Trace, Transition,
+    Value,
 };
 use wavequery::parse_vcd;
 
@@ -96,14 +96,14 @@ pub fn execute_vcd(req: &Request) -> String {
                 let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
                 let stats = analyze_digital_timeline(&trace, decl, timeline, w_start, w_end);
                 arr.elem_object(|so| {
-                    so.field_str("path", &display_path(&trace, decl));
-                    so.field_str("kind", var_kind_name(decl.kind));
+                    so.field_str("path", &trace.display_path(decl));
+                    so.field_str("kind", decl.kind.name());
                     so.field_usize("width", decl.width);
                     if !alias_indices.is_empty() {
                         so.field_usize("aliasCount", alias_indices.len());
                     }
                     so.field_usize("windowTransitions", stats.window_changes);
-                    if decl.width == 1 && !is_real_kind(decl.kind) {
+                    if decl.width == 1 && !decl.kind.is_real() {
                         so.field_usize("risingEdges", stats.rising);
                         so.field_usize("fallingEdges", stats.falling);
                         if stats.hazards > 0 {
@@ -193,18 +193,18 @@ pub fn execute_vcd(req: &Request) -> String {
                 let diff_path = canonical_diff_path(&trace, decl);
 
                 sa.elem_object(|so| {
-                    so.field_str("path", &display_path(&trace, decl));
+                    so.field_str("path", &trace.display_path(decl));
                     so.field_str("diffPath", &diff_path);
                     so.field_str("name", &short_name(decl));
-                    so.field_str("scope", &scope_path(&trace, decl.scope));
-                    so.field_str("kind", var_kind_name(decl.kind));
+                    so.field_str("scope", &trace.scope_path(decl.scope));
+                    so.field_str("kind", decl.kind.name());
                     so.field_usize("width", decl.width);
-                    so.field_bool("isReal", is_real_kind(decl.kind));
+                    so.field_bool("isReal", decl.kind.is_real());
                     so.field_usize("totalTransitions", timeline.len());
                     so.field_array("aliases", |aa| {
                         for &alias_idx in alias_indices {
                             let alias_decl = &trace.declarations()[alias_idx];
-                            aa.elem_str(&display_path(&trace, alias_decl));
+                            aa.elem_str(&trace.display_path(alias_decl));
                         }
                     });
                     so.field_object("edgeCounts", |eo| {
@@ -378,7 +378,7 @@ fn analyze_digital_timeline(
     let end_idx = timeline.partition_point(|tr| tr.time <= w_end);
     stats.window_changes = end_idx.saturating_sub(start_idx);
 
-    if decl.width != 1 || is_real_kind(decl.kind) {
+    if decl.width != 1 || decl.kind.is_real() {
         return stats;
     }
 
@@ -552,10 +552,6 @@ fn logic_char(logic: Logic) -> &'static str {
     }
 }
 
-fn is_real_kind(kind: VarKind) -> bool {
-    matches!(kind, VarKind::Real | VarKind::Realtime)
-}
-
 fn timescale_fs(ts: Timescale) -> u128 {
     let unit = match ts.unit {
         TimeUnit::S => 1_000_000_000_000_000,
@@ -568,21 +564,10 @@ fn timescale_fs(ts: Timescale) -> u128 {
     u128::from(ts.magnitude) * unit
 }
 
-fn time_unit_name(unit: TimeUnit) -> &'static str {
-    match unit {
-        TimeUnit::S => "s",
-        TimeUnit::Ms => "ms",
-        TimeUnit::Us => "us",
-        TimeUnit::Ns => "ns",
-        TimeUnit::Ps => "ps",
-        TimeUnit::Fs => "fs",
-    }
-}
-
 fn write_timescale_field(o: &mut Obj<'_>, ts: Option<Timescale>) {
     match ts {
         Some(scale) => {
-            let unit_str = time_unit_name(scale.unit);
+            let unit_str = scale.unit.name();
             let label = format!("{}{}", scale.magnitude, unit_str);
             o.field_object("timescale", |to| {
                 to.field_u64("magnitude", u64::from(scale.magnitude));
@@ -605,56 +590,11 @@ fn scope_kind_name(kind: ScopeKind) -> &'static str {
     }
 }
 
-fn var_kind_name(kind: VarKind) -> &'static str {
-    match kind {
-        VarKind::Wire => "wire",
-        VarKind::Reg => "reg",
-        VarKind::Logic => "logic",
-        VarKind::Integer => "integer",
-        VarKind::Real => "real",
-        VarKind::Parameter => "parameter",
-        VarKind::Event => "event",
-        VarKind::Time => "time",
-        VarKind::Realtime => "realtime",
-        VarKind::Supply0 => "supply0",
-        VarKind::Supply1 => "supply1",
-        VarKind::Tri => "tri",
-        VarKind::Tri0 => "tri0",
-        VarKind::Tri1 => "tri1",
-        VarKind::Triand => "triand",
-        VarKind::Trior => "trior",
-        VarKind::Trireg => "trireg",
-        VarKind::Wand => "wand",
-        VarKind::Wor => "wor",
-    }
-}
-
-fn scope_path(trace: &Trace, mut scope: Option<usize>) -> String {
-    let mut parts = Vec::new();
-    while let Some(idx) = scope {
-        let s = &trace.scopes()[idx];
-        parts.push(s.name.as_str());
-        scope = s.parent;
-    }
-    parts.reverse();
-    parts.join(".")
-}
-
 fn short_name(decl: &Declaration) -> String {
-    let mut out = decl.reference.clone();
-    append_range(&mut out, decl.range);
-    out
-}
-
-fn display_path(trace: &Trace, decl: &Declaration) -> String {
-    let sp = scope_path(trace, decl.scope);
-    let mut out = if sp.is_empty() {
-        decl.reference.clone()
-    } else {
-        format!("{sp}.{}", decl.reference)
-    };
-    append_range(&mut out, decl.range);
-    out
+    match decl.range {
+        Some(range) => format!("{}{range}", decl.reference),
+        None => decl.reference.clone(),
+    }
 }
 
 /// Matches the path escaping used by `wavequery::diff::diff_vcd`.
@@ -678,16 +618,10 @@ fn canonical_diff_path(trace: &Trace, decl: &Declaration) -> String {
             path.push(ch);
         }
     }
-    append_range(&mut path, decl.range);
-    path
-}
-
-fn append_range(out: &mut String, range: Option<BitRange>) {
-    match range {
-        Some(BitRange::Index(i)) => out.push_str(&format!("[{i}]")),
-        Some(BitRange::Range(l, r)) => out.push_str(&format!("[{l}:{r}]")),
-        None => {}
+    if let Some(range) = decl.range {
+        path.push_str(&range.to_string());
     }
+    path
 }
 
 fn mismatch_kind_label(kind: &VcdMismatchKind) -> String {

@@ -3,7 +3,7 @@
 use crate::args::{Bound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Sample};
-use crate::source::{in_scope, kind_name, Data, Raw, Source, Vcd};
+use crate::source::{in_scope, Data, Raw, Source, Vcd};
 use num_rational::BigRational;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
@@ -350,7 +350,7 @@ fn signals<'a>(
                 .map(|(index, (name, declaration))| DeclarationOut {
                     index,
                     name,
-                    kind: kind_name(declaration.kind),
+                    kind: declaration.kind.name(),
                     width: declaration.width,
                     range: declaration.range.map(BitRangeOut::from),
                 })
@@ -965,7 +965,7 @@ fn waveform<'a>(
                     "`{}` of `{}` is a {}; `{verb}` needs a real signal",
                     selection.name,
                     source.file,
-                    kind_name(selection.kind)
+                    selection.kind.name()
                 )));
             }
             let mut time = Vec::new();

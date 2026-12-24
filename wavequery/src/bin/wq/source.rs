@@ -3,11 +3,10 @@
 
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::Context;
-use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
-use wavequery::model::{BitRange, Declaration, SignalId, Trace, VarKind};
+use wavequery::model::{Declaration, SignalId, Trace, VarKind};
 use wavequery::parse_vcd;
 use wavequery::spice_raw::{Plot, RawFile};
 
@@ -160,7 +159,7 @@ pub fn load(path: &Path, format: Format, plot: Option<&str>) -> Result<Source, D
             let names = trace
                 .declarations()
                 .iter()
-                .map(|declaration| canonical_name(&trace, declaration))
+                .map(|declaration| trace.display_path(declaration))
                 .collect();
             Data::Vcd(Vcd { trace, names })
         }
@@ -315,7 +314,7 @@ impl Vcd {
             name: self.names[index].clone(),
             index,
             signal: declaration.signal,
-            real: is_real(declaration.kind),
+            real: declaration.kind.is_real(),
             kind: declaration.kind,
         })
     }
@@ -410,74 +409,13 @@ impl Raw {
     }
 }
 
-pub fn is_real(kind: VarKind) -> bool {
-    matches!(kind, VarKind::Real | VarKind::Realtime)
-}
-
-/// The name under which the command lists and finds a declaration: its scope
-/// path, its reference and its bit range, as in `top.sink.data[0:7]`.
-pub fn canonical_name(trace: &Trace, declaration: &Declaration) -> String {
-    let mut name = scope_path(trace, declaration.scope);
-    if !name.is_empty() {
-        name.push('.');
-    }
-    name.push_str(&declaration.reference);
-    match declaration.range {
-        None => {}
-        Some(BitRange::Index(index)) => {
-            let _ = write!(name, "[{index}]");
-        }
-        Some(BitRange::Range(left, right)) => {
-            let _ = write!(name, "[{left}:{right}]");
-        }
-    }
-    name
-}
-
-/// The scopes around `scope`, outermost first and joined with a dot. The
-/// root scope is the empty path.
-pub fn scope_path(trace: &Trace, mut scope: Option<usize>) -> String {
-    let mut names = Vec::new();
-    while let Some(index) = scope {
-        let outer = &trace.scopes()[index];
-        names.push(outer.name.as_str());
-        scope = outer.parent;
-    }
-    names.reverse();
-    names.join(".")
-}
-
 /// Whether the scope of `declaration` is `prefix` or lies inside it.
 pub fn in_scope(trace: &Trace, declaration: &Declaration, prefix: &str) -> bool {
-    let path = scope_path(trace, declaration.scope);
+    let path = trace.scope_path(declaration.scope);
     path == prefix
         || path
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('.'))
-}
-
-pub fn kind_name(kind: VarKind) -> &'static str {
-    match kind {
-        VarKind::Wire => "wire",
-        VarKind::Reg => "reg",
-        VarKind::Logic => "logic",
-        VarKind::Integer => "integer",
-        VarKind::Real => "real",
-        VarKind::Parameter => "parameter",
-        VarKind::Event => "event",
-        VarKind::Time => "time",
-        VarKind::Realtime => "realtime",
-        VarKind::Supply0 => "supply0",
-        VarKind::Supply1 => "supply1",
-        VarKind::Tri => "tri",
-        VarKind::Tri0 => "tri0",
-        VarKind::Tri1 => "tri1",
-        VarKind::Triand => "triand",
-        VarKind::Trior => "trior",
-        VarKind::Trireg => "trireg",
-        VarKind::Wand => "wand",
-        VarKind::Wor => "wor",
-    }
 }
 
 #[cfg(test)]
@@ -509,27 +447,17 @@ mod tests {
     }
 
     #[test]
-    fn canonical_names_carry_scope_reference_and_range() {
+    fn scope_prefix_matches_the_scope_or_one_inside_it() {
         let trace = trace(
             "$scope module a $end $scope module b.c $end $var wire 8 # bus [7:0] $end \
              $var wire 1 ! bit [3] $end $upscope $end $var real 64 $ \\x[1].y $end \
              $upscope $end $var wire 1 ? root $end $enddefinitions $end",
         );
-        let names: Vec<String> = trace
-            .declarations()
-            .iter()
-            .map(|declaration| canonical_name(&trace, declaration))
-            .collect();
-        assert_eq!(
-            names,
-            ["a.b.c.bus[7:0]", "a.b.c.bit[3]", "a.\\x[1].y", "root",]
-        );
-        assert_eq!(scope_path(&trace, None), "");
-        assert_eq!(scope_path(&trace, Some(1)), "a.b.c");
-        assert!(in_scope(&trace, &trace.declarations()[0], "a"));
-        assert!(in_scope(&trace, &trace.declarations()[0], "a.b.c"));
-        assert!(!in_scope(&trace, &trace.declarations()[0], "a."));
-        assert!(!in_scope(&trace, &trace.declarations()[3], "a"));
-        assert!(!in_scope(&trace, &trace.declarations()[0], "b"));
+        let declarations = trace.declarations();
+        assert!(in_scope(&trace, &declarations[0], "a"));
+        assert!(in_scope(&trace, &declarations[0], "a.b.c"));
+        assert!(!in_scope(&trace, &declarations[0], "a."));
+        assert!(!in_scope(&trace, &declarations[3], "a"));
+        assert!(!in_scope(&trace, &declarations[0], "b"));
     }
 }

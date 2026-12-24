@@ -4,7 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::fmt;
+use std::fmt::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeUnit {
@@ -14,6 +14,20 @@ pub enum TimeUnit {
     Ns,
     Ps,
     Fs,
+}
+
+impl TimeUnit {
+    /// The unit as a `$timescale` spells it: `s`, `ms`, `us`, `ns`, `ps`, `fs`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::S => "s",
+            Self::Ms => "ms",
+            Self::Us => "us",
+            Self::Ns => "ns",
+            Self::Ps => "ps",
+            Self::Fs => "fs",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +77,34 @@ pub enum VarKind {
 }
 
 impl VarKind {
-    pub(crate) fn is_real(self) -> bool {
+    /// Whether a variable of this kind holds real numbers rather than bits.
+    pub fn is_real(self) -> bool {
         matches!(self, Self::Real | Self::Realtime)
+    }
+
+    /// The kind as a `$var` declaration spells it: `wire`, `reg`, `real`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wire => "wire",
+            Self::Reg => "reg",
+            Self::Logic => "logic",
+            Self::Integer => "integer",
+            Self::Real => "real",
+            Self::Parameter => "parameter",
+            Self::Event => "event",
+            Self::Time => "time",
+            Self::Realtime => "realtime",
+            Self::Supply0 => "supply0",
+            Self::Supply1 => "supply1",
+            Self::Tri => "tri",
+            Self::Tri0 => "tri0",
+            Self::Tri1 => "tri1",
+            Self::Triand => "triand",
+            Self::Trior => "trior",
+            Self::Trireg => "trireg",
+            Self::Wand => "wand",
+            Self::Wor => "wor",
+        }
     }
 }
 
@@ -73,6 +113,16 @@ pub enum BitRange {
     Index(i64),
     /// Left and right indices in declaration order, including ascending ranges.
     Range(i64, i64),
+}
+
+impl fmt::Display for BitRange {
+    /// `[i]` for one bit; `[left:right]` as declared, so `[0:7]` is ascending.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Index(index) => write!(f, "[{index}]"),
+            Self::Range(left, right) => write!(f, "[{left}:{right}]"),
+        }
+    }
 }
 
 /// All aliases of a signal in a trace carry the same ID.
@@ -247,6 +297,34 @@ impl Trace {
             }
             parent.is_none()
         })
+    }
+
+    /// The scopes around `scope`, outermost first and joined with a dot. The
+    /// root scope is the empty path.
+    pub fn scope_path(&self, mut scope: Option<usize>) -> String {
+        let mut names = Vec::new();
+        while let Some(index) = scope {
+            let outer = &self.scopes[index];
+            names.push(outer.name.as_str());
+            scope = outer.parent;
+        }
+        names.reverse();
+        names.join(".")
+    }
+
+    /// The name under which a declaration is listed and found: its scope
+    /// path, its reference and its bit range, as in `top.sink.data[0:7]`.
+    /// The parts are joined as they are spelled in the file, not escaped.
+    pub fn display_path(&self, declaration: &Declaration) -> String {
+        let mut name = self.scope_path(declaration.scope);
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&declaration.reference);
+        if let Some(range) = declaration.range {
+            let _ = write!(name, "{range}");
+        }
+        name
     }
 
     pub(crate) fn add_signal(&mut self) -> SignalId {

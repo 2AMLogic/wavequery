@@ -2,7 +2,7 @@ mod common;
 
 use common::counter_trace;
 use std::io::{BufReader, Cursor};
-use wavequery::model::{BitRange, Logic, ScopeKind, TimeUnit, Timescale, Value};
+use wavequery::model::{BitRange, Logic, ScopeKind, TimeUnit, Timescale, Value, VarKind};
 use wavequery::{parse_vcd, vcd::ErrorKind};
 
 #[test]
@@ -101,6 +101,86 @@ fn ranges_match_declared_width_in_either_direction() {
             panic!("missing bus value");
         };
         assert_eq!(bits.width(), 2);
+    }
+}
+
+#[test]
+fn display_paths_carry_scope_reference_and_range() {
+    let input = b"$scope module a $end $scope module b.c $end $var wire 8 # bus [7:0] $end \
+        $var wire 1 ! bit [3] $end $upscope $end $var real 64 $ \\x[1].y $end \
+        $upscope $end $var wire 1 ? root $end $enddefinitions $end";
+    let trace = parse_vcd(input.as_slice()).unwrap();
+    let names: Vec<String> = trace
+        .declarations()
+        .iter()
+        .map(|declaration| trace.display_path(declaration))
+        .collect();
+    assert_eq!(
+        names,
+        ["a.b.c.bus[7:0]", "a.b.c.bit[3]", "a.\\x[1].y", "root"]
+    );
+    assert_eq!(trace.scope_path(None), "");
+    assert_eq!(trace.scope_path(Some(0)), "a");
+    assert_eq!(trace.scope_path(Some(1)), "a.b.c");
+
+    let trace = parse_vcd(counter_trace(1).as_bytes()).unwrap();
+    assert_eq!(
+        trace.display_path(&trace.declarations()[7]),
+        "top.sink.data[0:7]"
+    );
+    for (range, text) in [
+        (BitRange::Index(i64::MIN), "[-9223372036854775808]"),
+        (BitRange::Index(3), "[3]"),
+        (BitRange::Range(-4, 3), "[-4:3]"),
+        (BitRange::Range(0, 7), "[0:7]"),
+        (BitRange::Range(7, 0), "[7:0]"),
+    ] {
+        assert_eq!(range.to_string(), text);
+    }
+}
+
+#[test]
+fn kind_and_unit_names_are_what_the_reader_accepts() {
+    let kinds = [
+        (VarKind::Wire, "wire", false),
+        (VarKind::Reg, "reg", false),
+        (VarKind::Logic, "logic", false),
+        (VarKind::Integer, "integer", false),
+        (VarKind::Real, "real", true),
+        (VarKind::Parameter, "parameter", false),
+        (VarKind::Event, "event", false),
+        (VarKind::Time, "time", false),
+        (VarKind::Realtime, "realtime", true),
+        (VarKind::Supply0, "supply0", false),
+        (VarKind::Supply1, "supply1", false),
+        (VarKind::Tri, "tri", false),
+        (VarKind::Tri0, "tri0", false),
+        (VarKind::Tri1, "tri1", false),
+        (VarKind::Triand, "triand", false),
+        (VarKind::Trior, "trior", false),
+        (VarKind::Trireg, "trireg", false),
+        (VarKind::Wand, "wand", false),
+        (VarKind::Wor, "wor", false),
+    ];
+    for (kind, spelling, real) in kinds {
+        assert_eq!(kind.name(), spelling);
+        assert_eq!(kind.is_real(), real, "{spelling}");
+        let input = format!("$var {spelling} 64 ! x $end $enddefinitions $end");
+        let trace = parse_vcd(input.as_bytes()).unwrap();
+        assert_eq!(trace.declarations()[0].kind, kind, "{spelling}");
+    }
+    for (unit, spelling) in [
+        (TimeUnit::S, "s"),
+        (TimeUnit::Ms, "ms"),
+        (TimeUnit::Us, "us"),
+        (TimeUnit::Ns, "ns"),
+        (TimeUnit::Ps, "ps"),
+        (TimeUnit::Fs, "fs"),
+    ] {
+        assert_eq!(unit.name(), spelling);
+        let input = format!("$timescale 1 {spelling} $end $enddefinitions $end");
+        let trace = parse_vcd(input.as_bytes()).unwrap();
+        assert_eq!(trace.timescale, Some(Timescale { magnitude: 1, unit }));
     }
 }
 
