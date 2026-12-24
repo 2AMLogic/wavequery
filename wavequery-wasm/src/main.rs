@@ -4,13 +4,13 @@
 //! `===SETTLE_PCT===`, `===DATA===`, optional `===REF_DATA===`) and emits a
 //! bounded, deterministic JSON envelope to `stdout`.
 
-mod json;
 mod protocol;
 mod raw_query;
+mod response;
 mod vcd_query;
 
-use json::error_envelope;
 use protocol::{FormatHint, Request};
+use response::error_envelope;
 use std::io::{self, Read, Write};
 
 pub fn run_request(input: &[u8]) -> String {
@@ -217,7 +217,7 @@ Values:
         assert!(json.contains(r#""ok":true"#), "{json}");
         assert!(json.contains(r#""isComplex":true"#), "{json}");
         assert!(
-            json.contains(r#""stats":{"min":1,"max":1,"peakToPeak":0}"#),
+            json.contains(r#""stats":{"min":1.0,"max":1.0,"peakToPeak":0.0}"#),
             "{json}"
         );
         for keys in stats_keys(&json) {
@@ -276,6 +276,83 @@ $end
         ] {
             assert!(json.contains(expected), "missing {expected}\n{json}");
         }
+    }
+
+    #[test]
+    fn numbers_that_are_not_finite_are_null() {
+        let rawfile = |title: &str, vout: &str| {
+            format!(
+                "Title: {title}\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\nValues:\n0\t0.000000e+00\n\t{vout}\n1\t1.000000e-06\n\t{vout}\n"
+            )
+        };
+        let payload = format!(
+            "===FORMAT===\nspice_raw\n===THRESHOLD===\n0\n===DATA===\n{}\n===REF_DATA===\n{}",
+            rawfile("big", "1.000000e+308"),
+            rawfile("negative", "-1.000000e+308")
+        );
+        let json = run_request(payload.as_bytes());
+        assert!(
+            json.contains(r#""maxAbsError":null,"maxRelError":2.0"#),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn responses_list_their_members_in_a_fixed_order() {
+        let vcd = run_request(
+            b"===FORMAT===\nvcd\n===DATA===\n$scope module top $end\n$var wire 1 ! a $end\n$upscope $end\n$enddefinitions $end\n0!\n#5 1!\n",
+        );
+        assert_eq!(
+            outer_keys(&vcd).join(" "),
+            "ok format date version timescale endTime windowStart windowEnd maxEvents scopeCount declarationCount windowEvents tokenMetrics agentSummary scopes signals diff",
+            "{vcd}"
+        );
+
+        let tran = include_str!("../../wavequery/tests/fixtures/tran_ascii.raw");
+        let real = run_request(format!("===FORMAT===\nspice_raw\n===DATA===\n{tran}").as_bytes());
+        assert_eq!(
+            outer_keys(&real).join(" "),
+            "ok format isComplex plotIndex title date plotname numPoints scale windowStart windowEnd focusSignal maxEvents plots tokenMetrics agentSummary measurements signals diff",
+            "{real}"
+        );
+
+        let ac = include_str!("../../wavequery/tests/fixtures/ac_ascii.raw");
+        let complex = run_request(format!("===FORMAT===\nspice_raw\n===DATA===\n{ac}").as_bytes());
+        assert_eq!(
+            outer_keys(&complex).join(" "),
+            "ok format isComplex plotIndex title date plotname numPoints scale windowStart windowEnd focusSignal plots tokenMetrics agentSummary measurements signals diff",
+            "{complex}"
+        );
+    }
+
+    fn outer_keys(json: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut depth = 0usize;
+        let mut chars = json.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                '"' => {
+                    let mut text = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('\\') => {
+                                chars.next();
+                            }
+                            Some('"') => break,
+                            Some(c) => text.push(c),
+                            None => break,
+                        }
+                    }
+                    if depth == 1 && chars.peek() == Some(&':') {
+                        keys.push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        keys
     }
 
     fn stats_keys(json: &str) -> Vec<Vec<&str>> {

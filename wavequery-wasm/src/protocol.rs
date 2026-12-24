@@ -1,6 +1,6 @@
-//! Delimited stdin request protocol (`===KEY===\n...`) and pure-`std` base64
-//! decoder so `wavequery-wasm` stays 100% external-crate-free while accepting
-//! both UTF-8 text (VCD, ASCII SPICE `.raw`) and binary SPICE `.raw` files.
+//! Delimited stdin request protocol (`===KEY===\n...`) and a pure-`std` base64
+//! decoder, so binary SPICE `.raw` files travel as text next to UTF-8 payloads
+//! (VCD, ASCII SPICE `.raw`) without another dependency.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatHint {
