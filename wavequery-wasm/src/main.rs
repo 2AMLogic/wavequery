@@ -1,0 +1,239 @@
+//! `wavequery-wasm`: zero-dependency WASI preview1 JSON query runner over `wavequery`.
+//!
+//! Reads a delimited request from `stdin` (`===FORMAT===`, `===THRESHOLD===`,
+//! `===SETTLE_PCT===`, `===DATA===`, optional `===REF_DATA===`) and emits a
+//! bounded, deterministic JSON envelope to `stdout`.
+
+mod json;
+mod protocol;
+mod raw_query;
+mod vcd_query;
+
+use json::error_envelope;
+use protocol::{FormatHint, Request};
+use std::io::{self, Read, Write};
+
+pub fn run_request(input: &[u8]) -> String {
+    let req = match Request::parse(input) {
+        Ok(r) => r,
+        Err(msg) => return error_envelope(&msg),
+    };
+    match req.resolved_format() {
+        FormatHint::Vcd | FormatHint::Auto => vcd_query::execute_vcd(&req),
+        FormatHint::SpiceRaw => raw_query::execute_raw(&req),
+    }
+}
+
+fn main() {
+    let mut input = Vec::new();
+    if let Err(err) = io::stdin().read_to_end(&mut input) {
+        let _ = writeln!(io::stdout(), "{}", error_envelope(&err.to_string()));
+        return;
+    }
+    let output = run_request(&input);
+    let _ = io::stdout().write_all(output.as_bytes());
+    let _ = io::stdout().write_all(b"\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcd_query_extracts_bus_hex_and_narrow_glitch() {
+        let vcd = "\
+$timescale 100ps $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var reg 8 # rx_byte [7:0] $end
+$var wire 1 % fault_glitch $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0! bx # 0%
+$end
+#10 1! b10100101 #
+#20 0!
+#21 1%
+#23 0%
+#30 1! b00111100 #
+#40 0!
+";
+        let payload = format!("===FORMAT===\nvcd\n===DATA===\n{vcd}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        assert!(json.contains(r#""format":"vcd""#), "{json}");
+        assert!(json.contains(r#""hex":"0xA5""#), "{json}");
+        assert!(json.contains(r#""hex":"0x3C""#), "{json}");
+        assert!(json.contains(r#""durationTicks":2"#), "{json}");
+        assert!(json.contains(r#""polarity":"high""#), "{json}");
+    }
+
+    #[test]
+    fn spice_raw_query_computes_crossings_slew_and_settling() {
+        let mut raw = String::from(
+            "Title: rc step response\n\
+             Plotname: Transient Analysis\n\
+             Flags: real\n\
+             No. Variables: 2\n\
+             No. Points: 41\n\
+             Variables:\n\
+             \t0\ttime\ttime\n\
+             \t1\tv(out)\tvoltage\n\
+             Values:\n",
+        );
+        for i in 0..=40 {
+            let t = f64::from(i) * 0.2;
+            let v = 1.0 - (-t).exp();
+            raw.push_str(&format!("{i}\t{t:.6e}\n\t{v:.6e}\n"));
+        }
+        let payload = format!(
+            "===FORMAT===\nspice_raw\n===THRESHOLD===\n0.5\n===SETTLE_PCT===\n2.0\n===DATA===\n{raw}"
+        );
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        assert!(json.contains(r#""format":"spice_raw""#), "{json}");
+        assert!(json.contains(r#""focusSignal":"v(out)""#), "{json}");
+        assert!(json.contains(r#""risingCount":1"#), "{json}");
+        assert!(json.contains(r#""settledAt":"#), "{json}");
+        assert!(json.contains(r#""transitionTime":"#), "{json}");
+    }
+
+    #[test]
+    fn vcd_diff_query_reports_mismatches_and_respects_time_tolerance() {
+        let golden = "\
+$timescale 100ps $end
+$scope module top $end
+$var wire 1 ! valid $end
+$var wire 8 # data [7:0] $end
+$upscope $end
+$enddefinitions $end
+0! b00010000 #
+#10 1! b10100101 #
+#30 0!
+";
+        let revised = "\
+$timescale 100ps $end
+$scope module top $end
+$var wire 1 ! valid $end
+$var wire 8 # data [7:0] $end
+$upscope $end
+$enddefinitions $end
+0! b00010000 #
+#5 1!
+#7 0!
+#10 1! b10100100 #
+#30 0!
+";
+        let strict_req = format!(
+            "===FORMAT===\nvcd\n===DIFF_TIME_TOL_FS===\n0\n===DATA===\n{revised}\n===REF_DATA===\n{golden}"
+        );
+        let strict_json = run_request(strict_req.as_bytes());
+        assert!(strict_json.contains(r#""pass":false"#), "{strict_json}");
+        assert!(
+            strict_json.contains(r#""totalMismatches":2"#),
+            "{strict_json}"
+        );
+
+        // 250ps (250_000 fs) tolerance filters out the 200ps (#5..#7) glitch on `valid`.
+        let filtered_req = format!(
+            "===FORMAT===\nvcd\n===DIFF_TIME_TOL_FS===\n250000\n===DATA===\n{revised}\n===REF_DATA===\n{golden}"
+        );
+        let filtered_json = run_request(filtered_req.as_bytes());
+        assert!(
+            filtered_json.contains(r#""totalMismatches":1"#),
+            "{filtered_json}"
+        );
+    }
+
+    #[test]
+    fn binary_spice_raw_via_base64_parses_cleanly() {
+        let mut raw_bytes = Vec::from(
+            &b"Title: binary dc\nPlotname: DC transfer characteristic\nFlags: real\nNo. Variables: 2\nNo. Points: 3\nVariables:\n0 v(in) voltage\n1 v(out) voltage\nBinary:\n"[..],
+        );
+        for (vin, vout) in [(0.0f64, 0.0f64), (0.5, 0.48), (1.0, 0.96)] {
+            raw_bytes.extend_from_slice(&vin.to_le_bytes());
+            raw_bytes.extend_from_slice(&vout.to_le_bytes());
+        }
+        let b64 = encode_base64(&raw_bytes);
+        let req = format!("===FORMAT===\nauto\n===ENCODING===\nbase64\n===DATA===\n{b64}");
+        let json = run_request(req.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        assert!(json.contains(r#""format":"spice_raw""#), "{json}");
+        assert!(json.contains(r#""numPoints":3"#), "{json}");
+    }
+
+    #[test]
+    fn spice_raw_diff_query_detects_analog_drift() {
+        let golden = "\
+Title: golden ldo
+Plotname: Transient Analysis
+Flags: real
+No. Variables: 2
+No. Points: 3
+Variables:
+\t0\ttime\ttime
+\t1\tv(out)\tvoltage
+Values:
+0\t0.000000e+00
+\t1.800000e+00
+1\t1.000000e-06
+\t1.750000e+00
+2\t2.000000e-06
+\t1.800000e+00
+";
+        let revised = "\
+Title: revised ldo
+Plotname: Transient Analysis
+Flags: real
+No. Variables: 2
+No. Points: 3
+Variables:
+\t0\ttime\ttime
+\t1\tv(out)\tvoltage
+Values:
+0\t0.000000e+00
+\t1.800000e+00
+1\t1.000000e-06
+\t1.680000e+00
+2\t2.000000e-06
+\t1.800000e+00
+";
+        let req = format!(
+            "===FORMAT===\nspice_raw\n===SIGNAL===\nv(out)\n===DIFF_ABS_TOL===\n0.02\n===DIFF_REL_TOL===\n0.0\n===DATA===\n{revised}\n===REF_DATA===\n{golden}"
+        );
+        let json = run_request(req.as_bytes());
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        assert!(json.contains(r#""pass":false"#), "{json}");
+        assert!(json.contains(r#""totalMismatches":1"#), "{json}");
+        assert!(json.contains(r#""referenceSamples":"#), "{json}");
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(char::from(TABLE[usize::from(b0 >> 2)]));
+            out.push(char::from(
+                TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+            ));
+            if chunk.len() > 1 {
+                out.push(char::from(
+                    TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+                ));
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TABLE[usize::from(b2 & 0x3f)]));
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+}

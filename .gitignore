@@ -12,7 +12,11 @@ __pycache__/
 *.fst
 *.raw
 *.spef
+*.wasm
 !wavequery/tests/fixtures/*.raw
+
+# Demo site build output
+site/dist/
 
 # Environment
 .env
