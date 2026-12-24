@@ -1,4 +1,4 @@
-//! `wavequery-wasm`: zero-dependency WASI preview1 JSON query runner over `wavequery`.
+//! `wavequery-wasm`: WASI preview1 JSON query runner over `wavequery`.
 //!
 //! Reads a delimited request from `stdin` (`===FORMAT===`, `===THRESHOLD===`,
 //! `===SETTLE_PCT===`, `===DATA===`, optional `===REF_DATA===`) and emits a

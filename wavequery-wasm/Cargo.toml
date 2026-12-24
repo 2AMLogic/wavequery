@@ -1,6 +1,6 @@
 [package]
 name = "wavequery-wasm"
-description = "Zero-dependency WASI preview1 JSON query harness over wavequery for the browser workbench."
+description = "WASI preview1 JSON query harness over wavequery for the browser workbench."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

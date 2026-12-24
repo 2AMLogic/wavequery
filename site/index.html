@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>wavequery // Agent-First VCD &amp; SPICE Waveform Query Engine (2AM Logic)</title>
-  <meta name="description" content="Query IEEE 1364 VCD and ngspice SPICE .raw waveforms into bounded, deterministic JSON. Pure zero-dependency MIT Rust compiled to WebAssembly.">
+  <meta name="description" content="Query IEEE 1364 VCD and ngspice SPICE .raw waveforms into bounded, deterministic JSON. MIT-licensed Rust compiled to WebAssembly.">
   <meta property="og:title" content="wavequery // VCD &amp; SPICE Waveform Query Engine">
   <meta property="og:description" content="Interactive Rust-to-WebAssembly digital logic analyzer, analog SPICE measurement engine, and trace diff workbench by 2AM Logic.">
   <meta property="og:type" content="website">
@@ -34,11 +34,11 @@
         <p class="hero-eyebrow">wasm32-wasip1 // client-side waveform inspection</p>
         <h1>Query digital and analog waveforms as <span class="accent">bounded JSON</span>.</h1>
         <p class="hero-copy">
-          Hardware agents and automated CI benches cannot squint at a desktop waveform viewer, and dumping megabytes of raw VCD or SPICE text into context burns tokens while missing sub-nanosecond glitches. <code>wavequery</code> indexes IEEE 1364 VCD and ngspice <code>.raw</code> traces in MIT-licensed Rust with zero external crate dependencies, running live in your browser below.
+          Hardware agents and automated CI benches cannot squint at a desktop waveform viewer, and dumping megabytes of raw VCD or SPICE text into context burns tokens while missing sub-nanosecond glitches. <code>wavequery</code> indexes IEEE 1364 VCD and ngspice <code>.raw</code> traces in MIT-licensed Rust, running live in your browser below.
         </p>
       </div>
       <div class="hero-badges">
-        <span class="spec-chip"><strong>0</strong> external crates in Cargo.lock</span>
+        <span class="spec-chip"><strong>MIT</strong>-licensed Rust</span>
         <span class="spec-chip"><strong>IEEE 1364</strong> 4-state VCD + <strong>ngspice</strong> .raw</span>
         <span class="spec-chip"><strong>100% local</strong> WASI preview1 sandbox</span>
       </div>
@@ -270,12 +270,12 @@
         <div class="panel-header">
           <div class="panel-title">
             <span>RUST LIBRARY API</span>
-            <span class="panel-badge">ZERO EXTERNAL CRATES</span>
+            <span class="panel-badge">MIT RUST</span>
           </div>
         </div>
         <div class="ref-body">
           <p>
-            Embed deterministic waveform inspection directly in Rust test benches, simulator harnesses, or WASI workers without pulling a dependency tree:
+            Embed deterministic waveform inspection directly in Rust test benches, simulator harnesses, or WASI workers:
           </p>
           <pre class="code-block"><code><span class="code-kw">use</span> wavequery::{parse_vcd, analog::{Edge, Waveform}};
 <span class="code-kw">use</span> wavequery::diff::{diff_vcd, VcdDiffOptions};

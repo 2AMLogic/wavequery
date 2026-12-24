@@ -1,0 +1,1020 @@
+//! The six verbs: what each asks of a file and how the answer is shaped.
+
+use crate::args::{Bound, Verb};
+use crate::diagnostic::{Code, Diagnostic};
+use crate::json::{sample, Context, Coordinate, Number, Sample};
+use crate::source::{in_scope, kind_name, Data, Raw, Source, Vcd};
+use num_rational::BigRational;
+use serde::ser::SerializeStruct;
+use serde::Serialize;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+use std::fmt::Display;
+use wavequery::analog::{self, Edge, SettlingEntry, TimeBound, Waveform};
+use wavequery::model::{BitRange, Transition, Value};
+use wavequery::spice_raw::{Plot, Signal};
+
+pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
+    match verb {
+        Verb::Info { limit } => Ok(info(source, *limit)),
+        Verb::Signals {
+            scope,
+            filter,
+            limit,
+        } => signals(source, scope.as_deref(), filter.as_deref(), *limit),
+        Verb::Slice {
+            signals,
+            start,
+            end,
+            max_events,
+        } => slice(source, signals, start, end, *max_events),
+        Verb::Transitions {
+            signal,
+            start,
+            end,
+            max_events,
+        } => transitions(source, signal, *start, *end, *max_events),
+        Verb::Crossings {
+            signal,
+            threshold,
+            edge,
+            hysteresis,
+            start,
+            end,
+            limit,
+        } => crossings(
+            source,
+            &Crossing {
+                signal,
+                threshold: *threshold,
+                edge: *edge,
+                hysteresis: *hysteresis,
+                start: start.as_ref(),
+                end: end.as_ref(),
+                limit: *limit,
+            },
+        ),
+        Verb::Measure {
+            signal,
+            start,
+            end,
+            settling,
+        } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
+    }
+}
+
+/// The answer to a query: one JSON document.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Report<'a> {
+    InfoVcd(InfoVcd<'a>),
+    InfoRaw(InfoRaw<'a>),
+    SignalsVcd(SignalsVcd<'a>),
+    SignalsRaw(SignalsRaw<'a>),
+    Slice(Slice<'a>),
+    Transitions(Transitions<'a>),
+    Crossings(Crossings<'a>),
+    Measure(Measure<'a>),
+}
+
+#[derive(Serialize)]
+struct InfoVcd<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    date: Option<&'a str>,
+    version: Option<&'a str>,
+    /// The last timestamp in the file, in ticks.
+    end_time: u64,
+    scopes: usize,
+    /// The number of declarations, aliases included.
+    signals: usize,
+}
+
+#[derive(Serialize)]
+struct InfoRaw<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    limit: usize,
+    plots: Vec<PlotInfo<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct PlotInfo<'a> {
+    index: usize,
+    plotname: &'a str,
+    title: &'a str,
+    date: Option<&'a str>,
+    flags: &'a [String],
+    points: usize,
+    variables: usize,
+    /// The first variable, with the first and the last sample of it.
+    scale: ScaleBounds<'a>,
+}
+
+#[derive(Serialize)]
+struct ScaleBounds<'a> {
+    name: &'a str,
+    kind: &'a str,
+    start: Option<Sample<'a>>,
+    end: Option<Sample<'a>>,
+}
+
+#[derive(Serialize)]
+struct SignalsVcd<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    limit: usize,
+    signals: Vec<DeclarationOut<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct DeclarationOut<'a> {
+    /// The declaration's position in the file, which `#<n>` selects.
+    index: usize,
+    name: &'a str,
+    kind: &'static str,
+    width: usize,
+    /// The declared bit range, `{"left":..,"right":..}` or `{"index":..}`.
+    range: Option<BitRangeOut>,
+}
+
+#[derive(Clone, Copy)]
+enum BitRangeOut {
+    Index(i64),
+    Span(i64, i64),
+}
+
+impl From<BitRange> for BitRangeOut {
+    fn from(range: BitRange) -> Self {
+        match range {
+            BitRange::Index(index) => Self::Index(index),
+            BitRange::Range(left, right) => Self::Span(left, right),
+        }
+    }
+}
+
+impl Serialize for BitRangeOut {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Index(index) => {
+                let mut range = serializer.serialize_struct("Index", 1)?;
+                range.serialize_field("index", &index)?;
+                range.end()
+            }
+            Self::Span(left, right) => {
+                let mut range = serializer.serialize_struct("Span", 2)?;
+                range.serialize_field("left", &left)?;
+                range.serialize_field("right", &right)?;
+                range.end()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SignalsRaw<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    limit: usize,
+    signals: Vec<VariableOut<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct VariableOut<'a> {
+    index: usize,
+    name: &'a str,
+    kind: &'a str,
+}
+
+#[derive(Serialize)]
+struct Slice<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    /// The selected signals, each once, in the order given.
+    signals: Vec<SliceSignal>,
+    start: Coordinate,
+    end: Coordinate,
+    max_events: usize,
+    /// The value of each signal at `start`, in the order of `signals`.
+    initial: Vec<Initial<'a>>,
+    /// Ordered by coordinate, then by the order of `signals`.
+    events: Vec<Event<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SliceSignal {
+    index: usize,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct Initial<'a> {
+    index: usize,
+    signal: String,
+    /// `null` before the signal's first sample.
+    value: Option<Sample<'a>>,
+}
+
+#[derive(Serialize)]
+struct Event<'a> {
+    at: Coordinate,
+    index: usize,
+    signal: String,
+    value: Sample<'a>,
+}
+
+#[derive(Serialize)]
+struct Transitions<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    start: u64,
+    end: u64,
+    max_events: usize,
+    events: Vec<Change<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct Change<'a> {
+    at: u64,
+    value: Sample<'a>,
+}
+
+#[derive(Serialize)]
+struct Crossings<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    threshold: Number,
+    edge: &'static str,
+    hysteresis: Number,
+    /// The ends of the sampled range unless given; `null` when the signal
+    /// has no samples.
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
+    limit: usize,
+    /// Interpolated on the segment between two samples, in time order.
+    crossings: Vec<Coordinate>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct Measure<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    start: Coordinate,
+    end: Coordinate,
+    min: Number,
+    max: Number,
+    peak_to_peak: Number,
+    mean: Number,
+    rms: Number,
+    /// Present only when a target was given; `null` when the signal does
+    /// not settle within the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settling_time: Option<Option<Coordinate>>,
+}
+
+fn info<'a>(source: &'a Source, limit: usize) -> Report<'a> {
+    match &source.data {
+        Data::Vcd(vcd) => Report::InfoVcd(InfoVcd {
+            context: source.context(),
+            date: vcd.trace.date.as_deref(),
+            version: vcd.trace.version.as_deref(),
+            end_time: vcd.trace.end_time,
+            scopes: vcd.trace.scopes().len(),
+            signals: vcd.names.len(),
+        }),
+        Data::Raw(raw) => {
+            let plots = raw.file.plots();
+            let shown = plots.len().min(limit);
+            Report::InfoRaw(InfoRaw {
+                context: source.context(),
+                limit,
+                plots: plots[..shown]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, plot)| plot_info(index, plot))
+                    .collect(),
+                truncated: plots.len() > shown,
+            })
+        }
+    }
+}
+
+fn plot_info<'a>(index: usize, plot: &'a Plot) -> PlotInfo<'a> {
+    let scale = plot.scale();
+    let first = plot.variables().first();
+    let last = plot.num_points().checked_sub(1);
+    PlotInfo {
+        index,
+        plotname: plot.plotname(),
+        title: plot.title(),
+        date: plot.date(),
+        flags: plot.flags(),
+        points: plot.num_points(),
+        variables: plot.variables().len(),
+        scale: ScaleBounds {
+            name: first.map_or("", |variable| variable.name()),
+            kind: first.map_or("", |variable| variable.kind()),
+            start: sample(scale, 0),
+            end: last.and_then(|last| sample(scale, last)),
+        },
+    }
+}
+
+fn signals<'a>(
+    source: &'a Source,
+    scope: Option<&str>,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<Report<'a>, Diagnostic> {
+    let matching = |name: &str| filter.is_none_or(|text| name.contains(text));
+    Ok(match &source.data {
+        Data::Vcd(vcd) => {
+            let mut signals: Vec<DeclarationOut> = vcd
+                .names
+                .iter()
+                .zip(vcd.trace.declarations())
+                .enumerate()
+                .filter(|(_, (name, declaration))| {
+                    scope.is_none_or(|prefix| in_scope(&vcd.trace, declaration, prefix))
+                        && matching(name)
+                })
+                .map(|(index, (name, declaration))| DeclarationOut {
+                    index,
+                    name,
+                    kind: kind_name(declaration.kind),
+                    width: declaration.width,
+                    range: declaration.range.map(BitRangeOut::from),
+                })
+                .take(limit.saturating_add(1))
+                .collect();
+            let truncated = signals.len() > limit;
+            signals.truncate(limit);
+            Report::SignalsVcd(SignalsVcd {
+                context: source.context(),
+                limit,
+                signals,
+                truncated,
+            })
+        }
+        Data::Raw(raw) => {
+            if scope.is_some() {
+                return Err(Code::Unsupported.with(format!(
+                    "`--scope` names a VCD scope; `{}` holds a SPICE rawfile",
+                    source.file
+                )));
+            }
+            let mut signals: Vec<VariableOut> = raw
+                .plot()
+                .variables()
+                .iter()
+                .enumerate()
+                .filter(|(_, variable)| matching(variable.name()))
+                .map(|(index, variable)| VariableOut {
+                    index,
+                    name: variable.name(),
+                    kind: variable.kind(),
+                })
+                .take(limit.saturating_add(1))
+                .collect();
+            let truncated = signals.len() > limit;
+            signals.truncate(limit);
+            Report::SignalsRaw(SignalsRaw {
+                context: source.context(),
+                limit,
+                signals,
+                truncated,
+            })
+        }
+    })
+}
+
+fn slice<'a>(
+    source: &'a Source,
+    names: &[String],
+    start: &Bound,
+    end: &Bound,
+    max_events: usize,
+) -> Result<Report<'a>, Diagnostic> {
+    let slice = match &source.data {
+        Data::Vcd(vcd) => vcd_slice(
+            source,
+            vcd,
+            names,
+            start.tick("start")?,
+            end.tick("end")?,
+            max_events,
+        )?,
+        Data::Raw(raw) => raw_slice(source, raw, names, start.real, end.real, max_events)?,
+    };
+    Ok(Report::Slice(slice))
+}
+
+/// Every named signal once. Aliases of one signal share its timeline, so the
+/// first name that selects it stands for all of them.
+fn select_unique<T>(
+    names: &[String],
+    select: impl Fn(&str) -> Result<T, Diagnostic>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<Vec<T>, Diagnostic> {
+    let mut selected = Vec::new();
+    for name in names {
+        let found = select(name)?;
+        if !selected.iter().any(|earlier| same(earlier, &found)) {
+            selected.push(found);
+        }
+    }
+    Ok(selected)
+}
+
+/// A window that ends where it starts or later. Both ends are included.
+fn window<T: PartialOrd + Display + Copy>(start: T, end: T) -> Result<(T, T), Diagnostic> {
+    (start <= end).then_some((start, end)).ok_or_else(|| {
+        Code::InvalidWindow.with(format!("`--start` {start} is after `--end` {end}"))
+    })
+}
+
+fn vcd_slice<'a>(
+    source: &'a Source,
+    vcd: &'a Vcd,
+    names: &[String],
+    start: u64,
+    end: u64,
+    max_events: usize,
+) -> Result<Slice<'a>, Diagnostic> {
+    let (start, end) = window(start, end)?;
+    let selected = select_unique(
+        names,
+        |name| vcd.select(&source.file, name),
+        |a, b| a.signal == b.signal,
+    )?;
+    let trace = &vcd.trace;
+    let initial = selected
+        .iter()
+        .map(|selection| Initial {
+            index: selection.index,
+            signal: selection.name.clone(),
+            value: trace.value_at(selection.signal, start).map(Sample::Logic),
+        })
+        .collect();
+    let timelines: Vec<&[Transition]> = selected
+        .iter()
+        .map(|selection| trace.transitions(selection.signal).unwrap_or(&[]))
+        .collect();
+    let mut pending = BinaryHeap::new();
+    for (order, changes) in timelines.iter().enumerate() {
+        let index = changes.partition_point(|change| change.time < start);
+        if let Some(change) = changes.get(index).filter(|change| change.time <= end) {
+            pending.push(Reverse((change.time, order, index)));
+        }
+    }
+    let mut events = Vec::new();
+    let mut truncated = false;
+    while let Some(Reverse((at, order, index))) = pending.pop() {
+        if events.len() == max_events {
+            truncated = true;
+            break;
+        }
+        let changes = timelines[order];
+        events.push(Event {
+            at: Coordinate::Tick(at),
+            index: selected[order].index,
+            signal: selected[order].name.clone(),
+            value: Sample::Logic(&changes[index].value),
+        });
+        if let Some(next) = changes.get(index + 1).filter(|change| change.time <= end) {
+            pending.push(Reverse((next.time, order, index + 1)));
+        }
+    }
+    Ok(Slice {
+        context: source.context(),
+        signals: selected
+            .into_iter()
+            .map(|selection| SliceSignal {
+                index: selection.index,
+                name: selection.name,
+            })
+            .collect(),
+        start: Coordinate::Tick(start),
+        end: Coordinate::Tick(end),
+        max_events,
+        initial,
+        events,
+        truncated,
+    })
+}
+
+fn raw_slice<'a>(
+    source: &'a Source,
+    raw: &'a Raw,
+    names: &[String],
+    start: f64,
+    end: f64,
+    max_events: usize,
+) -> Result<Slice<'a>, Diagnostic> {
+    let (start, end) = window(start, end)?;
+    let selected = select_unique(
+        names,
+        |name| raw.select(&source.file, name),
+        |a, b| a.index == b.index,
+    )?;
+    let plot = raw.plot();
+    let scale = plot.scale();
+    let mut initial_point = None;
+    let mut in_window = Vec::new();
+    for point in 0..plot.num_points() {
+        let Some(value) = sample(scale, point) else {
+            continue;
+        };
+        let x = value.re();
+        // Keep the first exact sample, or the last sample at the closest
+        // lower coordinate. File order alone says nothing about the axis.
+        if x <= start && initial_point.is_none_or(|(_, best)| x > best || (x == best && x < start))
+        {
+            initial_point = Some((point, x));
+        }
+        if (start..=end).contains(&x) {
+            in_window.push((x, point, value));
+        }
+    }
+    // In-window coordinates are finite. Stable sorting retains file order
+    // for repeated coordinates, including signed zeros.
+    in_window.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite coordinates"));
+    let selected_samples: Vec<_> = selected
+        .iter()
+        .map(|selection| plot.signal_at(selection.index))
+        .collect();
+    let initial = selected
+        .iter()
+        .zip(&selected_samples)
+        .map(|(selection, signal)| Initial {
+            index: selection.index,
+            signal: selection.name.clone(),
+            value: initial_point.and_then(|(point, _)| sample((*signal)?, point)),
+        })
+        .collect();
+    let mut events = Vec::new();
+    let mut truncated = false;
+    'coordinates: for group in in_window.chunk_by(|a, b| a.0 == b.0) {
+        for (selection, &signal) in selected.iter().zip(&selected_samples) {
+            let Some(signal) = signal else {
+                continue;
+            };
+            for &(_, point, coordinate) in group {
+                let (Some(at), Some(value)) = (coordinate.coordinate(), sample(signal, point))
+                else {
+                    continue;
+                };
+                if events.len() == max_events {
+                    truncated = true;
+                    break 'coordinates;
+                }
+                events.push(Event {
+                    at,
+                    index: selection.index,
+                    signal: selection.name.clone(),
+                    value,
+                });
+            }
+        }
+    }
+    Ok(Slice {
+        context: source.context(),
+        signals: selected
+            .into_iter()
+            .map(|selection| SliceSignal {
+                index: selection.index,
+                name: selection.name,
+            })
+            .collect(),
+        start: Coordinate::Real(start),
+        end: Coordinate::Real(end),
+        max_events,
+        initial,
+        events,
+        truncated,
+    })
+}
+
+fn transitions<'a>(
+    source: &'a Source,
+    name: &str,
+    start: Option<u64>,
+    end: Option<u64>,
+    max_events: usize,
+) -> Result<Report<'a>, Diagnostic> {
+    let vcd = source.vcd("transitions")?;
+    let selection = vcd.select(&source.file, name)?;
+    let (start, end) = window(start.unwrap_or(0), end.unwrap_or(vcd.trace.end_time))?;
+    let changes = vcd.trace.transitions(selection.signal).unwrap_or(&[]);
+    let first = changes.partition_point(|change| change.time < start);
+    let mut events: Vec<Change> = changes[first..]
+        .iter()
+        .filter(|change| change.time <= end)
+        .take(max_events.saturating_add(1))
+        .map(|change| Change {
+            at: change.time,
+            value: Sample::Logic(&change.value),
+        })
+        .collect();
+    let truncated = events.len() > max_events;
+    events.truncate(max_events);
+    Ok(Report::Transitions(Transitions {
+        context: source.context(),
+        signal: selection.name,
+        start,
+        end,
+        max_events,
+        events,
+        truncated,
+    }))
+}
+
+/// What `crossings` searches for: the signal, the level and its band.
+struct Crossing<'a> {
+    signal: &'a str,
+    threshold: f64,
+    edge: Edge,
+    hysteresis: f64,
+    start: Option<&'a Bound>,
+    end: Option<&'a Bound>,
+    limit: usize,
+}
+
+fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'a>, Diagnostic> {
+    let Crossing {
+        signal: name,
+        threshold,
+        edge,
+        hysteresis,
+        start,
+        end,
+        limit,
+    } = *crossing;
+    let (signal, wave) = waveform(source, "crossings", name)?;
+    let (time, value) = wave.parts();
+    let waveform =
+        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    let start = lower
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.first().copied());
+    let end = upper
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.last().copied());
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
+    let mut search = waveform
+        .crossings(threshold)
+        .edge(edge)
+        .hysteresis(hysteresis)
+        .iter()
+        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let mut crossings = Vec::new();
+    let mut truncated = false;
+    while let Some(hit) = search.next_crossing() {
+        let inside = lower.as_ref().is_none_or(|b| !b.compare_event(hit).is_lt())
+            && upper.as_ref().is_none_or(|b| !b.compare_event(hit).is_gt());
+        if inside {
+            if crossings.len() == limit {
+                truncated = true;
+                break;
+            }
+            crossings.push(event_coordinate(
+                vcd,
+                hit,
+                "crossing",
+                [lower.as_ref(), upper.as_ref()],
+            )?);
+        }
+    }
+    Ok(Report::Crossings(Crossings {
+        context: source.context(),
+        signal,
+        threshold: Number(threshold),
+        edge: edge_name(edge),
+        hysteresis: Number(hysteresis),
+        start: start.map(|t| reported_bound(vcd, t, lower.as_ref())),
+        end: end.map(|t| reported_bound(vcd, t, upper.as_ref())),
+        limit,
+        crossings,
+        truncated,
+    }))
+}
+
+fn measure<'a>(
+    source: &'a Source,
+    name: &str,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+    settling: Option<(f64, f64)>,
+) -> Result<Report<'a>, Diagnostic> {
+    let (signal, wave) = waveform(source, "measure", name)?;
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    let (time, value) = wave.parts();
+    let start = lower.as_ref().map(|b| b.real);
+    let end = upper.as_ref().map(|b| b.real);
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
+    let waveform =
+        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
+        return Err(Code::InvalidWindow.with(format!(
+            "`{signal}` of `{}` holds no samples to measure",
+            source.file
+        )));
+    };
+    let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
+    for bound in [lower.as_ref(), upper.as_ref()].into_iter().flatten() {
+        bound.check_measurement(&waveform)?;
+    }
+    let from = measurement_bound(start, lower.as_ref());
+    let to = measurement_bound(end, upper.as_ref());
+    let stats = waveform
+        .stats_in(from, to)
+        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let reported_start = reported_bound(vcd, start, lower.as_ref());
+    let reported_end = reported_bound(vcd, end, upper.as_ref());
+    let settling_time = match settling {
+        Some((target, tolerance)) => Some(
+            waveform
+                .settling_entry_in(from, to, target, tolerance)
+                .map_err(|error| analog_failure(&signal, &source.file, error))?
+                .map(|entry| match entry {
+                    SettlingEntry::WindowStart => Ok(reported_start),
+                    SettlingEntry::BandEntry(event) => event_coordinate(
+                        vcd,
+                        event,
+                        "settling time",
+                        [lower.as_ref(), upper.as_ref()],
+                    ),
+                })
+                .transpose()?,
+        ),
+        None => None,
+    };
+    Ok(Report::Measure(Measure {
+        context: source.context(),
+        signal,
+        start: reported_start,
+        end: reported_end,
+        min: Number(stats.min),
+        max: Number(stats.max),
+        peak_to_peak: Number(stats.peak_to_peak),
+        mean: Number(stats.mean),
+        rms: Number(stats.rms),
+        settling_time,
+    }))
+}
+
+// At 2^52 ticks adjacent f64 values first become a whole tick apart.
+const UNIT_TICK_SPACING: f64 = (1u64 << 52) as f64;
+
+/// An exactly representable large VCD tick still needs integer serialization:
+/// the shortest round-trip decimal for an f64 can spell a different integer.
+fn analog_coordinate(vcd: bool, at: f64) -> Coordinate {
+    if vcd && (UNIT_TICK_SPACING..u64::MAX as f64).contains(&at) {
+        Coordinate::Tick(at as u64)
+    } else {
+        Coordinate::Real(at)
+    }
+}
+
+fn reported_bound(vcd: bool, at: f64, bound: Option<&AnalogBound>) -> Coordinate {
+    match bound.and_then(|b| b.output_places) {
+        Some(places) => Coordinate::Decimal { at, places },
+        None => analog_coordinate(vcd, at),
+    }
+}
+
+fn event_coordinate(
+    vcd: bool,
+    event: analog::EventTime,
+    name: &str,
+    bounds: [Option<&AnalogBound>; 2],
+) -> Result<Coordinate, Diagnostic> {
+    let at = event.time();
+    if !vcd {
+        return Ok(Coordinate::Real(at));
+    }
+    let exact = event.compare_time(at).is_eq();
+    if at >= UNIT_TICK_SPACING && !exact {
+        return Err(Code::CoordinatePrecision.with(format!(
+            "interpolated {name} near tick {at} cannot be represented exactly"
+        )));
+    }
+    if !exact {
+        // Membership was checked on the exact segment. If the event rounds
+        // to a decimal bound, use that spelling so the reported coordinate
+        // stays in the reported window.
+        for bound in bounds.into_iter().flatten() {
+            if bound.real == at {
+                return Ok(reported_bound(vcd, at, Some(bound)));
+            }
+        }
+    }
+    if at.fract() != 0.0 && exact {
+        // A reduced binary fraction with denominator 2^k needs k decimal
+        // places to spell its exact value, independent of its integer part.
+        let binary = BigRational::from_float(at).expect("finite event time");
+        let places = (binary.denom().bits() - 1) as usize;
+        return Ok(Coordinate::Decimal { at, places });
+    }
+    Ok(analog_coordinate(vcd, at))
+}
+
+/// A native coordinate and, when binary conversion rounded it, the requested
+/// VCD decimal. RAW coordinates already use the same representation as the scale.
+struct AnalogBound {
+    real: f64,
+    decimal: Option<BigRational>,
+    output_places: Option<usize>,
+}
+
+impl AnalogBound {
+    fn new(bound: &Bound, flag: &str, vcd: bool) -> Result<Self, Diagnostic> {
+        let real = bound.real;
+        let decimal = if vcd {
+            let requested = bound.analog_tick(flag)?;
+            let binary = BigRational::from_float(real).expect("finite bound");
+            (requested != binary).then_some(requested)
+        } else {
+            None
+        };
+        Ok(Self {
+            real,
+            decimal,
+            output_places: if vcd { bound.output_places() } else { None },
+        })
+    }
+
+    fn compare_event(&self, event: analog::EventTime) -> Ordering {
+        match &self.decimal {
+            Some(exact) => event.compare_rational_time(exact),
+            None => event.compare_time(self.real),
+        }
+    }
+
+    /// An absolute coordinate can round-trip in decimal yet move partway
+    /// across the segment. Keep the precision diagnostic when the echoed
+    /// coordinate, read as a float, would select a different signal value.
+    fn check_measurement(&self, waveform: &Waveform<'_>) -> Result<(), Diagnostic> {
+        if let Some(requested) = &self.decimal {
+            if waveform.value_at_rational(requested) != waveform.value_at(self.real) {
+                return Err(Code::CoordinatePrecision.with(format!(
+                    "rounding window bound {} changes its interpolated value",
+                    self.real
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn measurement_bound(real: f64, bound: Option<&AnalogBound>) -> TimeBound<'_> {
+    bound
+        .and_then(|b| b.decimal.as_ref())
+        .map_or(TimeBound::Binary(real), TimeBound::Exact)
+}
+
+fn analog_bounds(
+    source: &Source,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+) -> Result<(Option<AnalogBound>, Option<AnalogBound>), Diagnostic> {
+    let vcd = matches!(source.data, Data::Vcd(_));
+    if vcd {
+        if let (Some(start), Some(end)) = (start, end) {
+            if let (Some(a), Some(b)) = (start.exact_tick(), end.exact_tick()) {
+                window(a, b)?;
+            }
+            if start.collapses_with(end) {
+                return Err(Code::CoordinatePrecision
+                    .with("distinct VCD window bounds round to the same analog coordinate"));
+            }
+        }
+    }
+    Ok((
+        start
+            .map(|b| AnalogBound::new(b, "start", vcd))
+            .transpose()?,
+        end.map(|b| AnalogBound::new(b, "end", vcd)).transpose()?,
+    ))
+}
+
+/// The samples of a real signal against its axis: a VCD real variable at the
+/// ticks of its transitions, a rawfile variable against the plot's scale.
+enum Wave<'a> {
+    Borrowed(&'a [f64], &'a [f64]),
+    Owned(Vec<f64>, Vec<f64>),
+}
+
+impl Wave<'_> {
+    fn parts(&self) -> (&[f64], &[f64]) {
+        match self {
+            Self::Borrowed(time, value) => (time, value),
+            Self::Owned(time, value) => (time, value),
+        }
+    }
+}
+
+fn waveform<'a>(
+    source: &'a Source,
+    verb: &str,
+    name: &str,
+) -> Result<(String, Wave<'a>), Diagnostic> {
+    match &source.data {
+        Data::Vcd(vcd) => {
+            let selection = vcd.select(&source.file, name)?;
+            if !selection.real {
+                return Err(Code::NotARealSignal.with(format!(
+                    "`{}` of `{}` is a {}; `{verb}` needs a real signal",
+                    selection.name,
+                    source.file,
+                    kind_name(selection.kind)
+                )));
+            }
+            let mut time = Vec::new();
+            let mut value = Vec::new();
+            for (index, change) in vcd
+                .trace
+                .transitions(selection.signal)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                match change.value {
+                    Value::Real(real) => {
+                        let tick = change.time as f64;
+                        if tick as u128 != u128::from(change.time) {
+                            return Err(Code::CoordinatePrecision.with(format!(
+                                "`{}` of `{}`: sample {index} at tick {} cannot be represented exactly for `{verb}`",
+                                selection.name, source.file, change.time
+                            )));
+                        }
+                        time.push(tick);
+                        value.push(real);
+                    }
+                    _ => {
+                        return Err(Code::InvalidWaveform.with(format!(
+                            "`{}` of `{}`: sample {index} is not a real number",
+                            selection.name, source.file
+                        )));
+                    }
+                }
+            }
+            Ok((selection.name, Wave::Owned(time, value)))
+        }
+        Data::Raw(raw) => {
+            let selection = raw.select(&source.file, name)?;
+            let real = match (raw.plot().scale(), raw.plot().signal_at(selection.index)) {
+                (Signal::Real(scale), Some(Signal::Real(values))) => {
+                    Some(Wave::Borrowed(scale, values))
+                }
+                _ => None,
+            };
+            match real {
+                Some(wave) => Ok((selection.name, wave)),
+                None => Err(Code::ComplexSignal.with(format!(
+                    "`{}` of `{}` plot {} is complex; `{verb}` needs a real signal",
+                    selection.name, source.file, raw.index
+                ))),
+            }
+        }
+    }
+}
+
+fn analog_failure(signal: &str, file: &str, error: analog::Error) -> Diagnostic {
+    let at = format!("`{signal}` of `{file}`: {error}");
+    match error {
+        analog::Error::Window { .. } => Code::InvalidWindow.with(at),
+        analog::Error::NonFiniteSample(_)
+        | analog::Error::NonIncreasingTime(_)
+        | analog::Error::LengthMismatch { .. } => Code::InvalidWaveform.with(at),
+        analog::Error::NegativeWidth(_) | analog::Error::NonFiniteLevel(_) => {
+            Code::InvalidMeasurement.with(at)
+        }
+    }
+}
+
+fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Rising => "rising",
+        Edge::Falling => "falling",
+        Edge::Either => "either",
+    }
+}

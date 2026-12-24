@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build wavequery-wasm (wasm32-wasip1, zero external crates) and stage site/dist/.
+# Build wavequery-wasm (wasm32-wasip1) and stage site/dist/.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
