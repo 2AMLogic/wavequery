@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #67**: refactor: write non-finite numbers with one library Number type
+- **PR #60**: wasm: replace hand-written merge_crossings with a stable sort
+- **PR #63**: wq: add the diff verb
+- **Issue #64** (closed): Write non-finite numbers with one library type instead of separate copies in assert and wq
+- **Issue #56** (closed): Replace the hand-written merge_crossings in the WASM harness with a stable sort
+- **Issue #46** (closed): Add a wq diff verb that compares two VCD files or two rawfiles within tolerances
 - **PR #61**: wasm: remove the request paths the workbench never sends
 - **PR #59**: wasm: build TransitionOut from ValueOut instead of repeating its variants
 - **PR #55**: analog: use analog::Edge in assertion manifests and delete assert::Edge
