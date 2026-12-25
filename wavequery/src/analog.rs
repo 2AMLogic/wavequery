@@ -713,6 +713,12 @@ impl CrossingsIter<'_> {
     /// Advances the same search as `next`, retaining the crossing's segment
     /// for comparisons with window boundaries.
     pub fn next_crossing(&mut self) -> Option<EventTime> {
+        self.next_edge().map(|(_, event)| event)
+    }
+
+    /// Like [`Self::next_crossing`], with the direction of the crossing:
+    /// [`Edge::Rising`] or [`Edge::Falling`], never [`Edge::Either`].
+    pub fn next_edge(&mut self) -> Option<(Edge, EventTime)> {
         let (time, value) = (self.waveform.time, self.waveform.value);
         while let Some(&t1) = time.get(self.next + 1) {
             let i = self.next;
@@ -730,12 +736,15 @@ impl CrossingsIter<'_> {
             if !hit {
                 continue;
             }
-            if rising {
+            let direction = if rising {
                 self.below = false;
+                Edge::Rising
             } else {
                 self.above = false;
-            }
-            return Some(EventTime::interpolate(t0, t1, v0, v1, self.threshold));
+                Edge::Falling
+            };
+            let event = EventTime::interpolate(t0, t1, v0, v1, self.threshold);
+            return Some((direction, event));
         }
         None
     }

@@ -2624,3 +2624,355 @@ fn point_measurement_agrees_with_the_crossing_at_the_same_coordinate() {
         assert_eq!(page["crossings"], json!([1.0]));
     }
 }
+
+/// A one-bit clock `top.clk` that starts low and takes each `(tick, value)`.
+fn clock_vcd(timescale: &str, changes: &[(u64, &str)], end: u64) -> Scratch {
+    let mut text = format!(
+        "{timescale} $scope module top $end $var wire 1 ! clk $end $upscope $end \
+         $enddefinitions $end #0 0!\n"
+    );
+    for (tick, value) in changes {
+        text.push_str(&format!("#{tick} {value}!\n"));
+    }
+    text.push_str(&format!("#{end}\n"));
+    Scratch::write("clock.vcd", text)
+}
+
+/// The changes of a clock whose rising edges are `periods` apart, the first
+/// at tick 5, each high for `high` ticks.
+fn pulses(periods: &[u64], high: u64) -> Vec<(u64, &'static str)> {
+    let mut changes = Vec::new();
+    let mut rise = 5;
+    for period in periods.iter().copied().chain([high + 1]) {
+        changes.push((rise, "1"));
+        changes.push((rise + high, "0"));
+        rise += period;
+    }
+    changes
+}
+
+fn period_of(file: &Scratch, extra: &[&str]) -> Value {
+    ok(&with(
+        &["period", &file.arg(), "--signal", "top.clk"],
+        extra,
+    ))
+    .1
+}
+
+fn spread(value: f64) -> Value {
+    json!({"min": value, "max": value, "mean": value})
+}
+
+#[test]
+fn period_reports_an_ideal_clock_exactly_in_a_fixed_field_order() {
+    let file = clock_vcd("$timescale 1 ns $end", &pulses(&[10; 4], 3), 60);
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":1,"unit":"ns"}},"#,
+            r#""signal":"top.clk","threshold":null,"hysteresis":null,"edge":"rising","#,
+            r#""start":0,"end":60,"periods":4,"unpaired_periods":0,"unknown_intervals":0,"#,
+            r#""period":{{"min":10.0,"max":10.0,"mean":10.0}},"#,
+            r#""high_time":{{"min":3.0,"max":3.0,"mean":3.0}},"#,
+            r#""low_time":{{"min":7.0,"max":7.0,"mean":7.0}},"#,
+            r#""frequency_hz":100000000.0,"duty_cycle":0.3,"#,
+            r#""period_population_stddev":0.0,"max_adjacent_period_change":0.0,"#,
+            r#""shortest_period_start":5,"longest_period_start":5}}"#
+        ),
+        file.arg()
+    ) + "\n";
+    let args = ["period", &file.arg(), "--signal", "top.clk"];
+    assert_eq!(ok(&args).0, expected);
+
+    let falling = period_of(&file, &["--edge", "falling"]);
+    assert_eq!(falling["periods"], 4);
+    assert_eq!(falling["high_time"], spread(3.0));
+    assert_eq!(falling["low_time"], spread(7.0));
+    assert_eq!(falling["duty_cycle"], 0.3);
+    assert_eq!(falling["shortest_period_start"], 8);
+}
+
+#[test]
+fn period_finds_the_one_longer_period() {
+    let file = clock_vcd(
+        "$timescale 1 ns $end",
+        &pulses(&[10, 10, 15, 10, 10], 3),
+        70,
+    );
+    let found = period_of(&file, &[]);
+    assert_eq!(found["periods"], 5);
+    assert_eq!(
+        found["period"],
+        json!({"min": 10.0, "max": 15.0, "mean": 11.0})
+    );
+    assert_eq!(found["longest_period_start"], 25);
+    assert_eq!(found["shortest_period_start"], 5);
+    // Deviations of -1, -1, 4, -1 and -1 from the mean.
+    assert_eq!(found["period_population_stddev"], 2.0);
+    assert_eq!(found["max_adjacent_period_change"], 5.0);
+    close(&found["duty_cycle"], 15.0 / 55.0);
+    close(&found["frequency_hz"], 1e9 / 11.0);
+}
+
+#[test]
+fn period_counts_only_complete_periods_of_the_window() {
+    let file = clock_vcd("$timescale 1 ns $end", &pulses(&[10; 4], 3), 60);
+    // Cuts the periods that start at ticks 5 and 35.
+    let found = period_of(&file, &["--start", "6", "--end", "44"]);
+    assert_eq!((&found["start"], &found["end"]), (&json!(6), &json!(44)));
+    assert_eq!(found["periods"], 2);
+    assert_eq!(found["shortest_period_start"], 15);
+    assert_eq!(found["period"], spread(10.0));
+    // Both ends are included.
+    assert_eq!(
+        period_of(&file, &["--start", "5", "--end", "45"])["periods"],
+        4
+    );
+}
+
+#[test]
+fn period_reports_nothing_without_two_delimiting_edges() {
+    // One rising and two falling edges.
+    let file = clock_vcd(
+        "$timescale 1 ns $end",
+        &[(1, "x"), (2, "1"), (3, "0"), (4, "1"), (5, "0")],
+        9,
+    );
+    let found = period_of(&file, &["--start", "3"]);
+    assert_eq!(found["periods"], 0);
+    for field in [
+        "period",
+        "high_time",
+        "low_time",
+        "frequency_hz",
+        "duty_cycle",
+        "period_population_stddev",
+        "max_adjacent_period_change",
+        "shortest_period_start",
+        "longest_period_start",
+    ] {
+        assert_eq!(found[field], Value::Null, "{field}");
+    }
+    // One complete period has no adjacent one.
+    let file = clock_vcd("$timescale 1 ns $end", &pulses(&[10], 3), 30);
+    let found = period_of(&file, &[]);
+    assert_eq!(found["periods"], 1);
+    assert_eq!(found["period_population_stddev"], 0.0);
+    assert_eq!(found["max_adjacent_period_change"], Value::Null);
+}
+
+#[test]
+fn period_breaks_at_unknown_values() {
+    let mut changes = pulses(&[10; 5], 3);
+    // In the low phases of the periods starting at ticks 25 and 45.
+    changes.extend([(30, "x"), (31, "z"), (32, "0"), (50, "z"), (51, "0")]);
+    changes.sort_by_key(|change| change.0);
+    let file = clock_vcd("$timescale 1 ns $end", &changes, 70);
+    let found = period_of(&file, &[]);
+    assert_eq!(found["periods"], 3);
+    assert_eq!(found["unknown_intervals"], 2);
+    assert_eq!(found["period"], spread(10.0));
+    // The periods at 5 and 15 are adjacent; the one at 35 stands alone.
+    assert_eq!(found["max_adjacent_period_change"], 0.0);
+    assert_eq!(
+        period_of(&file, &["--start", "33", "--end", "49"])["unknown_intervals"],
+        0
+    );
+    assert_eq!(period_of(&file, &["--start", "31"])["unknown_intervals"], 2);
+
+    // `0` to `x` to `1` is no edge, and nothing spans it.
+    let file = clock_vcd(
+        "$timescale 1 ns $end",
+        &[(5, "1"), (8, "0"), (10, "x"), (15, "1"), (18, "0")],
+        20,
+    );
+    let found = period_of(&file, &[]);
+    assert_eq!(found["periods"], 0);
+    assert_eq!(found["unknown_intervals"], 1);
+}
+
+#[test]
+fn period_takes_the_final_value_of_each_tick() {
+    let file = clock_vcd(
+        "$timescale 1 ns $end",
+        &[
+            (5, "1"),
+            (8, "0"),
+            (10, "1"),
+            (10, "0"),
+            (15, "x"),
+            (15, "1"),
+            (18, "0"),
+        ],
+        20,
+    );
+    let found = period_of(&file, &[]);
+    assert_eq!(found["periods"], 1);
+    assert_eq!(found["period"], spread(10.0));
+    assert_eq!(found["unknown_intervals"], 0);
+}
+
+#[test]
+fn period_has_no_frequency_without_a_timescale() {
+    let file = clock_vcd("", &pulses(&[10; 2], 3), 40);
+    let found = period_of(&file, &[]);
+    assert_eq!(found["timescale"], Value::Null);
+    assert_eq!(found["period"], spread(10.0));
+    assert_eq!(found["frequency_hz"], Value::Null);
+}
+
+/// A rawfile with one real variable `v(out)` against a scale of `kind`.
+fn real_raw(kind: &str, points: impl IntoIterator<Item = (f64, f64)>) -> Scratch {
+    let points: Vec<Vec<Sample>> = points
+        .into_iter()
+        .map(|(t, v)| vec![Sample::Real(t), Sample::Real(v)])
+        .collect();
+    let variables = [(kind, kind), ("v(out)", "voltage")];
+    Scratch::write(
+        "period.raw",
+        raw_file("Transient Analysis", &variables, &points, true),
+    )
+}
+
+#[test]
+fn period_of_a_sampled_sine_is_within_the_sample_spacing() {
+    let (frequency, spacing) = (1.0e6, 4.7e-8);
+    let file = real_raw(
+        "time",
+        (0..220).map(|n| {
+            let t = f64::from(n) * spacing;
+            (t, (std::f64::consts::TAU * frequency * t + 0.3).sin())
+        }),
+    );
+    let args = [
+        "period",
+        &file.arg(),
+        "--signal",
+        "v(out)",
+        "--threshold",
+        "0.2",
+    ];
+    let found = ok(&args).1;
+    let periods = found["periods"].as_u64().expect("a count");
+    assert_eq!(periods, 9);
+    // Each crossing lies on the segment that holds the true one, so it is off
+    // by less than one spacing, and a span of periods by less than two.
+    let measured = found["frequency_hz"].as_f64().expect("a frequency");
+    let bound = 2.0 * spacing * frequency / periods as f64;
+    assert!(
+        (measured / frequency - 1.0).abs() < bound,
+        "{measured} Hz, bound {bound}"
+    );
+    for side in ["min", "max"] {
+        let period = found["period"][side].as_f64().expect("a period");
+        assert!((period - 1.0 / frequency).abs() < 2.0 * spacing, "{period}");
+    }
+    // The period starts are crossings that `crossings` reports.
+    let crossings = ok(&with(
+        &[
+            "crossings",
+            &file.arg(),
+            "--signal",
+            "v(out)",
+            "--threshold",
+            "0.2",
+        ],
+        &["--edge", "rising"],
+    ))
+    .1;
+    let crossings = crossings["crossings"].as_array().expect("a list");
+    for field in ["shortest_period_start", "longest_period_start"] {
+        assert!(crossings.contains(&found[field]), "{field}");
+    }
+}
+
+#[test]
+fn period_uses_hysteresis_and_the_last_opposite_edge() {
+    // Noise on the second rising edge, and a dip in the first high phase that
+    // does not reach the lower limit of the band.
+    let values = [0.0, 1.0, 0.4, 1.0, 0.0, 0.6, 0.4, 1.0, 1.0, 0.0, 0.0, 1.0];
+    let file = real_raw(
+        "time",
+        values.iter().enumerate().map(|(t, &v)| (t as f64, v)),
+    );
+    let args = [
+        "period",
+        &file.arg(),
+        "--signal",
+        "v(out)",
+        "--threshold",
+        "0.5",
+    ];
+    let noisy = ok(&args).1;
+    assert_eq!(noisy["periods"], 4);
+    let found = ok(&with(&args, &["--hysteresis", "0.3"])).1;
+    assert_eq!(found["hysteresis"], 0.3);
+    // Rising at 0.5, 4 + 5/6 and 10.5.
+    assert_eq!(found["periods"], 2);
+    assert_eq!(found["unpaired_periods"], 0);
+    close(&found["period"]["min"], 13.0 / 3.0);
+    close(&found["period"]["max"], 17.0 / 3.0);
+    // Each high time ends at the last falling edge: 3.5 and 8.5.
+    close(&found["high_time"]["min"], 3.0);
+    close(&found["high_time"]["max"], 11.0 / 3.0);
+    close(&found["duty_cycle"], (3.0 + 11.0 / 3.0) / 10.0);
+}
+
+#[test]
+fn period_reads_a_real_vcd_signal_in_ticks() {
+    let mut text =
+        String::from("$timescale 10 ps $end $var real 64 ! v $end $enddefinitions $end #0 r0 !\n");
+    for n in 1..=8 {
+        text.push_str(&format!("#{} r{} !\n", n * 10, n % 2));
+    }
+    let file = Scratch::write("real.vcd", text);
+    let args = ["period", &file.arg(), "--signal", "v", "--threshold", "0.5"];
+    let found = ok(&args).1;
+    assert_eq!(found["periods"], 3);
+    assert_eq!(found["period"], spread(20.0));
+    assert_eq!(found["duty_cycle"], 0.5);
+    assert_eq!(found["frequency_hz"], 5e9);
+    assert_eq!(found["shortest_period_start"], 5.0);
+    let cut = ok(&with(&args, &["--start", "6", "--end", "64.5"])).1;
+    assert_eq!(cut["periods"], 1);
+    assert_eq!(cut["shortest_period_start"], 25.0);
+    let message = err(
+        &["period", &file.arg(), "--signal", "v"],
+        2,
+        "invalid_arguments",
+    );
+    assert!(message.contains("--threshold"), "{message}");
+}
+
+#[test]
+fn period_refuses_what_it_cannot_measure() {
+    let dc = fixture("dc_ascii.raw");
+    let ac = fixture("ac_ascii.raw");
+    let counter = Scratch::write("counter.vcd", counter_trace(4));
+    let counter = counter.arg();
+    let threshold = ["--threshold", "0.5"];
+    let message = err(
+        &with(&["period", &dc, "--signal", "v(in)"], &threshold),
+        1,
+        "unsupported",
+    );
+    assert!(message.contains("time scale"), "{message}");
+    err(
+        &with(&["period", &ac, "--signal", "v(out)"], &threshold),
+        1,
+        "complex_signal",
+    );
+    let vector = ["period", &counter, "--signal", "top.sink.data[0:7]"];
+    let message = err(&vector, 1, "unsupported");
+    assert!(message.contains("8-bit"), "{message}");
+    let bit = ["period", &counter, "--signal", "top.clk"];
+    err(&with(&bit, &threshold), 1, "unsupported");
+    err(&with(&bit, &["--hysteresis", "0"]), 1, "unsupported");
+    err(&with(&bit, &["--edge", "either"]), 2, "invalid_arguments");
+    err(&with(&bit, &["--limit", "1"]), 2, "invalid_arguments");
+    err(&with(&bit, &["--start", "1.5"]), 2, "invalid_arguments");
+    err(
+        &with(&bit, &["--start", "9", "--end", "1"]),
+        1,
+        "invalid_window",
+    );
+}
