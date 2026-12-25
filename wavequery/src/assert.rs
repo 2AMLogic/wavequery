@@ -98,7 +98,7 @@ use crate::diff::{
     self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
     VcdMismatchKind,
 };
-use crate::model::{self, Declaration, Logic, SignalId, Value};
+use crate::model::{self, Declaration, Logic, Number, SignalId, Value};
 use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
 use crate::vcd::parse_vcd;
 use num_rational::BigRational;
@@ -981,7 +981,7 @@ impl Serialize for Time {
         match *self {
             Self::Tick(tick) => serializer.serialize_u64(tick),
             Self::Femtoseconds(fs) => serializer.serialize_newtype_variant("Time", 0, "fs", &fs),
-            Self::Real(at) => number(at, serializer),
+            Self::Real(at) => Number(at).serialize(serializer),
         }
     }
 }
@@ -1013,38 +1013,15 @@ impl Serialize for Sample {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Logic(text) => serializer.serialize_str(text),
-            Self::Real(value) => number(*value, serializer),
+            Self::Real(value) => Number(*value).serialize(serializer),
             Self::Count(count) => serializer.serialize_u64(*count as u64),
             Self::Complex(re, im) => {
                 let mut parts = serializer.serialize_struct("Complex", 2)?;
-                parts.serialize_field("re", &Finite(*re))?;
-                parts.serialize_field("im", &Finite(*im))?;
+                parts.serialize_field("re", &Number(*re))?;
+                parts.serialize_field("im", &Number(*im))?;
                 parts.end()
             }
         }
-    }
-}
-
-/// A real number that JSON can always write.
-struct Finite(f64);
-
-impl Serialize for Finite {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        number(self.0, serializer)
-    }
-}
-
-/// A finite number is a JSON number. JSON cannot write anything else, so a
-/// value that is not finite is its name as a string.
-fn number<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if value.is_finite() {
-        serializer.serialize_f64(value)
-    } else if value.is_nan() {
-        serializer.serialize_str("NaN")
-    } else if value > 0.0 {
-        serializer.serialize_str("Infinity")
-    } else {
-        serializer.serialize_str("-Infinity")
     }
 }
 
@@ -3086,18 +3063,18 @@ mod tests {
     #[test]
     fn a_number_json_cannot_write_is_its_name() {
         assert_eq!(
-            serde_json::to_string(&Finite(f64::NAN)).unwrap(),
+            serde_json::to_string(&Number(f64::NAN)).unwrap(),
             r#""NaN""#
         );
         assert_eq!(
-            serde_json::to_string(&Finite(f64::INFINITY)).unwrap(),
+            serde_json::to_string(&Number(f64::INFINITY)).unwrap(),
             r#""Infinity""#
         );
         assert_eq!(
-            serde_json::to_string(&Finite(f64::NEG_INFINITY)).unwrap(),
+            serde_json::to_string(&Number(f64::NEG_INFINITY)).unwrap(),
             r#""-Infinity""#
         );
-        assert_eq!(serde_json::to_string(&Finite(-0.5)).unwrap(), "-0.5");
+        assert_eq!(serde_json::to_string(&Number(-0.5)).unwrap(), "-0.5");
         assert_eq!(
             serde_json::to_string(&Sample::Complex(f64::INFINITY, 0.0)).unwrap(),
             r#"{"re":"Infinity","im":0.0}"#

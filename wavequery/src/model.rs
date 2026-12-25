@@ -2,9 +2,32 @@
 //! Query times are the unsigned tick counts in the file. The optional
 //! [`Timescale`] gives the physical duration of one tick.
 
+use serde::ser::{Serialize, Serializer};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::{self, Write};
+
+/// A number as JSON writes it. A finite number is a JSON number in its
+/// shortest round-trip form. JSON cannot write anything else, so a value that
+/// is not finite is its name as a string: `NaN`, `Infinity` or `-Infinity`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Number(pub f64);
+
+impl Serialize for Number {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_finite() {
+            serializer.serialize_f64(self.0)
+        } else {
+            serializer.serialize_str(if self.0.is_nan() {
+                "NaN"
+            } else if self.0 > 0.0 {
+                "Infinity"
+            } else {
+                "-Infinity"
+            })
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeUnit {
