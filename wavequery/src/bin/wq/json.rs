@@ -4,7 +4,7 @@
 use serde::ser::{SerializeMap, SerializeStruct, Serializer};
 use serde::Serialize;
 pub use wavequery::model::Number;
-use wavequery::model::{Logic, Timescale, Value};
+use wavequery::model::{Timescale, Value};
 use wavequery::spice_raw::{Complex, Plot, Signal};
 
 /// One value of a row: a four-state logic value as `0`, `1`, `x` and `z`
@@ -20,12 +20,7 @@ pub enum Sample<'a> {
 impl Serialize for Sample<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match *self {
-            Self::Logic(Value::Scalar(logic)) => serializer.serialize_str(match logic {
-                Logic::Zero => "0",
-                Logic::One => "1",
-                Logic::X => "x",
-                Logic::Z => "z",
-            }),
+            Self::Logic(Value::Scalar(logic)) => serializer.serialize_str(logic.name()),
             Self::Logic(Value::Vector(bits)) => serializer.collect_str(bits),
             Self::Logic(Value::Real(real)) => Number(*real).serialize(serializer),
             Self::Real(real) => Number(real).serialize(serializer),
