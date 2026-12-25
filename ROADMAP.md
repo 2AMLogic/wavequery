@@ -35,14 +35,16 @@ Also on `main`:
 - Analog measurement primitives (#4, #12): interpolated crossings with edge
   and hysteresis selection, time-weighted statistics, and settling time, in
   [`analog.rs`](wavequery/src/analog.rs).
+- Rise and fall transition time (#49): `Waveform::transition` in
+  [`analog.rs`](wavequery/src/analog.rs) and `wq slew`.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 
 Not on `main`, and not yet tracked by any issue:
 
 - The digital and mixed measurements [`README.md`](README.md) §Why build this
-  item 2 lists beyond what `analog.rs` provides: propagation delay, rise/fall
-  slew, setup/hold margin, frequency/duty/jitter, and overshoot. (#26 covers
+  item 2 lists beyond what `analog.rs` provides: propagation delay, setup/hold
+  margin, frequency/duty/jitter, and overshoot. (#26 covers
   overshoot and propagation-delay bounds only as assertion checks.)
 - Sampling at clock edges and bus-transition summaries as query verbs
   ([`README.md`](README.md) §Why build this item 1); #18 scopes `info`,
@@ -129,7 +131,7 @@ Only what the repository already rules out.
 2. The README's opening sentence lists logic analyzer exports as an input, but
    §The plan has no item for them. Are they in scope, and which export formats?
 3. Of the measurements the README promises but nothing tracks (propagation
-   delay, rise/fall slew, setup/hold margin, frequency/duty/jitter, overshoot),
+   delay, setup/hold margin, frequency/duty/jitter, overshoot),
    which come first, and do they come before or after the FST reader?
 4. The crate is at `0.0.0`. What has to be on `main` for a first tagged
    release, and is it to be published to crates.io?

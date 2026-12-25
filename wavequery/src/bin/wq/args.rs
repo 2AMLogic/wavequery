@@ -5,7 +5,7 @@ use crate::source::Format;
 use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use wavequery::analog::Edge;
+use wavequery::analog::{Edge, TransitionSpec};
 
 pub const USAGE: &str = r#"wq: query VCD and SPICE raw waveforms as bounded JSON
 
@@ -17,6 +17,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
                     [--settling-target <v> --settling-tol <tol>]
+       wq [options] slew <file> --signal <s> [--start <t0>] [--end <t1>]
+                    [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
        wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
                     [--edge rising|falling] [--start <t0>] [--end <t1>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
@@ -33,6 +35,10 @@ the scale of the selected plot. A signal is named as `wq signals` spells it,
 or as `#<n>` for the signal at index <n> of that listing. Every list stops at
 its limit, 1000 unless given, and says `"truncated":true` when more exists.
 See wavequery/README.md for the JSON documents.
+
+`slew` times one edge between the thresholds at `--low-fraction` (0.1) and
+`--high-fraction` (0.9) of the way from `--low` to `--high`, which are the
+values at the window ends unless given.
 
 `diff` compares two VCD files or two rawfiles; `--format` and `--plot` apply
 to both. `--time-tol` is in femtoseconds, whatever the timescales, and is for
@@ -51,7 +57,7 @@ differences and printed them on stdout. A failure is one JSON diagnostic on stde
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 18] = [
+const FLAGS: [&str; 22] = [
     "format",
     "plot",
     "limit",
@@ -70,9 +76,13 @@ const FLAGS: [&str; 18] = [
     "time-tol",
     "abs-tol",
     "rel-tol",
+    "low",
+    "high",
+    "low-fraction",
+    "high-fraction",
 ];
 
-const VERBS: [&str; 8] = [
+const VERBS: [&str; 9] = [
     "info",
     "signals",
     "slice",
@@ -80,6 +90,7 @@ const VERBS: [&str; 8] = [
     "crossings",
     "measure",
     "period",
+    "slew",
     "diff",
 ];
 
@@ -128,6 +139,13 @@ pub enum Verb {
         start: Option<Bound>,
         end: Option<Bound>,
         settling: Option<(f64, f64)>,
+    },
+    Slew {
+        signal: String,
+        start: Option<Bound>,
+        end: Option<Bound>,
+        /// The library judges the numbers, so any `f64` gets this far.
+        spec: TransitionSpec,
     },
     Period {
         signal: String,
@@ -207,6 +225,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "transitions" => transitions(&own),
         "crossings" => crossings(&own),
         "period" => period(&own),
+        "slew" => slew(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -535,6 +554,38 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     })
 }
 
+fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut start = None;
+    let mut end = None;
+    let mut low = None;
+    let mut high = None;
+    let mut spec = TransitionSpec::default();
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "low" => low = Some(number(flag, value)?),
+            "high" => high = Some(number(flag, value)?),
+            "low-fraction" => spec.fractions.0 = number(flag, value)?,
+            "high-fraction" => spec.fractions.1 = number(flag, value)?,
+            _ => return Err(unexpected("slew", flag)),
+        }
+    }
+    spec.levels = match (low, high) {
+        (Some(low), Some(high)) => Some((low, high)),
+        (None, None) => None,
+        _ => return Err(Diagnostic::usage("`--low` and `--high` go together")),
+    };
+    Ok(Verb::Slew {
+        signal: required("slew", "signal", signal)?,
+        start,
+        end,
+        spec,
+    })
+}
+
 fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut signal = None;
     let mut threshold = None;
@@ -649,6 +700,13 @@ fn tick(flag: &str, value: &str) -> Result<u64, Diagnostic> {
             "`--{flag}` expects a non-negative whole tick, got `{value}`"
         ))
     })
+}
+
+/// Any `f64`, for an option whose range the library checks.
+fn number(flag: &str, value: &str) -> Result<f64, Diagnostic> {
+    value
+        .parse()
+        .map_err(|_| Diagnostic::usage(format!("`--{flag}` expects a number, got `{value}`")))
 }
 
 fn finite(flag: &str, value: &str) -> Result<f64, Diagnostic> {

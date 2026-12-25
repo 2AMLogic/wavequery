@@ -1455,9 +1455,10 @@ fn every_verb_runs_on_every_supported_combination() {
             "transitions",
             "crossings",
             "measure",
+            "slew",
         ] {
             let mut args = vec![verb, file.as_str()];
-            let analog = matches!(verb, "crossings" | "measure");
+            let analog = matches!(verb, "crossings" | "measure" | "slew");
             if name.starts_with("multi_") && analog {
                 args.extend(["--plot", "2"].iter().copied());
             }
@@ -1471,12 +1472,11 @@ fn every_verb_runs_on_every_supported_combination() {
                 "crossings" => {
                     args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
                 }
-                "measure" => args.extend(["--signal", "v(in)"].iter().copied()),
+                "measure" | "slew" => args.extend(["--signal", "v(in)"].iter().copied()),
                 _ => {}
             }
             let output = wq(&args);
-            let refused =
-                verb == "transitions" || (complex && matches!(verb, "crossings" | "measure"));
+            let refused = verb == "transitions" || (complex && analog);
             assert_eq!(
                 output.status.code(),
                 Some(i32::from(refused)),
@@ -1523,6 +1523,7 @@ fn every_verb_runs_on_every_supported_combination() {
             "0",
         ],
         vec!["measure", &file, "--signal", "top.monitor"],
+        vec!["slew", &file, "--signal", "top.monitor"],
     ] {
         ok(&args);
     }
@@ -2975,4 +2976,136 @@ fn period_refuses_what_it_cannot_measure() {
         1,
         "invalid_window",
     );
+}
+
+/// A real VCD ramp from 0 to 10 over ticks 2 to 12, and back over 20 to 30.
+fn real_ramps() -> Scratch {
+    Scratch::write(
+        "ramps.vcd",
+        "$var real 64 ! q $end $var wire 1 \" clk $end $enddefinitions $end \
+         #0 r0 ! 0\" #2 r0 ! #12 r10 ! #20 r10 ! #30 r0 ! #32 r0 !",
+    )
+}
+
+#[test]
+fn slew_times_one_edge_of_a_real_signal() {
+    let file = real_ramps();
+    let path = file.arg();
+    let args = ["slew", &path, "--signal", "q"];
+
+    let (text, _) = ok(&with(&args, &["--end", "20"]));
+    assert!(
+        text.contains(concat!(
+            r#""signal":"q","start":0.0,"end":20.0,"low_level":0.0,"high_level":10.0,"#,
+            r#""low_fraction":0.1,"high_fraction":0.9,"direction":"rising","#,
+            r#""from_level":1.0,"to_level":9.0,"from_time":3.0,"to_time":11.0,"#,
+            r#""transition_time":8.0,"average_slope":1.0,"reason":null}"#
+        )),
+        "{text}"
+    );
+
+    let (_, page) = ok(&with(&args, &["--start", "12"]));
+    assert_eq!(page["direction"], "falling");
+    assert_eq!(page["from_time"], 21.0);
+    assert_eq!(page["to_time"], 29.0);
+    assert_eq!(page["average_slope"], -1.0);
+
+    // Explicit levels and fractions; the rise completes first.
+    let (_, page) = ok(&with(
+        &args,
+        &[
+            "--low",
+            "0",
+            "--high",
+            "8",
+            "--low-fraction",
+            "0.25",
+            "--high-fraction",
+            "0.75",
+        ],
+    ));
+    assert_eq!(page["direction"], "rising");
+    assert_eq!(page["from_level"], 2.0);
+    assert_eq!(page["to_level"], 6.0);
+    assert_eq!(page["transition_time"], 4.0);
+
+    // A fractional window bound stays exact; its value is the low level.
+    let (text, page) = ok(&with(&args, &["--start", "2.5", "--end", "12"]));
+    assert_eq!(page["low_level"], 0.5);
+    close(&page["transition_time"], 7.6);
+    assert!(text.contains(r#""start":2.5,"#), "{text}");
+}
+
+#[test]
+fn slew_says_why_there_is_no_transition() {
+    let file = real_ramps();
+    let path = file.arg();
+    let args = ["slew", &path, "--signal", "q"];
+    let levels = ["--low", "0", "--high", "10"];
+    for (extra, reason) in [
+        // The whole trace returns to where it began.
+        (vec![], "no_step"),
+        (vec!["--end", "29"], "step_too_small"),
+        (
+            with(&levels, &["--end", "10"]),
+            "high_threshold_not_crossed",
+        ),
+        (
+            with(&levels, &["--start", "4", "--end", "12"]),
+            "low_threshold_not_crossed",
+        ),
+        (with(&levels, &["--end", "2"]), "neither_threshold_crossed"),
+    ] {
+        let (_, page) = ok(&with(&args, &extra));
+        assert_eq!(page["reason"], reason, "{extra:?}");
+        for key in [
+            "direction",
+            "from_level",
+            "to_level",
+            "from_time",
+            "to_time",
+            "transition_time",
+            "average_slope",
+        ] {
+            assert_eq!(page[key], Value::Null, "{extra:?} {key}");
+        }
+    }
+}
+
+#[test]
+fn slew_refuses_unusable_levels_and_fractions() {
+    let file = real_ramps();
+    let path = file.arg();
+    let args = ["slew", &path, "--signal", "q"];
+    for extra in [
+        &["--low", "1", "--high", "0"][..],
+        &["--low", "1", "--high", "1"],
+        &["--low", "nan", "--high", "1"],
+        &["--low", "0", "--high", "inf"],
+        &["--low-fraction", "-0.1"],
+        &["--high-fraction", "1.5"],
+        &["--low-fraction", "0"],
+        &["--high-fraction", "1"],
+        &["--low-fraction", "0.9", "--high-fraction", "0.1"],
+    ] {
+        err(&with(&args, extra), 1, "invalid_measurement");
+    }
+    for extra in [
+        &["--low", "0"][..],
+        &["--high", "1"],
+        &["--low-fraction", "x"],
+        &["--threshold", "1"],
+    ] {
+        err(&with(&args, extra), 2, "invalid_arguments");
+    }
+    err(&["slew", &path, "--signal", "clk"], 1, "not_a_real_signal");
+}
+
+/// The browser harness pins the same number for the same file and window, in
+/// `wavequery-wasm/src/main.rs`.
+#[test]
+fn slew_agrees_with_the_browser_harness() {
+    let file = fixture("tran_ascii.raw");
+    let (_, page) = ok(&["slew", &file, "--signal", "v(out)"]);
+    assert_eq!(page["transition_time"], 4.399963592075687e-6);
 }

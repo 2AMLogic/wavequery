@@ -1,5 +1,5 @@
 //! SPICE `.raw` query execution, `wavequery::analog::Waveform` measurements
-//! (interpolated crossings, time-weighted statistics, 10%-90% slew, and exact
+//! (interpolated crossings, time-weighted statistics, 10%-90% transition time, and exact
 //! segment settling time), plus optional differential verification via
 //! `wavequery::diff::diff_raw_plots`.
 
@@ -7,7 +7,7 @@ use crate::protocol::Request;
 use crate::response::{embedded, error_envelope, to_json, DiffOut, TokenMetrics};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use wavequery::analog::{self, Edge, Stats, Waveform};
+use wavequery::analog::{self, Edge, Stats, TransitionSpec, Waveform};
 use wavequery::diff::{diff_raw_plots, AnalogDiffOptions};
 use wavequery::spice_raw::{Complex, Plot, RawFile, Signal};
 
@@ -62,10 +62,10 @@ struct SlewMetrics {
     v10: f64,
     v50: f64,
     v90: f64,
-    t10: Option<f64>,
+    t10: f64,
     t50: Option<f64>,
-    t90: Option<f64>,
-    transition_time: Option<f64>,
+    t90: f64,
+    transition_time: f64,
 }
 
 #[derive(Serialize)]
@@ -598,44 +598,7 @@ fn measure_focus(
         merged.truncate(req.max_events);
     }
 
-    // 10% - 50% - 90% step slew when start and end differ meaningfully.
-    let delta = final_value - initial_value;
-    let slew = if delta.abs() > 1e-9 && delta.abs() >= 0.15 * stats.peak_to_peak {
-        let v10 = initial_value + 0.1 * delta;
-        let v50 = initial_value + 0.5 * delta;
-        let v90 = initial_value + 0.9 * delta;
-        let edge = if delta > 0.0 {
-            Edge::Rising
-        } else {
-            Edge::Falling
-        };
-        let first_in_window = |level: f64| -> Result<Option<f64>, analog::Error> {
-            Ok(wf
-                .crossings(level)
-                .edge(edge)
-                .iter()?
-                .find(|&t| t >= w_start && t <= w_end))
-        };
-        let t10 = first_in_window(v10)?;
-        let t50 = first_in_window(v50)?;
-        let t90 = first_in_window(v90)?;
-        let transition_time = match (t10, t90) {
-            (Some(a), Some(b)) if b >= a => Some(b - a),
-            _ => None,
-        };
-        Some(SlewMetrics {
-            direction: if delta > 0.0 { "rising" } else { "falling" },
-            v10,
-            v50,
-            v90,
-            t10,
-            t50,
-            t90,
-            transition_time,
-        })
-    } else {
-        None
-    };
+    let slew = measure_slew(wf, w_start, w_end)?;
 
     let target = final_value;
     let ref_span = if target.abs() > 1e-12 {
@@ -677,6 +640,40 @@ fn measure_focus(
             settled_at_5_pct: settled_at_5pct,
         },
     })
+}
+
+/// The library's 10 %-90 % transition between the window-end values, with the
+/// 50 % point of the same edge for the page. `None` without a complete edge.
+fn measure_slew(
+    wf: &Waveform<'_>,
+    w_start: f64,
+    w_end: f64,
+) -> Result<Option<SlewMetrics>, analog::Error> {
+    let found = wf.transition(w_start, w_end, &TransitionSpec::default())?;
+    let Ok(edge) = found.edge else {
+        return Ok(None);
+    };
+    let v50 = found.low_level.midpoint(found.high_level);
+    let (t10, t90) = (edge.from.time(), edge.to.time());
+    let t50 = wf
+        .crossings(v50)
+        .edge(edge.direction)
+        .iter()?
+        .find(|&t| t >= t10 && t <= t90);
+    Ok(Some(SlewMetrics {
+        direction: if edge.direction == Edge::Rising {
+            "rising"
+        } else {
+            "falling"
+        },
+        v10: edge.from_level,
+        v50,
+        v90: edge.to_level,
+        t10,
+        t50,
+        t90,
+        transition_time: edge.transition_time,
+    }))
 }
 
 fn execute_complex_plot(

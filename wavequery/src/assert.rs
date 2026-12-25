@@ -2223,9 +2223,10 @@ type Span = (f64, f64);
 fn measurement_fault(frame: &Frame, name: &str, err: analog::Error) -> Fault {
     let reason = match err {
         analog::Error::Window { .. } => Problem::InvalidWindow,
-        analog::Error::NegativeWidth(_) | analog::Error::NonFiniteLevel(_) => {
-            Problem::InvalidMeasurement
-        }
+        analog::Error::NegativeWidth(_)
+        | analog::Error::NonFiniteLevel(_)
+        | analog::Error::LevelOrder { .. }
+        | analog::Error::Fractions { .. } => Problem::InvalidMeasurement,
         analog::Error::LengthMismatch { .. }
         | analog::Error::NonFiniteSample(_)
         | analog::Error::NonIncreasingTime(_) => Problem::InvalidWaveform,

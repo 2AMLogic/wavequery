@@ -10,7 +10,9 @@ use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::Display;
-use wavequery::analog::{self, Edge, SettlingEntry, TimeBound, Waveform};
+use wavequery::analog::{
+    self, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
+};
 use wavequery::model::{BitRange, Logic, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::spice_raw::{Plot, Signal};
@@ -61,6 +63,12 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             end,
             settling,
         } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
+        Verb::Slew {
+            signal,
+            start,
+            end,
+            spec,
+        } => slew(source, signal, start.as_ref(), end.as_ref(), spec),
         Verb::Period {
             signal,
             threshold,
@@ -95,6 +103,7 @@ enum Report<'a> {
     Transitions(Transitions<'a>),
     Crossings(Crossings<'a>),
     Measure(Measure<'a>),
+    Slew(Slew<'a>),
     Period(Box<Period<'a>>),
 }
 
@@ -300,6 +309,29 @@ struct Measure<'a> {
     /// not settle within the window.
     #[serde(skip_serializing_if = "Option::is_none")]
     settling_time: Option<Option<Coordinate>>,
+}
+
+#[derive(Serialize)]
+struct Slew<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    start: Coordinate,
+    end: Coordinate,
+    low_level: Number,
+    high_level: Number,
+    low_fraction: Number,
+    high_fraction: Number,
+    /// This and the rest up to `average_slope` are `null` when `reason` is not.
+    direction: Option<&'static str>,
+    from_level: Option<Number>,
+    to_level: Option<Number>,
+    from_time: Option<Coordinate>,
+    to_time: Option<Coordinate>,
+    transition_time: Option<Number>,
+    average_slope: Option<Number>,
+    /// Why the window holds no complete transition.
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -866,6 +898,77 @@ fn measure<'a>(
     }))
 }
 
+fn slew<'a>(
+    source: &'a Source,
+    name: &str,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+    spec: &TransitionSpec,
+) -> Result<Report<'a>, Diagnostic> {
+    let (signal, wave) = waveform(source, "slew", name)?;
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    let (time, value) = wave.parts();
+    let start = lower.as_ref().map(|b| b.real);
+    let end = upper.as_ref().map(|b| b.real);
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
+    let waveform =
+        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
+        return Err(Code::InvalidWindow.with(format!(
+            "`{signal}` of `{}` holds no samples to measure",
+            source.file
+        )));
+    };
+    let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
+    let bounds = [lower.as_ref(), upper.as_ref()];
+    for bound in bounds.into_iter().flatten() {
+        bound.check_measurement(&waveform)?;
+    }
+    let found = waveform
+        .transition_in(
+            measurement_bound(start, lower.as_ref()),
+            measurement_bound(end, upper.as_ref()),
+            spec,
+        )
+        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let at = |event| event_coordinate(vcd, event, "transition crossing", bounds);
+    let (edge, reason) = match found.edge {
+        Ok(edge) => (Some(edge), None),
+        Err(reason) => (None, Some(reason_name(reason))),
+    };
+    Ok(Report::Slew(Slew {
+        context: source.context(),
+        signal,
+        start: reported_bound(vcd, start, lower.as_ref()),
+        end: reported_bound(vcd, end, upper.as_ref()),
+        low_level: Number(found.low_level),
+        high_level: Number(found.high_level),
+        low_fraction: Number(spec.fractions.0),
+        high_fraction: Number(spec.fractions.1),
+        direction: edge.map(|e| edge_name(e.direction)),
+        from_level: edge.map(|e| Number(e.from_level)),
+        to_level: edge.map(|e| Number(e.to_level)),
+        from_time: edge.map(|e| at(e.from)).transpose()?,
+        to_time: edge.map(|e| at(e.to)).transpose()?,
+        transition_time: edge.map(|e| Number(e.transition_time)),
+        average_slope: edge.map(|e| Number(e.average_slope)),
+        reason,
+    }))
+}
+
+fn reason_name(reason: NoTransition) -> &'static str {
+    match reason {
+        NoTransition::NoStep => "no_step",
+        NoTransition::StepTooSmall => "step_too_small",
+        NoTransition::NeitherThresholdCrossed => "neither_threshold_crossed",
+        NoTransition::LowThresholdNotCrossed => "low_threshold_not_crossed",
+        NoTransition::HighThresholdNotCrossed => "high_threshold_not_crossed",
+    }
+}
+
 /// What `period` was asked.
 struct PeriodQuery<'a> {
     signal: &'a str,
@@ -1355,9 +1458,10 @@ fn analog_failure(signal: &str, file: &str, error: analog::Error) -> Diagnostic 
         analog::Error::NonFiniteSample(_)
         | analog::Error::NonIncreasingTime(_)
         | analog::Error::LengthMismatch { .. } => Code::InvalidWaveform.with(at),
-        analog::Error::NegativeWidth(_) | analog::Error::NonFiniteLevel(_) => {
-            Code::InvalidMeasurement.with(at)
-        }
+        analog::Error::NegativeWidth(_)
+        | analog::Error::NonFiniteLevel(_)
+        | analog::Error::LevelOrder { .. }
+        | analog::Error::Fractions { .. } => Code::InvalidMeasurement.with(at),
     }
 }
 

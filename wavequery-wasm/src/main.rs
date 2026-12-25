@@ -99,6 +99,44 @@ $end
         assert!(json.contains(r#""transitionTime":"#), "{json}");
     }
 
+    /// `wq slew` pins the same number for the same file and window, in
+    /// `wavequery/tests/cli.rs`.
+    #[test]
+    fn spice_raw_query_transition_time_agrees_with_wq() {
+        let mut payload = b"===FORMAT===\nspice_raw\n===SIGNAL===\nv(out)\n===DATA===\n".to_vec();
+        payload.extend_from_slice(include_bytes!(
+            "../../wavequery/tests/fixtures/tran_ascii.raw"
+        ));
+        let json = run_request(&payload);
+        assert!(
+            json.contains(r#""transitionTime":4.399963592075687e-6}"#),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn spice_raw_query_times_one_edge_of_a_nanoampere_step() {
+        // Crosses 10 % of the step three times before it leaves for the top.
+        let mut raw = String::from(
+            "Title: small ringing step\n\
+             Plotname: Transient Analysis\n\
+             Flags: real\n\
+             No. Variables: 2\n\
+             No. Points: 6\n\
+             Variables:\n\
+             \t0\ttime\ttime\n\
+             \t1\ti(v1)\tcurrent\n\
+             Values:\n",
+        );
+        for (i, v) in [0, 2, 0, 2, 10, 10].iter().enumerate() {
+            raw.push_str(&format!("{i}\t{i}\n\t{v}e-10\n"));
+        }
+        let payload = format!("===FORMAT===\nspice_raw\n===DATA===\n{raw}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""t10":2.5,"t50":3.375,"#), "{json}");
+        assert!(json.contains(r#""transitionTime":1.375}"#), "{json}");
+    }
+
     #[test]
     fn spice_raw_query_orders_rising_and_falling_crossings_by_time() {
         let mut raw = String::from(
