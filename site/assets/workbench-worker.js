@@ -62,8 +62,6 @@ function buildDelimitedStdin(req) {
   pushField("T_END", req.tEnd);
   pushField("MAX_EVENTS", req.maxEvents || 512);
   pushField("THRESHOLD", req.threshold);
-  pushField("HYSTERESIS", req.hysteresis);
-  pushField("SETTLE_TARGET", req.settleTarget);
   pushField("SETTLE_PCT", req.settlePct);
   pushField("DIFF_TIME_TOL_FS", req.diffTimeTolFs);
   pushField("DIFF_ABS_TOL", req.diffAbsTol);

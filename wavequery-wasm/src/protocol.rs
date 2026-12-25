@@ -24,8 +24,6 @@ pub struct Request {
     pub t_end: Option<f64>,
     pub max_events: usize,
     pub threshold: Option<f64>,
-    pub hysteresis: f64,
-    pub settle_target: Option<f64>,
     pub settle_pct: f64,
     pub diff_time_tol_fs: u64,
     pub diff_abs_tol: f64,
@@ -44,8 +42,6 @@ const KNOWN_SECTIONS: &[&str] = &[
     "T_END",
     "MAX_EVENTS",
     "THRESHOLD",
-    "HYSTERESIS",
-    "SETTLE_TARGET",
     "SETTLE_PCT",
     "DIFF_TIME_TOL_FS",
     "DIFF_ABS_TOL",
@@ -88,25 +84,6 @@ impl Request {
         if let Some(prev_key) = current_key {
             let body = strip_trailing_newline(&input[section_start..]);
             sections.push((prev_key, body));
-        } else {
-            // Raw payload with no headers: auto-detect directly.
-            return Ok(Self {
-                format: FormatHint::Auto,
-                plot_index: 0,
-                signal: None,
-                t_start: None,
-                t_end: None,
-                max_events: 512,
-                threshold: None,
-                hysteresis: 0.0,
-                settle_target: None,
-                settle_pct: 2.0,
-                diff_time_tol_fs: 0,
-                diff_abs_tol: 0.01,
-                diff_rel_tol: 0.01,
-                data: input.to_vec(),
-                ref_data: None,
-            });
         }
 
         let mut format = FormatHint::Auto;
@@ -118,8 +95,6 @@ impl Request {
         let mut t_end = None;
         let mut max_events = 512usize;
         let mut threshold = None;
-        let mut hysteresis = 0.0f64;
-        let mut settle_target = None;
         let mut settle_pct = 2.0f64;
         let mut diff_time_tol_fs = 0u64;
         let mut diff_abs_tol = 0.01f64;
@@ -180,12 +155,6 @@ impl Request {
                         "THRESHOLD" => {
                             threshold = Some(parse_finite(text, "THRESHOLD")?);
                         }
-                        "HYSTERESIS" => {
-                            hysteresis = parse_finite(text, "HYSTERESIS")?.max(0.0);
-                        }
-                        "SETTLE_TARGET" => {
-                            settle_target = Some(parse_finite(text, "SETTLE_TARGET")?);
-                        }
                         "SETTLE_PCT" => {
                             settle_pct = parse_finite(text, "SETTLE_PCT")?.clamp(0.01, 50.0);
                         }
@@ -221,8 +190,6 @@ impl Request {
             t_end,
             max_events,
             threshold,
-            hysteresis,
-            settle_target,
             settle_pct,
             diff_time_tol_fs,
             diff_abs_tol,
