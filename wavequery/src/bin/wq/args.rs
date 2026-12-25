@@ -6,6 +6,7 @@ use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use wavequery::analog::{Edge, TransitionSpec};
+use wavequery::sample::Reading;
 
 pub const USAGE: &str = r#"wq: query VCD and SPICE raw waveforms as bounded JSON
 
@@ -13,6 +14,8 @@ usage: wq [options] info <file> [--limit <n>]
        wq [options] signals <file> [--scope <prefix>] [--filter <text>] [--limit <n>]
        wq [options] slice <file> --signals <s1,s2,...> --start <t0> --end <t1> [--max-events <n>]
        wq [options] transitions <file> --signal <s> [--start <t0>] [--end <t1>] [--max-events <n>]
+       wq [options] sample <file> --clock <s> --signals <s1,s2,...> [--edge rising|falling|either]
+                    [--reading before|after] [--start <t0>] [--end <t1>] [--max-events <n>]
        wq [options] crossings <file> --signal <s> --threshold <v> [--edge rising|falling|either]
                     [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
@@ -57,7 +60,7 @@ differences and printed them on stdout. A failure is one JSON diagnostic on stde
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 22] = [
+const FLAGS: [&str; 24] = [
     "format",
     "plot",
     "limit",
@@ -66,6 +69,8 @@ const FLAGS: [&str; 22] = [
     "filter",
     "signals",
     "signal",
+    "clock",
+    "reading",
     "start",
     "end",
     "threshold",
@@ -82,11 +87,12 @@ const FLAGS: [&str; 22] = [
     "high-fraction",
 ];
 
-const VERBS: [&str; 9] = [
+const VERBS: [&str; 10] = [
     "info",
     "signals",
     "slice",
     "transitions",
+    "sample",
     "crossings",
     "measure",
     "period",
@@ -121,6 +127,15 @@ pub enum Verb {
     },
     Transitions {
         signal: String,
+        start: Option<u64>,
+        end: Option<u64>,
+        max_events: usize,
+    },
+    Sample {
+        clock: String,
+        signals: Vec<String>,
+        edge: Edge,
+        reading: Reading,
         start: Option<u64>,
         end: Option<u64>,
         max_events: usize,
@@ -223,6 +238,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "signals" => signals(&own),
         "slice" => slice(&own),
         "transitions" => transitions(&own),
+        "sample" => sample(&own),
         "crossings" => crossings(&own),
         "period" => period(&own),
         "slew" => slew(&own),
@@ -484,6 +500,37 @@ fn transitions(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Transitions {
         signal: required("transitions", "signal", signal)?,
+        start,
+        end,
+        max_events,
+    })
+}
+
+fn sample(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut clock = None;
+    let mut signals = None;
+    let mut edge = Edge::Rising;
+    let mut reading = Reading::Before;
+    let mut start = None;
+    let mut end = None;
+    let mut max_events = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "clock" => clock = Some(name(flag, value)?),
+            "signals" => signals = Some(list(flag, value)?),
+            "edge" => edge = edge_value(flag, value)?,
+            "reading" => reading = reading_value(flag, value)?,
+            "start" => start = Some(tick(flag, value)?),
+            "end" => end = Some(tick(flag, value)?),
+            "max-events" => max_events = whole(flag, value)?,
+            _ => return Err(unexpected("sample", flag)),
+        }
+    }
+    Ok(Verb::Sample {
+        clock: required("sample", "clock", clock)?,
+        signals: required("sample", "signals", signals)?,
+        edge,
+        reading,
         start,
         end,
         max_events,
@@ -763,6 +810,16 @@ fn edge_value(flag: &str, value: &str) -> Result<Edge, Diagnostic> {
         "either" => Ok(Edge::Either),
         _ => Err(Diagnostic::usage(format!(
             "`--{flag}` expects rising, falling or either, got `{value}`"
+        ))),
+    }
+}
+
+fn reading_value(flag: &str, value: &str) -> Result<Reading, Diagnostic> {
+    match value {
+        "before" => Ok(Reading::Before),
+        "after" => Ok(Reading::After),
+        _ => Err(Diagnostic::usage(format!(
+            "`--{flag}` expects before or after, got `{value}`"
         ))),
     }
 }
