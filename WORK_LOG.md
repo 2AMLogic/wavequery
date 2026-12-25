@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #52**: model: share the VCD diff path and tick rules with assert and the WASM harness
+- **Issue #35** (closed): Share VCD signal-path and timescale rules between diff_vcd and the WASM harness instead of copying them
 - **PR #27**: feat: evaluate declarative waveform assertion manifests over sweeps
 - **Issue #26** (closed): Add declarative batch waveform assertion manifest runner over VCD and SPICE raw sweeps
 
