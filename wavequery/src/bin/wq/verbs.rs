@@ -1,4 +1,4 @@
-//! The seven verbs: what each asks of a file and how the answer is shaped.
+//! The single-file verbs: what each asks of a file and how the answer is shaped.
 
 use crate::args::{Bound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
@@ -81,6 +81,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             end,
             settling,
         } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
+        Verb::Diff(_) => unreachable!("`diff` reads two files; see `compare`"),
     }
 }
 

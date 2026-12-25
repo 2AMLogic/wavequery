@@ -6,8 +6,8 @@ Agent-first MIT Rust library and CLI for VCD and SPICE raw waveforms: analog mea
 
     cargo run --bin wq -- <verb> <file> [options]
 
-`wq` answers one question about one waveform file and prints it as **one
-line of JSON** on stdout, in a fixed field order. Every list is cut at a
+`wq` answers one question about a waveform file, or compares two, and prints
+the answer as **one line of JSON** on stdout, in a fixed field order. Every list is cut at a
 finite limit and says so, so an agent never receives an unbounded dump by
 accident. `wq --help` prints the synopsis.
 
@@ -49,7 +49,8 @@ accident. `wq --help` prints the synopsis.
 
 ### Names
 
-`wq signals` lists the names every other verb accepts.
+`wq signals` lists the names every other single-file verb accepts. `diff` has
+[its own spelling](#comparing-two-files).
 
 - A VCD signal is named by its scope path, its reference and its bit range:
   `top.clk`, `top.sink.data[0:7]`, `f.b.p.\pulse[7].a`. The name is matched
@@ -91,6 +92,7 @@ Options may come before or after the verb, written `--flag value` or
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
+| `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 
 Every document opens the same way. For a VCD:
 
@@ -212,6 +214,71 @@ is absent.
     wq measure dc.raw --signal 'v(in)' --start 0.25 --end 0.75
     {"format":"raw",...,"signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"peak_to_peak":0.5,"mean":0.5,"rms":0.520416499866533}
 
+### Comparing two files
+
+    wq diff <reference> <candidate> [--signals a,b] [--abs-tol v] [--rel-tol r]
+            [--time-tol fs] [--start t0] [--end t1] [--limit n]
+
+The exit status is the verdict: **0** when the candidate matches, **3** when it
+differs. The document is printed on stdout in both cases. `--format` and
+`--plot` apply to both files, so `--plot` selects the same index or name in
+each. Two VCD files or two rawfiles can be compared; one of each is
+`unsupported`. The comparison rules are those of the
+[`wavequery::diff`](src/diff.rs) library.
+
+- **Tolerances** are 0 unless given. Two real or complex samples match when
+  `|a - b| <= abs_tol + rel_tol * max(|a|, |b|)`. Simulator output written in
+  ASCII and in binary need not agree to the last bit, so give a small
+  `--rel-tol` such as `1e-9`.
+- **VCD:** every declaration of both files is compared, at physical times, so
+  the timescales may differ; both files need one. `--time-tol` is **in
+  femtoseconds** (`2000000` is 2 ns) and drops any disagreement that lasts no
+  longer than it, which includes an edge moved by that much and a short glitch.
+  `--start` and `--end` do not apply.
+- **Rawfiles:** every variable plotted against the scale is compared, linearly
+  interpolated, at the sample coordinates of both plots. The scale (the first
+  variable) is the axis, not a compared variable, and both plots must name it
+  alike. `--start` and `--end` narrow the range, in the units of the scale.
+  `--time-tol` does not apply.
+- A signal that only one side has is a difference, of kind `missing` (only in
+  the reference) or `extra` (only in the candidate). A signal named by
+  `--signals` that neither side has is `unknown_signal`. A name that two
+  signals of one file share is `ambiguous_signal` when both files have it,
+  never resolved to the first of them.
+
+**Only the shared range is compared**, and `range` states it. Data outside it
+does not affect the verdict, so a candidate that ends early can pass: compare
+`range` with the `end_fs`, or `start` and `end`, of each file. A VCD range is
+half-open and ends at the earlier last timestamp, so a **VCD difference first
+appearing at the last compared tick is not detected**.
+
+**Names** are escaped so that `--signals`, a comma-separated list, takes any
+name `diff` prints. A comma in a name is `\,`. A VCD name also escapes each
+literal dot, bracket and backslash in a scope or reference name with a
+backslash (`top.sub\.clk` is the signal `sub.clk` of `top`), unlike `wq
+signals`; bit ranges are as usual (`top.bus[3:0]`). A rawfile name escapes a
+backslash as `\\`. `#<n>` is not accepted, because an index need not mean the
+same signal in both files.
+
+`signals` holds a mismatch count for each compared name, in name order, and
+`mismatches` the differences ordered by name, then time. `--limit` cuts each of
+the two lists; `signal_count` and `total_mismatches` stay exact, and
+`truncated` is true when either list is cut.
+
+    wq diff good.vcd bad.vcd
+    {"format":"vcd","reference":{"format":"vcd","file":"good.vcd","timescale":{"magnitude":1,"unit":"ns"},"end_fs":40000000},"candidate":{"format":"vcd","file":"bad.vcd","timescale":{"magnitude":1,"unit":"ns"},"end_fs":40000000},"pass":false,"time_tol_fs":0,"abs_tol":0.0,"rel_tol":0.0,"range":{"start_fs":0,"end_fs":40000000},"limit":1000,"signal_count":1,"total_mismatches":1,"signals":[{"name":"top.clk","mismatches":1}],"mismatches":[{"signal":"top.clk","kind":"value","start_fs":10000000,"end_fs":12000000}],"truncated":false}
+
+A VCD interval is half-open. Its `kind` is `value`, `undefined` (only one side
+has written the signal yet), `missing`, `extra`, `kind` (real against logic) or
+`width`, which adds `expected_width` and `actual_width`; the last four have a
+`null` interval.
+
+A rawfile document gives each side its `plot` and `scale`. A rawfile interval
+is inclusive, from the first to the last failing sample coordinate:
+
+    wq diff tests/fixtures/ac_ascii.raw tests/fixtures/ac_binary.raw --rel-tol 1e-9
+    {"format":"raw","reference":{...},"candidate":{...},"pass":true,"abs_tol":0.0,"rel_tol":1e-9,"range":{"start":1.0,"end":100.0},"limit":1000,"signal_count":3,"total_mismatches":0,"signals":[{"name":"i(v1)","mismatches":0},{"name":"v(in)","mismatches":0},{"name":"v(out)","mismatches":0}],"mismatches":[],"truncated":false}
+
 ### Errors
 
 A failed query prints nothing on stdout and one diagnostic on stderr, then
@@ -227,12 +294,13 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD |
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, or a `measure` window leaves the sampled range |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure` window leaves the sampled range, or `diff` has no range to compare |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
 | 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings` or `measure` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
-Exit status 0 means the document on stdout answers the query.
+Exit status 0 means the document on stdout answers the query. `diff` exits 3,
+with its document on stdout and nothing on stderr, when the traces differ.

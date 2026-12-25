@@ -1,6 +1,8 @@
-//! `wq`: query a VCD or a SPICE rawfile as one bounded JSON document.
+//! `wq`: query or compare VCD files and SPICE rawfiles, answering with one
+//! bounded JSON document.
 
 mod args;
+mod compare;
 mod diagnostic;
 mod json;
 mod source;
@@ -10,6 +12,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use diagnostic::{Code, Diagnostic};
+
+/// The exit status of a completed `diff` that found differences.
+const DIFFERENT: u8 = 3;
 
 fn main() -> ExitCode {
     let cli = match args::parse(std::env::args_os().skip(1)) {
@@ -24,14 +29,31 @@ fn main() -> ExitCode {
         Ok(source) => source,
         Err(diagnostic) => return fail(diagnostic),
     };
+    if let args::Verb::Diff(request) = &cli.verb {
+        let candidate = source::load(&request.candidate, cli.format, cli.plot.as_deref());
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(diagnostic) => return fail(diagnostic),
+        };
+        return match compare::run(&source, &candidate, request) {
+            Ok(report) if report.pass() => print(&report, ExitCode::SUCCESS),
+            Ok(report) => print(&report, ExitCode::from(DIFFERENT)),
+            Err(diagnostic) => fail(diagnostic),
+        };
+    }
     let report = match verbs::run(&source, &cli.verb) {
         Ok(report) => report,
         Err(diagnostic) => return fail(diagnostic),
     };
+    print(&report, ExitCode::SUCCESS)
+}
+
+/// The document on stdout and `status`, unless it cannot be written.
+fn print(report: &impl serde::Serialize, status: ExitCode) -> ExitCode {
     let mut stdout = io::stdout().lock();
-    let written = serde_json::to_writer(&mut stdout, &report).and_then(|()| finish(&mut stdout));
+    let written = serde_json::to_writer(&mut stdout, report).and_then(|()| finish(&mut stdout));
     match written {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => status,
         Err(error) => {
             fail(Code::CannotWriteOutput.with(format!("cannot write the result: {error}")))
         }
