@@ -1,6 +1,6 @@
 //! Analog measurements on a signal that is linear between samples:
-//! interpolated threshold crossings, time-weighted window statistics and
-//! settling time.
+//! interpolated threshold crossings, time-weighted window statistics,
+//! settling time and transition time.
 //!
 //! A [`Waveform`] pairs a strictly increasing time slice with a value slice,
 //! so the measurements need no reader. Each treats the window as part of the
@@ -254,6 +254,180 @@ impl<'a> Waveform<'a> {
         Ok(settled)
     }
 
+    /// The first transition between two levels in the closed window
+    /// `[start, end]`, which must lie inside the sampled range.
+    ///
+    /// # Levels and thresholds
+    ///
+    /// The levels are those of [`TransitionSpec::levels`], or else the values
+    /// of the signal at the two ends of the window. The thresholds lie at
+    /// [`TransitionSpec::fractions`] of the way from the low level to the high
+    /// one, whichever direction the signal moves in.
+    ///
+    /// # Direction
+    ///
+    /// With levels from the window ends, the signal is rising when it ends
+    /// above where it started and falling when it ends below. There is no
+    /// transition when the two are equal, or differ by less than 0.15 of the
+    /// peak-to-peak value in the window, as after a pulse that returns to
+    /// about where it began. With explicit levels both directions are
+    /// searched, and the edge that reaches its second threshold first is
+    /// reported.
+    ///
+    /// # Repeated crossings
+    ///
+    /// A rising edge ends at the first rising crossing of the high threshold
+    /// that follows a rising crossing of the low one, and starts at the last
+    /// such crossing of the low threshold before that end. A falling edge is
+    /// the mirror image. So ringing after the signal first arrives, and
+    /// excursions across the first threshold before it finally leaves, do
+    /// not lengthen the transition. Crossings are those of
+    /// [`Self::crossings`], where equality belongs to the upper side, and
+    /// both must lie in the window.
+    ///
+    /// An error when a fraction or a level is unusable. A window that holds
+    /// no complete transition is not an error: see [`Transition::edge`].
+    pub fn transition(
+        &self,
+        start: f64,
+        end: f64,
+        spec: &TransitionSpec,
+    ) -> Result<Transition, Error> {
+        self.transition_in(TimeBound::Binary(start), TimeBound::Binary(end), spec)
+    }
+
+    /// [`Self::transition`] over a window whose bounds can retain exact decimal
+    /// coordinates.
+    pub fn transition_in(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        spec: &TransitionSpec,
+    ) -> Result<Transition, Error> {
+        let (low_fraction, high_fraction) = spec.fractions;
+        if !(0.0 < low_fraction && low_fraction < high_fraction && high_fraction < 1.0) {
+            return Err(Error::Fractions {
+                low: low_fraction,
+                high: high_fraction,
+            });
+        }
+        if let Some((low, high)) = spec.levels {
+            for level in [low, high] {
+                if !level.is_finite() {
+                    return Err(Error::NonFiniteLevel(level));
+                }
+            }
+            if low >= high {
+                return Err(Error::LevelOrder { low, high });
+            }
+        }
+        self.check_window(start, end)?;
+
+        let ((low, high), directions, unusable) = match spec.levels {
+            Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
+            None => {
+                let mut corners = self.indexed_corners(start, end);
+                let first = corners.next().expect("validated window has a corner").value;
+                let last = corners.last().map_or(first, |corner| corner.value);
+                let step = (last - first).abs();
+                let unusable = if first == last {
+                    Some(NoTransition::NoStep)
+                } else if step < MIN_STEP_OF_PEAK_TO_PEAK * self.stats_in(start, end)?.peak_to_peak
+                {
+                    Some(NoTransition::StepTooSmall)
+                } else {
+                    None
+                };
+                let direction: &[Edge] = if last > first {
+                    &[Edge::Rising]
+                } else {
+                    &[Edge::Falling]
+                };
+                ((first.min(last), first.max(last)), direction, unusable)
+            }
+        };
+        let edge = match unusable {
+            Some(reason) => Err(reason),
+            None => {
+                let at = |fraction| linear_at(fraction, 0.0, 1.0, low, high);
+                let thresholds = (at(low_fraction), at(high_fraction));
+                self.first_edge(start, end, thresholds, directions)?
+            }
+        };
+        Ok(Transition {
+            low_level: low,
+            high_level: high,
+            edge,
+        })
+    }
+
+    /// The edge in one of `directions` that completes first in the window.
+    fn first_edge(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        (low, high): (f64, f64),
+        directions: &[Edge],
+    ) -> Result<Result<TransitionEdge, NoTransition>, Error> {
+        let mut best: Option<(BigRational, TransitionEdge)> = None;
+        let (mut low_crossed, mut high_crossed) = (false, false);
+        for &direction in directions {
+            let (from_level, to_level) = match direction {
+                Edge::Falling => (high, low),
+                _ => (low, high),
+            };
+            let search = |level| -> Result<_, Error> {
+                let mut crossings = self.crossings(level).edge(direction).iter()?;
+                Ok(std::iter::from_fn(move || crossings.next_crossing())
+                    .skip_while(move |event| event.compare_bound(start).is_lt())
+                    .take_while(move |event| !event.compare_bound(end).is_gt()))
+            };
+            let mut departures = search(from_level)?.peekable();
+            let mut departure: Option<EventTime> = None;
+            let mut arrived = false;
+            for arrival in search(to_level)? {
+                arrived = true;
+                let arrival_time = arrival.exact_time();
+                while let Some(event) = departures.next_if(|d| d.exact_time() <= arrival_time) {
+                    departure = Some(event);
+                }
+                let Some(departure) = departure else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(time, _)| arrival_time < *time) {
+                    let transition_time = (&arrival_time - departure.exact_time())
+                        .to_f64()
+                        .expect("duration converts to floating point");
+                    let edge = TransitionEdge {
+                        direction,
+                        from_level,
+                        to_level,
+                        from: departure,
+                        to: arrival,
+                        transition_time,
+                        average_slope: (to_level - from_level) / transition_time,
+                    };
+                    best = Some((arrival_time, edge));
+                }
+                break;
+            }
+            let departed = departure.is_some() || departures.next().is_some();
+            let (from_is_low, to_is_low) = (from_level == low, to_level == low);
+            low_crossed |= (from_is_low && departed) || (to_is_low && arrived);
+            high_crossed |= (!from_is_low && departed) || (!to_is_low && arrived);
+        }
+        Ok(match best {
+            Some((_, edge)) => Ok(edge),
+            None => Err(match (low_crossed, high_crossed) {
+                (false, false) => NoTransition::NeitherThresholdCrossed,
+                (false, true) => NoTransition::LowThresholdNotCrossed,
+                // A signal that crosses both thresholds travels between them,
+                // which is a complete edge, so the low one alone was crossed.
+                (true, _) => NoTransition::HighThresholdNotCrossed,
+            }),
+        })
+    }
+
     /// Whether the signal is within `[low, high]` at `corner`, bounds
     /// included. Between samples the decision is made exactly on the original
     /// segment, not on a rounded interpolated value or crossing time.
@@ -348,6 +522,81 @@ impl<'a> Waveform<'a> {
             .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
     }
+}
+
+/// With levels taken from the window ends, a step smaller than this part of the
+/// peak-to-peak value is not a transition. Being relative, it holds at any
+/// amplitude.
+const MIN_STEP_OF_PEAK_TO_PEAK: f64 = 0.15;
+
+/// What [`Waveform::transition`] measures between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionSpec {
+    /// The low and high level, finite and in that order; the values at the
+    /// window ends when `None`.
+    pub levels: Option<(f64, f64)>,
+    /// Where the low and high threshold lie between the levels, with
+    /// `0 < low < high < 1`. Zero and one are refused: a threshold on a level
+    /// the signal rests at has no well-defined crossing.
+    pub fractions: (f64, f64),
+}
+
+impl Default for TransitionSpec {
+    /// The 10 % to 90 % transition between the values at the window ends.
+    fn default() -> Self {
+        Self {
+            levels: None,
+            fractions: (0.1, 0.9),
+        }
+    }
+}
+
+/// The answer of [`Waveform::transition`].
+#[derive(Clone, Copy, Debug)]
+pub struct Transition {
+    /// The low level that was used.
+    pub low_level: f64,
+    /// The high level that was used.
+    pub high_level: f64,
+    /// The measured edge, or why there is none.
+    pub edge: Result<TransitionEdge, NoTransition>,
+}
+
+/// One complete edge, from one threshold to the other.
+#[derive(Clone, Copy, Debug)]
+pub struct TransitionEdge {
+    /// [`Edge::Rising`] or [`Edge::Falling`], never [`Edge::Either`].
+    pub direction: Edge,
+    /// The threshold the edge leaves: the low one when rising.
+    pub from_level: f64,
+    /// The threshold the edge reaches.
+    pub to_level: f64,
+    /// When the signal crosses `from_level`.
+    pub from: EventTime,
+    /// When the signal crosses `to_level`.
+    pub to: EventTime,
+    /// The time between the two crossings, rounded once from their exact
+    /// positions, so it can differ from `to.time() - from.time()`.
+    pub transition_time: f64,
+    /// `(to_level - from_level) / transition_time`, negative when falling.
+    pub average_slope: f64,
+}
+
+/// Why a window holds no complete transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTransition {
+    /// The signal has the same value at both window ends, so they give no
+    /// levels.
+    NoStep,
+    /// The values at the window ends differ by less than 0.15 of the
+    /// peak-to-peak value.
+    StepTooSmall,
+    /// The window holds no crossing of either threshold.
+    NeitherThresholdCrossed,
+    /// The window holds no crossing of the low threshold.
+    LowThresholdNotCrossed,
+    /// The window holds no crossing of the high threshold.
+    HighThresholdNotCrossed,
 }
 
 /// A native waveform coordinate or an exact user-supplied tick count.
@@ -668,6 +917,27 @@ impl EventTime {
         self.rounded
     }
 
+    /// The position of the event on its original segment, without rounding.
+    fn exact_time(self) -> BigRational {
+        match self.segment {
+            Some(LevelCrossing {
+                t0,
+                t1,
+                v0,
+                v1,
+                level,
+            }) => exact_value_at(&rational(level), (v0, v1, t0, t1)),
+            None => rational(self.rounded),
+        }
+    }
+
+    fn compare_bound(self, bound: TimeBound<'_>) -> Ordering {
+        match bound {
+            TimeBound::Binary(at) => self.compare_time(at),
+            TimeBound::Exact(at) => self.compare_rational_time(at),
+        }
+    }
+
     /// Orders the event against a finite time on the original segment, before
     /// rounding its timestamp. An event can round to a tick on either side.
     pub fn compare_time(self, at: f64) -> Ordering {
@@ -800,8 +1070,23 @@ pub enum Error {
     /// A width (`hysteresis` or `tolerance`) is negative or not finite. Holds
     /// the width.
     NegativeWidth(f64),
-    /// A level (`threshold` or `target`) is not finite. Holds the level.
+    /// A level (`threshold`, `target` or a transition level) is not finite.
+    /// Holds the level.
     NonFiniteLevel(f64),
+    /// The low level of a transition is not below the high one.
+    LevelOrder {
+        /// The level given as low.
+        low: f64,
+        /// The level given as high.
+        high: f64,
+    },
+    /// The fractions of a transition are not `0 < low < high < 1`.
+    Fractions {
+        /// The fraction given as low.
+        low: f64,
+        /// The fraction given as high.
+        high: f64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -820,6 +1105,13 @@ impl fmt::Display for Error {
             ),
             Self::NegativeWidth(width) => write!(f, "width {width} must be finite and nonnegative"),
             Self::NonFiniteLevel(level) => write!(f, "level {level} must be finite"),
+            Self::LevelOrder { low, high } => {
+                write!(f, "low level {low} must be below high level {high}")
+            }
+            Self::Fractions { low, high } => write!(
+                f,
+                "fractions {low} and {high} must satisfy 0 < low < high < 1"
+            ),
         }
     }
 }
@@ -1236,5 +1528,197 @@ mod tests {
             step.crossings(f64::NAN).iter().unwrap_err(),
             Error::NonFiniteLevel(_)
         ));
+    }
+
+    fn transition_of(time: &[f64], value: &[f64], spec: &TransitionSpec) -> Transition {
+        waveform(time, value)
+            .transition(time[0], time[time.len() - 1], spec)
+            .expect("valid request")
+    }
+
+    fn levels(low: f64, high: f64) -> TransitionSpec {
+        TransitionSpec {
+            levels: Some((low, high)),
+            ..TransitionSpec::default()
+        }
+    }
+
+    #[test]
+    fn a_linear_ramp_takes_eight_tenths_of_its_ramp_time() {
+        let time = [0.0, 2.0, 12.0, 16.0];
+        for (value, direction, from, to) in [
+            ([0.0, 0.0, 10.0, 10.0], Edge::Rising, 1.0, 9.0),
+            ([10.0, 10.0, 0.0, 0.0], Edge::Falling, 9.0, 1.0),
+        ] {
+            for spec in [TransitionSpec::default(), levels(0.0, 10.0)] {
+                let found = transition_of(&time, &value, &spec);
+                assert_eq!((found.low_level, found.high_level), (0.0, 10.0));
+                let edge = found.edge.expect("a complete ramp");
+                assert_eq!(edge.direction, direction);
+                assert_eq!((edge.from_level, edge.to_level), (from, to));
+                assert_eq!((edge.from.time(), edge.to.time()), (3.0, 11.0));
+                assert_eq!(edge.transition_time, 8.0);
+                assert_eq!(edge.average_slope, (to - from) / 8.0);
+            }
+        }
+    }
+
+    #[test]
+    fn an_exponential_step_takes_ln_9_time_constants() {
+        // With unit time constant |v''/v'| = 1, so a chord of width h puts
+        // each crossing within h²/8 · e^(2h) of the true one.
+        let h = 1e-3_f64;
+        let bound = 2.0 * h * h / 8.0 * (2.0 * h).exp();
+        for (start, end) in [(0.0, 1.0), (1.0, 0.0)] {
+            let (time, value) = sampled(|t| end + (start - end) * (-t).exp());
+            let edge = transition_of(&time, &value, &levels(0.0, 1.0))
+                .edge
+                .expect("a complete step");
+            assert_close(edge.transition_time, 9.0_f64.ln(), bound);
+        }
+    }
+
+    #[test]
+    fn a_transition_does_not_depend_on_the_amplitude() {
+        let (time, value) = sampled(|t| 1.0 - (-t).exp());
+        let volts = transition_of(&time, &value, &TransitionSpec::default())
+            .edge
+            .unwrap();
+        for scale in [1e-9, -1e-9, 1e-15] {
+            let scaled: Vec<f64> = value.iter().map(|v| v * scale).collect();
+            let edge = transition_of(&time, &scaled, &TransitionSpec::default())
+                .edge
+                .expect("a small step is still a step");
+            let expected = if scale > 0.0 {
+                Edge::Rising
+            } else {
+                Edge::Falling
+            };
+            assert_eq!(edge.direction, expected);
+            assert_close(edge.transition_time, volts.transition_time, 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_complete_transition_says_why() {
+        let reason = |time: &[f64], value: &[f64], spec: &TransitionSpec| {
+            transition_of(time, value, spec)
+                .edge
+                .expect_err("no complete transition")
+        };
+        let flat = [1.0, 1.0, 1.0];
+        let time = [0.0, 1.0, 2.0];
+        assert_eq!(
+            reason(&time, &flat, &TransitionSpec::default()),
+            NoTransition::NoStep
+        );
+        assert_eq!(
+            reason(&time, &flat, &levels(0.0, 1.0)),
+            NoTransition::NeitherThresholdCrossed
+        );
+        assert_eq!(
+            reason(&time, &[0.0, 1.0, 0.1], &TransitionSpec::default()),
+            NoTransition::StepTooSmall
+        );
+        // The window ends at half of the given swing, or starts half way.
+        assert_eq!(
+            reason(&time, &[0.0, 0.3, 0.5], &levels(0.0, 1.0)),
+            NoTransition::HighThresholdNotCrossed
+        );
+        assert_eq!(
+            reason(&time, &[0.5, 0.7, 1.0], &levels(0.0, 1.0)),
+            NoTransition::LowThresholdNotCrossed
+        );
+    }
+
+    #[test]
+    fn a_ringing_step_is_measured_on_the_edge_that_first_arrives() {
+        // Crosses 1 up, down and up again before it leaves for 9, then rings
+        // back below 9 and below 1.
+        let time: Vec<f64> = (0..10).map(f64::from).collect();
+        let rising = [0.0, 2.0, 0.0, 2.0, 10.0, 8.0, 12.0, 0.0, 10.0, 10.0];
+        let falling = rising.map(|v| 10.0 - v);
+        for (value, direction) in [(rising, Edge::Rising), (falling, Edge::Falling)] {
+            for spec in [TransitionSpec::default(), levels(0.0, 10.0)] {
+                let edge = transition_of(&time, &value, &spec).edge.unwrap();
+                assert_eq!(edge.direction, direction);
+                assert_eq!((edge.from.time(), edge.to.time()), (2.5, 3.875));
+                assert_eq!(edge.transition_time, 1.375);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_levels_report_the_edge_that_completes_first() {
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0];
+        for (value, direction) in [
+            ([0.0, 10.0, 10.0, 0.0, 0.0], Edge::Rising),
+            ([10.0, 0.0, 0.0, 10.0, 10.0], Edge::Falling),
+        ] {
+            let edge = transition_of(&time, &value, &levels(0.0, 10.0))
+                .edge
+                .unwrap();
+            assert_eq!(edge.direction, direction);
+            assert_eq!(edge.transition_time, 0.8);
+        }
+        // Neither edge covers the thresholds of a swing twice the signal's.
+        let edge = transition_of(&time, &[10.0, 5.0, 0.0, 10.0, 10.0], &levels(0.0, 20.0))
+            .edge
+            .unwrap_err();
+        assert_eq!(edge, NoTransition::HighThresholdNotCrossed);
+    }
+
+    #[test]
+    fn a_transition_uses_only_crossings_inside_the_window() {
+        let time = [0.0, 10.0];
+        let value = [0.0, 10.0];
+        let ramp = waveform(&time, &value);
+        let spec = levels(0.0, 10.0);
+        let edge = |start, end| ramp.transition(start, end, &spec).unwrap().edge;
+        assert_eq!(edge(1.0, 9.0).unwrap().transition_time, 8.0);
+        assert_eq!(
+            edge(1.5, 9.0).unwrap_err(),
+            NoTransition::LowThresholdNotCrossed
+        );
+        assert_eq!(
+            edge(1.0, 8.5).unwrap_err(),
+            NoTransition::HighThresholdNotCrossed
+        );
+        // Default levels follow the window: 10 % to 90 % of [2, 7].
+        let found = ramp
+            .transition(2.0, 7.0, &TransitionSpec::default())
+            .unwrap();
+        assert_eq!((found.low_level, found.high_level), (2.0, 7.0));
+        assert_eq!(found.edge.unwrap().transition_time, 4.0);
+    }
+
+    #[test]
+    fn unusable_transition_requests_are_errors() {
+        let ramp = waveform(&[0.0, 1.0], &[0.0, 1.0]);
+        let error = |spec: TransitionSpec| ramp.transition(0.0, 1.0, &spec).unwrap_err();
+        for fractions in [
+            (-0.1, 0.9),
+            (0.1, 1.1),
+            (0.9, 0.1),
+            (0.5, 0.5),
+            (0.0, 0.9),
+            (0.1, 1.0),
+            (f64::NAN, 0.9),
+        ] {
+            let spec = TransitionSpec {
+                fractions,
+                ..TransitionSpec::default()
+            };
+            assert!(
+                matches!(error(spec), Error::Fractions { .. }),
+                "{fractions:?}"
+            );
+        }
+        for (low, high) in [(f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            assert!(matches!(error(levels(low, high)), Error::NonFiniteLevel(_)));
+        }
+        for (low, high) in [(1.0, 0.0), (1.0, 1.0)] {
+            assert_eq!(error(levels(low, high)), Error::LevelOrder { low, high });
+        }
     }
 }

@@ -25,7 +25,7 @@ accident. `wq --help` prints the synopsis.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
   document reports, or `null` when the file has none. `slice`, `transitions`
   and `sample` take whole ticks, as `period` does for a one-bit signal.
-  `crossings`, `measure` and `period` on a `real` signal take tick counts
+  `crossings`, `measure`, `slew` and `period` on a `real` signal take tick counts
   as numbers, because an interpolated time falls between ticks. Both analog
   verbs report `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
@@ -93,6 +93,7 @@ Options may come before or after the verb, written `--flag value` or
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
+| `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 
@@ -215,6 +216,53 @@ is absent.
 
     wq measure dc.raw --signal 'v(in)' --start 0.25 --end 0.75
     {"format":"raw",...,"signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"peak_to_peak":0.5,"mean":0.5,"rms":0.520416499866533}
+
+### Transition time
+
+`slew` times one edge of a real signal, from one threshold to another, inside
+the closed window:
+
+    wq slew tran.raw --signal 'v(in)'
+    {"format":"raw",...,"signal":"v(in)","start":0.0,"end":5.999999999999999e-6,"low_level":0.0,"high_level":1.0,"low_fraction":0.1,"high_fraction":0.9,"direction":"rising","from_level":0.1,"to_level":0.9,"from_time":1e-7,"to_time":9e-7,"transition_time":8e-7,"average_slope":1000000.0000000001,"reason":null}
+
+The library form is [`Waveform::transition`](src/analog.rs).
+
+**Levels.** `--low` and `--high`, given together, are the two levels; they must
+be finite and `low < high`. Without them the levels are the values of the
+signal at the two ends of the window. `--low-fraction` (0.1) and
+`--high-fraction` (0.9) place the thresholds between the levels, counted from
+the low one in both directions, with `0 < low < high < 1`. Zero and one are
+refused because a threshold on a level the signal rests at has no
+well-defined crossing.
+
+**Direction.** With levels from the window ends, the signal rises when it ends
+above where it started and falls when it ends below. With explicit levels both
+directions are searched and the edge that reaches its second threshold first
+is reported.
+
+**Repeated crossings.** A rising edge ends at the first rising crossing of the
+high threshold that follows a rising crossing of the low one, and starts at
+the last such crossing of the low threshold before that end. A falling edge is
+the mirror image. Ringing after the signal first arrives, and excursions
+across the first threshold before it finally leaves, do not lengthen the
+transition. Crossings are those of `crossings` without hysteresis, so a level
+equal to a sample belongs to the side above it.
+
+`from_level` and `from_time` are where the edge leaves, `to_level` and
+`to_time` where it arrives; `average_slope` is their quotient, negative when
+falling. When the window holds no complete transition, `direction` through
+`average_slope` are `null` and `reason` says why:
+
+| `reason` | Meaning |
+| -------- | ------- |
+| `no_step` | levels from the window ends, and the two are equal |
+| `step_too_small` | levels from the window ends, and they differ by less than 0.15 of the peak-to-peak value |
+| `neither_threshold_crossed` | neither threshold is crossed in the window |
+| `low_threshold_not_crossed` | the low threshold is not crossed |
+| `high_threshold_not_crossed` | the high threshold is not crossed |
+
+No limit is on the amplitude itself: a step of 1 nA is measured like a step of
+1 V. The answer is a fixed set of fields, so it takes no `--limit`.
 
 ### Period, duty cycle and jitter
 
@@ -359,11 +407,11 @@ exits nonzero:
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
 | 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
-| 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values; those or `period` on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, a `measure` window leaves the sampled range, or `diff` has no range to compare |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, or `diff` has no range to compare |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure` or `period` |
-| 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period` |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,
