@@ -13,6 +13,7 @@ use std::fmt::Display;
 use wavequery::analog::{self, Edge, SettlingEntry, TimeBound, Waveform};
 use wavequery::model::{BitRange, Logic, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
+use wavequery::sample::{sample as sample_edges, Reading};
 use wavequery::spice_raw::{Plot, Signal};
 
 pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
@@ -35,6 +36,26 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             end,
             max_events,
         } => transitions(source, signal, *start, *end, *max_events),
+        Verb::Sample {
+            clock,
+            signals,
+            edge,
+            reading,
+            start,
+            end,
+            max_events,
+        } => sample_vcd(
+            source,
+            &Sampling {
+                clock,
+                signals,
+                edge: *edge,
+                reading: *reading,
+                start: *start,
+                end: *end,
+                max_events: *max_events,
+            },
+        ),
         Verb::Crossings {
             signal,
             threshold,
@@ -93,6 +114,7 @@ enum Report<'a> {
     SignalsRaw(SignalsRaw<'a>),
     Slice(Slice<'a>),
     Transitions(Transitions<'a>),
+    Sampled(Sampled<'a>),
     Crossings(Crossings<'a>),
     Measure(Measure<'a>),
     Period(Box<Period<'a>>),
@@ -264,6 +286,33 @@ struct Transitions<'a> {
 struct Change<'a> {
     at: u64,
     value: Sample<'a>,
+}
+
+#[derive(Serialize)]
+struct Sampled<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    clock: SliceSignal,
+    /// The selected signals, each once, in the order given.
+    signals: Vec<SliceSignal>,
+    edge: Edge,
+    reading: Reading,
+    start: u64,
+    end: u64,
+    max_events: usize,
+    rows: Vec<EdgeRow<'a>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct EdgeRow<'a> {
+    at: u64,
+    /// `rising` or `falling`.
+    edge: Edge,
+    /// `false` when the clock was `x` or `z` before the edge.
+    clean: bool,
+    /// In the order of `signals`; `null` before a signal's first value.
+    values: Vec<Option<Sample<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -575,6 +624,88 @@ fn vcd_slice<'a>(
         events,
         truncated,
     })
+}
+
+/// A `sample` query as the command line asks it.
+struct Sampling<'q> {
+    clock: &'q str,
+    signals: &'q [String],
+    edge: Edge,
+    reading: Reading,
+    start: Option<u64>,
+    end: Option<u64>,
+    max_events: usize,
+}
+
+fn sample_vcd<'a>(source: &'a Source, query: &Sampling<'_>) -> Result<Report<'a>, Diagnostic> {
+    let vcd = source.vcd("sample")?;
+    let clock = vcd.select(&source.file, query.clock)?;
+    let width = vcd.trace.declarations()[clock.index].width;
+    if clock.real || width != 1 {
+        let what = if clock.real {
+            "a real signal".to_owned()
+        } else {
+            format!("{width} bits wide")
+        };
+        return Err(Code::Unsupported.with(format!(
+            "`{}` is {what}; a clock is a one-bit signal",
+            clock.name
+        )));
+    }
+    let (start, end) = window(
+        query.start.unwrap_or(0),
+        query.end.unwrap_or(vcd.trace.end_time),
+    )?;
+    let selected = select_unique(
+        query.signals,
+        |name| vcd.select(&source.file, name),
+        |a, b| a.signal == b.signal,
+    )?;
+    let ids: Vec<_> = selected.iter().map(|selection| selection.signal).collect();
+    let table = sample_edges(
+        &vcd.trace,
+        clock.signal,
+        &ids,
+        query.edge,
+        query.reading,
+        start,
+        end,
+        query.max_events,
+    );
+    Ok(Report::Sampled(Sampled {
+        context: source.context(),
+        clock: SliceSignal {
+            index: clock.index,
+            name: clock.name,
+        },
+        signals: selected
+            .into_iter()
+            .map(|selection| SliceSignal {
+                index: selection.index,
+                name: selection.name,
+            })
+            .collect(),
+        edge: query.edge,
+        reading: query.reading,
+        start,
+        end,
+        max_events: query.max_events,
+        rows: table
+            .rows
+            .into_iter()
+            .map(|row| EdgeRow {
+                at: row.edge.time,
+                edge: row.edge.direction,
+                clean: row.edge.clean,
+                values: row
+                    .values
+                    .into_iter()
+                    .map(|value| value.map(Sample::Logic))
+                    .collect(),
+            })
+            .collect(),
+        truncated: table.truncated,
+    }))
 }
 
 fn raw_slice<'a>(

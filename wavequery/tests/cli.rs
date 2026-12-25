@@ -2625,6 +2625,237 @@ fn point_measurement_agrees_with_the_crossing_at_the_same_coordinate() {
     }
 }
 
+/// A two-bit counter. Each rising edge of `clk` shares its tick with the
+/// count it produces; `strobe` glitches between two edges.
+const SAMPLED: &str = "$timescale 1 ns $end $scope module top $end \
+    $var wire 1 ! clk $end $var reg 2 \" count [1:0] $end \
+    $var wire 1 # strobe $end $var wire 1 $ late $end \
+    $var wire 8 % bus $end $var real 64 & level $end \
+    $upscope $end $enddefinitions $end \
+    #0 0! b00 \" 0# \
+    #5 1! b01 \" \
+    #10 0! \
+    #12 1# #13 0# \
+    #15 1! b10 \" \
+    #20 0! 1$ \
+    #25 1! b11 \" \
+    #30 0!";
+
+fn sample_args<'a>(file: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    with(
+        &[
+            "sample",
+            file,
+            "--clock",
+            "top.clk",
+            "--signals",
+            "top.count[1:0],top.strobe",
+        ],
+        extra,
+    )
+}
+
+/// `[at, edge, clean, values]` of every row.
+fn rows(document: &Value) -> Value {
+    document["rows"]
+        .as_array()
+        .expect("a row list")
+        .iter()
+        .map(|row| json!([row["at"], row["edge"], row["clean"], row["values"]]))
+        .collect()
+}
+
+#[test]
+fn sample_rows_match_the_counter_table_for_each_edge_and_reading() {
+    let file = Scratch::write("sampled.vcd", SAMPLED);
+    let file = file.arg();
+    let (stdout, _) = ok(&sample_args(&file, &["--end", "5"]));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":1,"unit":"ns"}},"#,
+            r#""clock":{{"index":0,"name":"top.clk"}},"#,
+            r#""signals":[{{"index":1,"name":"top.count[1:0]"}},{{"index":2,"name":"top.strobe"}}],"#,
+            r#""edge":"rising","reading":"before","start":0,"end":5,"max_events":1000,"#,
+            r#""rows":[{{"at":5,"edge":"rising","clean":true,"values":["00","0"]}}],"#,
+            r#""truncated":false}}"#
+        ),
+        file
+    ) + "\n";
+    assert_eq!(stdout, expected);
+
+    let table = |extra: &[&str]| rows(&ok(&sample_args(&file, extra)).1);
+    assert_eq!(
+        table(&[]),
+        json!([
+            [5, "rising", true, ["00", "0"]],
+            [15, "rising", true, ["01", "0"]],
+            [25, "rising", true, ["10", "0"]],
+        ])
+    );
+    assert_eq!(
+        table(&["--reading", "after"]),
+        json!([
+            [5, "rising", true, ["01", "0"]],
+            [15, "rising", true, ["10", "0"]],
+            [25, "rising", true, ["11", "0"]],
+        ])
+    );
+    assert_eq!(
+        table(&["--edge", "falling"]),
+        json!([
+            [10, "falling", true, ["01", "0"]],
+            [20, "falling", true, ["10", "0"]],
+            [30, "falling", true, ["11", "0"]],
+        ])
+    );
+    assert_eq!(
+        table(&["--edge", "either"]),
+        json!([
+            [5, "rising", true, ["00", "0"]],
+            [10, "falling", true, ["01", "0"]],
+            [15, "rising", true, ["01", "0"]],
+            [20, "falling", true, ["10", "0"]],
+            [25, "rising", true, ["10", "0"]],
+            [30, "falling", true, ["11", "0"]],
+        ])
+    );
+}
+
+#[test]
+fn sample_omits_a_glitch_that_slice_shows() {
+    let file = Scratch::write("sampled.vcd", SAMPLED);
+    let file = file.arg();
+    for reading in ["before", "after"] {
+        let (_, document) = ok(&sample_args(
+            &file,
+            &["--edge", "either", "--reading", reading],
+        ));
+        for row in document["rows"].as_array().unwrap() {
+            assert_eq!(row["values"][1], "0", "{row}");
+        }
+    }
+    let (_, slice) = ok(&[
+        "slice",
+        &file,
+        "--signals",
+        "top.strobe",
+        "--start",
+        "0",
+        "--end",
+        "30",
+    ]);
+    assert_eq!(times(&slice), [json!(0), json!(12), json!(13)]);
+}
+
+#[test]
+fn sample_window_ends_nulls_and_row_limits() {
+    let file = Scratch::write("sampled.vcd", SAMPLED);
+    let file = file.arg();
+    // Edges exactly at both ends, the first judged by the value before it.
+    let (_, document) = ok(&sample_args(&file, &["--start", "15", "--end", "25"]));
+    assert_eq!(
+        rows(&document),
+        json!([
+            [15, "rising", true, ["01", "0"]],
+            [25, "rising", true, ["10", "0"]],
+        ])
+    );
+
+    let (_, document) = ok(&[
+        "sample",
+        &file,
+        "--clock",
+        "top.clk",
+        "--signals",
+        "top.late,top.late",
+    ]);
+    assert_eq!(
+        rows(&document),
+        json!([
+            [5, "rising", true, [null]],
+            [15, "rising", true, [null]],
+            [25, "rising", true, ["1"]],
+        ])
+    );
+
+    for (limit, count, truncated) in [("0", 0, true), ("3", 3, false), ("2", 2, true)] {
+        let (_, document) = ok(&sample_args(&file, &["--max-events", limit]));
+        assert_eq!(document["rows"].as_array().unwrap().len(), count, "{limit}");
+        assert_eq!(document["truncated"], truncated, "{limit}");
+    }
+    let (_, document) = ok(&sample_args(&file, &["--end", "4", "--max-events", "0"]));
+    assert_eq!(document["truncated"], false);
+}
+
+#[test]
+fn sample_counts_a_tick_once_and_marks_edges_from_x() {
+    let file = Scratch::write(
+        "clock.vcd",
+        "$var wire 1 ! clk $end $enddefinitions $end \
+         #0 x! #1 1! #2 0! #3 1! 0! #4 0! 1! 0! 1!",
+    );
+    let (_, document) = ok(&[
+        "sample",
+        &file.arg(),
+        "--clock",
+        "clk",
+        "--signals",
+        "clk",
+        "--edge",
+        "either",
+    ]);
+    assert_eq!(
+        rows(&document),
+        json!([
+            [1, "rising", false, ["x"]],
+            [2, "falling", true, ["1"]],
+            [4, "rising", true, ["0"]],
+        ])
+    );
+}
+
+#[test]
+fn sample_refuses_what_is_not_a_one_bit_vcd_clock() {
+    let file = Scratch::write("sampled.vcd", SAMPLED);
+    let file = file.arg();
+    let refuse = |clock: &str| {
+        err(
+            &["sample", &file, "--clock", clock, "--signals", "top.clk"],
+            1,
+            "unsupported",
+        )
+    };
+    assert!(refuse("top.bus").contains("8 bits wide"));
+    assert!(refuse("top.level").contains("real"));
+    err(
+        &[
+            "sample",
+            &fixture("tran_ascii.raw"),
+            "--clock",
+            "time",
+            "--signals",
+            "v(out)",
+        ],
+        1,
+        "unsupported",
+    );
+    err(
+        &sample_args(&file, &["--start", "9", "--end", "8"]),
+        1,
+        "invalid_window",
+    );
+    err(
+        &sample_args(&file, &["--reading", "during"]),
+        2,
+        "invalid_arguments",
+    );
+    err(
+        &["sample", &file, "--clock", "top.clk"],
+        2,
+        "invalid_arguments",
+    );
+}
+
 /// A one-bit clock `top.clk` that starts low and takes each `(tick, value)`.
 fn clock_vcd(timescale: &str, changes: &[(u64, &str)], end: u64) -> Scratch {
     let mut text = format!(
