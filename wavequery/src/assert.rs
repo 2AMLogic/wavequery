@@ -1038,15 +1038,7 @@ pub struct Event {
 
 fn logic_text(value: &Value) -> Sample {
     match value {
-        Value::Scalar(logic) => Sample::Logic(
-            match logic {
-                Logic::Zero => "0",
-                Logic::One => "1",
-                Logic::X => "x",
-                Logic::Z => "z",
-            }
-            .to_owned(),
-        ),
+        Value::Scalar(logic) => Sample::Logic(logic.name().to_owned()),
         Value::Vector(bits) => Sample::Logic(bits.to_string()),
         Value::Real(real) => Sample::Real(*real),
     }
