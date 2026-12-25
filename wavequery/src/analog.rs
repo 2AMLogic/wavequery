@@ -9,6 +9,7 @@
 
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -529,7 +530,8 @@ pub(crate) fn linear_at(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
 }
 
 /// The direction in which a signal crosses a threshold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Edge {
     /// Upward through the threshold.
     Rising,
