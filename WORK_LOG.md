@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #61**: wasm: remove the request paths the workbench never sends
+- **PR #59**: wasm: build TransitionOut from ValueOut instead of repeating its variants
+- **PR #55**: analog: use analog::Edge in assertion manifests and delete assert::Edge
+- **Issue #38** (closed): Remove the WASM request paths the workbench never sends
+- **Issue #54** (closed): Build wavequery-wasm TransitionOut from ValueOut instead of repeating its three variants
+- **Issue #51** (closed): Use analog::Edge in assertion manifests and delete the duplicate assert::Edge enum
 - **PR #52**: model: share the VCD diff path and tick rules with assert and the WASM harness
 - **Issue #35** (closed): Share VCD signal-path and timescale rules between diff_vcd and the WASM harness instead of copying them
 - **PR #27**: feat: evaluate declarative waveform assertion manifests over sweeps

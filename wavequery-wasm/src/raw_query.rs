@@ -572,22 +572,27 @@ fn measure_focus(
 
     let threshold = req.threshold.unwrap_or(0.5 * (stats.min + stats.max));
 
-    let rising_times: Vec<f64> = wf
-        .crossings(threshold)
-        .edge(Edge::Rising)
-        .iter()?
-        .filter(|&t| t >= w_start && t <= w_end)
+    let search = |edge| -> Result<_, analog::Error> {
+        Ok(wf
+            .crossings(threshold)
+            .edge(edge)
+            .iter()?
+            .filter(move |&t| t >= w_start && t <= w_end))
+    };
+    let mut merged: Vec<CrossingEvent> = search(Edge::Rising)?
+        .map(|time| CrossingEvent {
+            time,
+            edge: "rising",
+        })
         .collect();
-    let falling_times: Vec<f64> = wf
-        .crossings(threshold)
-        .edge(Edge::Falling)
-        .iter()?
-        .filter(|&t| t >= w_start && t <= w_end)
-        .collect();
-
-    let rising_count = rising_times.len();
-    let falling_count = falling_times.len();
-    let mut merged = merge_crossings(&rising_times, &falling_times);
+    let rising_count = merged.len();
+    merged.extend(search(Edge::Falling)?.map(|time| CrossingEvent {
+        time,
+        edge: "falling",
+    }));
+    let falling_count = merged.len() - rising_count;
+    // Stable sort: a rising event stays ahead of a falling one at the same time.
+    merged.sort_by(|a, b| a.time.total_cmp(&b.time));
     let crossings_truncated = merged.len() > req.max_events;
     if crossings_truncated {
         merged.truncate(req.max_events);
@@ -874,41 +879,6 @@ fn find_window_extrema_times(
         }
     }
     (min_t, max_t)
-}
-
-fn merge_crossings(rising: &[f64], falling: &[f64]) -> Vec<CrossingEvent> {
-    let mut out = Vec::with_capacity(rising.len() + falling.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < rising.len() && j < falling.len() {
-        if rising[i] <= falling[j] {
-            out.push(CrossingEvent {
-                time: rising[i],
-                edge: "rising",
-            });
-            i += 1;
-        } else {
-            out.push(CrossingEvent {
-                time: falling[j],
-                edge: "falling",
-            });
-            j += 1;
-        }
-    }
-    while i < rising.len() {
-        out.push(CrossingEvent {
-            time: rising[i],
-            edge: "rising",
-        });
-        i += 1;
-    }
-    while j < falling.len() {
-        out.push(CrossingEvent {
-            time: falling[j],
-            edge: "falling",
-        });
-        j += 1;
-    }
-    out
 }
 
 /// Returns up to `max_events` `(t, v)` points across `[w_start, w_end]`,

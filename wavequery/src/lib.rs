@@ -11,11 +11,3 @@ pub mod vcd;
 
 pub use model::Trace;
 pub use vcd::parse_vcd;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
-}

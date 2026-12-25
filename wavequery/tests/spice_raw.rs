@@ -163,7 +163,8 @@ fn multi_plot_files_enumerate_and_select_plots() {
         for (index, plotname) in MULTI_PLOTS.iter().enumerate() {
             assert_eq!(file.plot(index).unwrap().plotname(), *plotname);
             assert_eq!(file.plot_named(plotname), file.plot(index));
-            assert_eq!(file.plots_named(plotname).count(), 1);
+            let named = file.plots().iter().filter(|p| p.plotname() == *plotname);
+            assert_eq!(named.count(), 1);
             assert_eq!(file.plot(index).unwrap().title(), MULTI_TITLE);
         }
         assert_eq!(file.plot_named("Operating Point"), None);

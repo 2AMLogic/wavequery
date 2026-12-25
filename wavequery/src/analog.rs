@@ -605,12 +605,6 @@ impl<'a> Crossings<'a> {
             above,
         })
     }
-
-    /// The time of the crossing number `n`, counting from zero, or `None`
-    /// when the signal has fewer crossings.
-    pub fn nth(self, n: usize) -> Result<Option<f64>, Error> {
-        Ok(self.iter()?.nth(n))
-    }
 }
 
 /// The crossings of one search, in time order. Created by [`Crossings::iter`].
@@ -964,9 +958,9 @@ mod tests {
         let value = [0.0, 2.0, 0.0, 2.0];
         let search = waveform(&time, &value).crossings(0.5);
         assert_crossings(search.iter().unwrap().collect(), &[0.25, 1.75, 2.25]);
-        assert_eq!(search.nth(1).unwrap(), Some(1.75));
-        assert_eq!(search.nth(2).unwrap(), Some(2.25));
-        assert_eq!(search.nth(3).unwrap(), None);
+        assert_eq!(search.iter().unwrap().nth(1), Some(1.75));
+        assert_eq!(search.iter().unwrap().nth(2), Some(2.25));
+        assert_eq!(search.iter().unwrap().nth(3), None);
     }
 
     #[test]
@@ -1003,13 +997,13 @@ mod tests {
     fn settling_at_an_interpolated_window_end_follows_the_band_crossing() {
         // Exactly v(t) = t - 1; the rounded value at t = 1 is not exactly the edge.
         let inside = waveform(&[0.0, 5.0], &[-1.0, 4.0]);
-        assert_eq!(inside.crossings(0.0).nth(0).unwrap(), Some(1.0));
+        assert_eq!(inside.crossings(0.0).iter().unwrap().next(), Some(1.0));
         assert_eq!(
             inside.settling_time(0.0, 1.0, -1.0, 1.0).unwrap(),
             Some(0.0)
         );
         let entering = waveform(&[0.0, 3.0], &[-1.0, 2.0]);
-        assert_eq!(entering.crossings(0.0).nth(0).unwrap(), Some(1.0));
+        assert_eq!(entering.crossings(0.0).iter().unwrap().next(), Some(1.0));
         assert_eq!(
             entering.settling_time(0.0, 1.0, 1.0, 1.0).unwrap(),
             Some(1.0)
@@ -1085,12 +1079,12 @@ mod tests {
     fn interpolation_handles_large_opposite_endpoints() {
         let ramp = waveform(&[0.0, 1.0], &[-1e308, 1e308]);
         assert_eq!(ramp.value_at(0.5), Some(0.0));
-        assert_eq!(ramp.crossings(0.0).nth(0).unwrap(), Some(0.5));
+        assert_eq!(ramp.crossings(0.0).iter().unwrap().next(), Some(0.5));
         assert_eq!(ramp.settling_time(0.0, 1.0, 1e308, 0.0).unwrap(), Some(1.0));
 
         let wide = waveform(&[-1e308, 1e308], &[1.0, -1.0]);
         assert_eq!(wide.value_at(0.0), Some(0.0));
-        assert_eq!(wide.crossings(0.0).nth(0).unwrap(), Some(0.0));
+        assert_eq!(wide.crossings(0.0).iter().unwrap().next(), Some(0.0));
         assert_eq!(
             wide.settling_time(-1e308, 1e308, -0.5, 0.5).unwrap(),
             Some(0.0)
@@ -1137,7 +1131,11 @@ mod tests {
         assert_crossings(crossings(&[], &[], 0.5), &[]);
         assert_crossings(crossings(&[0.0], &[0.0], 0.5), &[]);
         assert_eq!(
-            waveform(&[0.0], &[0.0]).crossings(0.5).nth(0).unwrap(),
+            waveform(&[0.0], &[0.0])
+                .crossings(0.5)
+                .iter()
+                .unwrap()
+                .next(),
             None
         );
 

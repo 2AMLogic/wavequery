@@ -100,6 +100,33 @@ $end
     }
 
     #[test]
+    fn spice_raw_query_orders_rising_and_falling_crossings_by_time() {
+        let mut raw = String::from(
+            "Title: triangle wave\n\
+             Plotname: Transient Analysis\n\
+             Flags: real\n\
+             No. Variables: 2\n\
+             No. Points: 5\n\
+             Variables:\n\
+             \t0\ttime\ttime\n\
+             \t1\tv(out)\tvoltage\n\
+             Values:\n",
+        );
+        for (i, v) in [0, 1, 0, 1, 0].iter().enumerate() {
+            raw.push_str(&format!("{i}\t{i}\n\t{v}\n"));
+        }
+        let payload = format!("===FORMAT===\nspice_raw\n===THRESHOLD===\n0.5\n===DATA===\n{raw}");
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""risingCount":2"#), "{json}");
+        assert!(json.contains(r#""fallingCount":2"#), "{json}");
+        let events = concat!(
+            r#""events":[{"t":0.5,"edge":"rising"},{"t":1.5,"edge":"falling"},"#,
+            r#"{"t":2.5,"edge":"rising"},{"t":3.5,"edge":"falling"}]"#,
+        );
+        assert!(json.contains(events), "{json}");
+    }
+
+    #[test]
     fn vcd_diff_query_reports_mismatches_and_respects_time_tolerance() {
         let golden = "\
 $timescale 100ps $end

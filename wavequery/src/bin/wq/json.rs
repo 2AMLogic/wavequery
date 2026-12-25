@@ -3,30 +3,9 @@
 
 use serde::ser::{SerializeMap, SerializeStruct, Serializer};
 use serde::Serialize;
+pub use wavequery::model::Number;
 use wavequery::model::{Logic, Timescale, Value};
 use wavequery::spice_raw::{Complex, Plot, Signal};
-
-/// A sample or a result. A finite number is a JSON number in its shortest
-/// round-trip form. JSON cannot write anything else, so a value that is not
-/// finite is its name as a string: `NaN`, `Infinity` or `-Infinity`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Number(pub f64);
-
-impl Serialize for Number {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_finite() {
-            serializer.serialize_f64(self.0)
-        } else {
-            serializer.serialize_str(if self.0.is_nan() {
-                "NaN"
-            } else if self.0 > 0.0 {
-                "Infinity"
-            } else {
-                "-Infinity"
-            })
-        }
-    }
-}
 
 /// One value of a row: a four-state logic value as `0`, `1`, `x` and `z`
 /// digits at the declared width, a real number, or a complex sample as its
