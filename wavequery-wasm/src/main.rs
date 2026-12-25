@@ -147,6 +147,74 @@ $enddefinitions $end
     }
 
     #[test]
+    fn diff_paths_join_each_signal_to_its_reference_and_to_the_report() {
+        let declarations = "\
+$scope module top $end
+$var wire 1 ! sub.clk $end
+$var wire 1 & \\x[1].y $end
+$var wire 2 # bus [1:0] $end
+$scope module sub $end
+$var wire 1 c clk $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+";
+        let revised = format!(
+            "$timescale 1ns $end\n{declarations}0! 0& b01 # 0c\n#10 1! 1c\n#20 0! b10 #\n#30 1!\n"
+        );
+        let golden = format!(
+            "$timescale 10ps $end\n{declarations}0! 0& b01 # 0c\n#1000 1! 1c\n#1500 1&\n\
+             #2000 0! b11 #\n#3000 1!\n"
+        );
+        let payload = format!("===FORMAT===\nvcd\n===DATA===\n{revised}===REF_DATA===\n{golden}");
+        let json: serde_json::Value =
+            serde_json::from_str(&run_request(payload.as_bytes())).unwrap();
+
+        let member = |at: &str| -> Vec<String> {
+            json["signals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|signal| signal[at].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            member("path"),
+            ["top.sub.clk", r"top.\x[1].y", "top.bus[1:0]", "top.sub.clk"]
+        );
+        let dotted = r"top.sub\.clk";
+        let escaped = r"top.\\x\[1\]\.y";
+        let diff_paths = member("diffPath");
+        assert_eq!(diff_paths, [dotted, escaped, "top.bus[1:0]", "top.sub.clk"]);
+
+        // The workbench groups mismatches by diffPath, so the report names
+        // signals by the same paths.
+        let reported: Vec<&str> = json["agentSummary"]["diff"]["mismatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mismatch| mismatch["signal"].as_str().unwrap())
+            .collect();
+        assert_eq!(reported, [escaped, "top.bus[1:0]"]);
+        assert!(reported
+            .iter()
+            .all(|signal| diff_paths.iter().any(|path| path == signal)));
+
+        // Each reference timeline is the 10 ps golden scaled into 1 ns ticks.
+        let reference_times = |index: usize| -> Vec<f64> {
+            json["signals"][index]["reference"]["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|transition| transition["t"].as_f64().unwrap())
+                .collect()
+        };
+        assert_eq!(reference_times(0), [0.0, 10.0, 20.0, 30.0]);
+        assert_eq!(reference_times(1), [0.0, 15.0]);
+        assert_eq!(json["timescale"]["tickFs"].as_u64(), Some(1_000_000));
+    }
+
+    #[test]
     fn binary_spice_raw_via_base64_parses_cleanly() {
         let mut raw_bytes = Vec::from(
             &b"Title: binary dc\nPlotname: DC transfer characteristic\nFlags: real\nNo. Variables: 2\nNo. Points: 3\nVariables:\n0 v(in) voltage\n1 v(out) voltage\nBinary:\n"[..],

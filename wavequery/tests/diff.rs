@@ -217,6 +217,18 @@ fn vcd_matches_aliases_ranges_and_literal_dots_in_paths() {
     assert_eq!(report.per_signal[r"top.sub\.clk"], 1);
     assert_eq!(report.per_signal["top.alias[0:1]"], 1);
     assert_eq!(report.per_signal["top.bus[1:0]"], 1);
+    // A report is keyed by the path the trace gives each declaration.
+    for trace in [&a, &b] {
+        for declaration in trace.declarations() {
+            assert!(
+                report
+                    .per_signal
+                    .contains_key(&trace.diff_path(declaration)),
+                "{}",
+                trace.display_path(declaration)
+            );
+        }
+    }
     assert_eq!(
         report.mismatches[0].window.unwrap().end,
         u128::from(u64::MAX) * 100_000_000_000_000_000

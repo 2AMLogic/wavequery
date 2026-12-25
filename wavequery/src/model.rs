@@ -36,6 +36,21 @@ pub struct Timescale {
     pub unit: TimeUnit,
 }
 
+impl Timescale {
+    /// The duration of one tick, in femtoseconds: `10 ns` is `10_000_000`.
+    pub fn tick_fs(self) -> u128 {
+        let unit = match self.unit {
+            TimeUnit::S => 1_000_000_000_000_000,
+            TimeUnit::Ms => 1_000_000_000_000,
+            TimeUnit::Us => 1_000_000_000,
+            TimeUnit::Ns => 1_000_000,
+            TimeUnit::Ps => 1_000,
+            TimeUnit::Fs => 1,
+        };
+        u128::from(self.magnitude) * unit
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
     Module,
@@ -325,6 +340,38 @@ impl Trace {
             let _ = write!(name, "{range}");
         }
         name
+    }
+
+    /// The path under which [`crate::diff::diff_vcd`] compares a declaration
+    /// and which [`VcdDiffOptions::signals`](crate::diff::VcdDiffOptions::signals)
+    /// names: its scope path, reference and bit range, as in
+    /// `top.sink.data[0:7]`. Each literal dot, bracket and backslash in a
+    /// scope or reference name is escaped with a backslash, so `sub.clk`
+    /// in `top` is `top.sub\.clk`, distinct from the `clk` of `top.sub`.
+    pub fn diff_path(&self, declaration: &Declaration) -> String {
+        let mut names = vec![declaration.reference.as_str()];
+        let mut parent = declaration.scope;
+        while let Some(index) = parent {
+            let scope = &self.scopes[index];
+            names.push(scope.name.as_str());
+            parent = scope.parent;
+        }
+        let mut path = String::new();
+        for (i, name) in names.into_iter().rev().enumerate() {
+            if i > 0 {
+                path.push('.');
+            }
+            for c in name.chars() {
+                if matches!(c, '.' | '[' | ']' | '\\') {
+                    path.push('\\');
+                }
+                path.push(c);
+            }
+        }
+        if let Some(range) = declaration.range {
+            let _ = write!(path, "{range}");
+        }
+        path
     }
 
     pub(crate) fn add_signal(&mut self) -> SignalId {
