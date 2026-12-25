@@ -99,6 +99,7 @@ use crate::diff::{
     VcdMismatchKind,
 };
 use crate::model::{self, Declaration, Logic, SignalId, Value};
+use crate::sample::{clock_edges, effective_changes};
 use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
 use crate::vcd::parse_vcd;
 use num_rational::BigRational;
@@ -1797,7 +1798,9 @@ impl<'a, 'f> Digital<'a, 'f> {
                     ));
                 }
                 let (start, end) = self.window()?;
-                let ticks = edges(self.trace, hand.signal, edge, start, end);
+                let ticks: Vec<u64> = clock_edges(self.trace, hand.signal, edge, start, end)
+                    .map(|edge| edge.time)
+                    .collect();
                 if ticks.is_empty() {
                     return Err(self.frame.fault(
                         Some(name),
@@ -1944,33 +1947,6 @@ fn ticks_within<'t>(
     Ok(ticks)
 }
 
-/// The ticks at which a one-bit signal changes in `edge`, inside the window.
-fn edges(trace: &model::Trace, clock: SignalId, edge: Edge, start: u64, end: u64) -> Vec<u64> {
-    let writes = trace.transitions(clock).unwrap_or_default();
-    // Include the effective value just before the window to detect an edge
-    // at its first tick. The last write before the window is already final.
-    let first = writes
-        .partition_point(|write| write.time < start)
-        .saturating_sub(1);
-    let mut changes = effective_changes(&writes[first..]);
-    let mut ticks = Vec::new();
-    let Some(mut before) = changes.next() else {
-        return ticks;
-    };
-    for after in changes.take_while(|change| change.time <= end) {
-        let hit = match edge {
-            Edge::Rising => after.value == Value::Scalar(Logic::One),
-            Edge::Falling => after.value == Value::Scalar(Logic::Zero),
-            Edge::Either => matches!(after.value, Value::Scalar(Logic::Zero | Logic::One)),
-        };
-        if hit && before.value != after.value {
-            ticks.push(after.time);
-        }
-        before = after;
-    }
-    ticks
-}
-
 fn find_declaration<'a>(trace: &'a model::Trace, name: &str) -> Result<&'a Declaration, Problem> {
     let mut found = None;
     for declaration in trace.declarations() {
@@ -2054,13 +2030,6 @@ fn vcd_window(
             ),
         ))
     }
-}
-
-/// The final write at each tick of a single signal's timeline.
-fn effective_changes(changes: &[model::Transition]) -> impl Iterator<Item = &model::Transition> {
-    changes
-        .chunk_by(|a, b| a.time == b.time)
-        .filter_map(|writes| writes.last())
 }
 
 fn vcd_slice(

@@ -40,7 +40,7 @@ measurement surface:
    specification (or permissively licensed reference) and differentially tested
    against `fst2vcd` / `vcd2fst` run as external black-box tools.
 4. **CLI (`wq`) and JSON query verbs.** `wq info`, `wq signals`, `wq slice`,
-   `wq transitions`, `wq crossings`, and `wq measure` with strict `--max-events`
+   `wq transitions`, `wq sample`, `wq crossings`, and `wq measure` with strict `--max-events`
    pagination so agent context never explodes.
 5. **Waveform diff and batch assertion runner.** Compare two traces within time/
    voltage tolerances (for simulator vs oracle differential gates) and evaluate

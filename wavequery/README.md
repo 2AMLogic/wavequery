@@ -23,8 +23,8 @@ accident. `wq --help` prints the synopsis.
   `ambiguous_plot` error; select by index instead. Without `--plot` the first
   plot is used.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
-  document reports, or `null` when the file has none. `slice` and
-  `transitions` take whole ticks. `crossings` and `measure` take tick counts
+  document reports, or `null` when the file has none. `slice`,
+  `transitions` and `sample` take whole ticks. `crossings` and `measure` take tick counts
   as numbers, because an interpolated time falls between ticks. Both analog
   verbs report `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
@@ -88,6 +88,7 @@ Options may come before or after the verb, written `--flag value` or
 | `signals [--scope p] [--filter t] [--limit n]` | which signals exist? | declarations | variables |
 | `slice --signals a,b --start t0 --end t1 [--max-events n]` | what happened in a window? | yes | yes |
 | `transitions --signal s [--start t0] [--end t1] [--max-events n]` | how did one signal change? | yes | no (`unsupported`) |
+| `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
 
@@ -150,6 +151,38 @@ and `--end` to the last timestamp in the file. It reads VCD files only.
     wq transitions counter.vcd --signal top.clk
     {"format":"vcd",...,"signal":"top.clk","start":0,"end":20,"max_events":1000,"events":[{"at":0,"value":"x"},{"at":2,"value":"0"},{"at":5,"value":"1"},{"at":10,"value":"0"},{"at":15,"value":"1"},{"at":20,"value":"0"}],"truncated":false}
 
+`sample` lists, for each edge of a clock in the closed window, the value of
+each selected signal. It reads VCD files only. `--start` defaults to 0 and
+`--end` to the last timestamp; `--max-events` caps the rows.
+
+    wq sample counter.vcd --clock top.clk --signals 'top.count[7:0],top.ready' --end 15
+    {"format":"vcd",...,"clock":{"index":0,"name":"top.clk"},"signals":[{"index":2,"name":"top.count[7:0]"},{"index":1,"name":"top.ready"}],"edge":"rising","reading":"before","start":0,"end":15,"max_events":1000,"rows":[{"at":5,"edge":"rising","clean":true,"values":["00000000","1"]},{"at":15,"edge":"rising","clean":true,"values":["00000001","0"]}],"truncated":false}
+
+- **Edges.** An edge is a change of the clock between the final values of
+  successive ticks: to `1` is `rising`, to `0` is `falling`. Several writes at
+  one tick are one edge at most, and the first tick the clock is written is not
+  an edge. The clock's value from before `--start` decides whether there is an
+  edge at `--start`. `--edge` is `rising` (the default), `falling` or `either`.
+- **`x` and `z`.** A change from `0` to `1` or from `1` to `0` has
+  `"clean":true`. A change to `0` or `1` from `x` or `z` is listed with
+  `"clean":false`, so that it is neither hidden nor mistaken for a clean edge.
+  A change to `x` or `z` is not listed. This is narrower than a Verilog
+  `posedge` or `negedge`, which also fires on a change from `0` to `x` or `z`,
+  or from `1` to `x` or `z`.
+- **Readings.** `--reading before` (the default) gives the value in force just
+  before the tick of the edge. That is what a register captures when its data
+  changes on the same tick as the clock, as in a zero-delay RTL simulation.
+  `--reading after` gives the value once every write at that tick has been
+  applied. A signal with no value yet is `null`.
+- **Signals.** `values` follows the order of `signals`, which lists a signal
+  named twice, or through an alias, once.
+- **Clock.** It must be one bit wide and not `real`.
+- Values written only inside `$dumpoff` or `$dumpall` blocks are not read.
+- **Assertion manifests.** The clock of an `equals` check in
+  `wavequery::assert` follows the same edge rule, including changes from `x`
+  and `z`, but does not mark them. It always reads the `after` value, while
+  `sample` reads `before` unless told otherwise.
+
 `crossings` returns the times at which a real signal passes `--threshold`,
 in time order. A signal is linear between adjacent samples and a crossing is
 interpolated on its segment; a level equal to a sample belongs to the side
@@ -194,7 +227,7 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` on a rawfile, `--plot` on a VCD, `--scope` on a rawfile |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile |
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, or a `measure` window leaves the sampled range |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
