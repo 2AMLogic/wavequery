@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #65**: Add wq sample: signal values at each clock edge of a VCD
+- **PR #70**: refactor: spell four-state logic digits once, as Logic::name
+- **PR #69**: Measure period, frequency, duty cycle and jitter (wq period)
+- **PR #68**: Remove test-only library methods and the placeholder test
+- **Issue #47** (closed): Add a wq sample verb that lists signal values at each clock edge of a VCD
+- **Issue #53** (closed): Spell four-state logic digits once, as Logic::name, instead of four copies
+- **Issue #48** (closed): Measure period, frequency, duty cycle and jitter of a digital or analog signal in the library and wq
+- **Issue #62** (closed): Remove three test-only library methods (Crossings::nth, RawFile::plots_named, RawFile::into_plots) and the placeholder test
 - **PR #67**: refactor: write non-finite numbers with one library Number type
 - **PR #60**: wasm: replace hand-written merge_crossings with a stable sort
 - **PR #63**: wq: add the diff verb
