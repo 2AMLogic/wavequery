@@ -1,6 +1,6 @@
 use super::{validate_tolerances, DiffError, ErrorAtPoint, Interval, Magnitude};
 use crate::analog::{self, linear_at, Waveform};
-use crate::spice_raw::{Complex, Plot, Signal};
+use crate::spice_raw::{Complex, Plot, Signal, SignalLookupError};
 
 /// Compare on the shared domain by default, with zero amplitude tolerance.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,12 +45,18 @@ pub struct WaveformDiff {
 }
 
 impl WaveformDiff {
-    fn record(&mut self, interval: Interval<f64>, limit: usize) {
+    fn record(
+        &mut self,
+        (interval, expected, actual): (Interval<f64>, Complex, Complex),
+        limit: usize,
+        on_mismatch: &mut impl FnMut(Interval<f64>, Complex, Complex),
+    ) {
         self.pass = false;
         self.total_mismatches += 1;
         self.first_failing_interval.get_or_insert(interval);
         if self.mismatches.len() < limit {
             self.mismatches.push(interval);
+            on_mismatch(interval, expected, actual);
         } else {
             self.truncated = true;
         }
@@ -64,6 +70,15 @@ pub fn diff_waveforms(
     b: &Waveform<'_>,
     opts: &AnalogDiffOptions,
 ) -> Result<WaveformDiff, DiffError> {
+    compare_real(a, b, opts, |_, _, _| {})
+}
+
+fn compare_real(
+    a: &Waveform<'_>,
+    b: &Waveform<'_>,
+    opts: &AnalogDiffOptions,
+    on_mismatch: impl FnMut(Interval<f64>, Complex, Complex),
+) -> Result<WaveformDiff, DiffError> {
     compare_grids(
         a.sample_times().iter().copied(),
         b.sample_times().iter().copied(),
@@ -75,25 +90,41 @@ pub fn diff_waveforms(
                 Complex::new(b.value_at(t).unwrap(), 0.),
             )
         },
+        on_mismatch,
     )
 }
 
 /// Compare a named variable in two real or two complex plots. Both scales
 /// must be finite and strictly increasing. AC uses the real part of frequency,
 /// interpolates real and imaginary components linearly in Hz, and applies the
-/// same tolerance rule as [`diff_waveforms`] using complex moduli.
+/// same tolerance rule as [`diff_waveforms`] using complex moduli. The
+/// variable name must resolve to a single column in each plot.
 pub fn diff_raw_plots(
     a: &Plot,
     b: &Plot,
     variable: &str,
     opts: &AnalogDiffOptions,
 ) -> Result<WaveformDiff, DiffError> {
+    diff_raw_plots_with_values(a, b, variable, opts, |_, _, _| {})
+}
+
+/// Also visit each retained interval with the values compared at its start.
+pub(crate) fn diff_raw_plots_with_values(
+    a: &Plot,
+    b: &Plot,
+    variable: &str,
+    opts: &AnalogDiffOptions,
+    on_mismatch: impl FnMut(Interval<f64>, Complex, Complex),
+) -> Result<WaveformDiff, DiffError> {
     if a.is_complex() != b.is_complex() {
         return Err(DiffError::KindMismatch);
     }
-    let unknown = || DiffError::UnknownSignal(variable.into());
-    let left = a.signal(variable).ok_or_else(unknown)?;
-    let right = b.signal(variable).ok_or_else(unknown)?;
+    let lookup_error = |err| match err {
+        SignalLookupError::Unknown => DiffError::UnknownSignal(variable.into()),
+        SignalLookupError::Ambiguous => DiffError::AmbiguousSignal(variable.into()),
+    };
+    let left = a.unique_signal(variable).map_err(lookup_error)?;
+    let right = b.unique_signal(variable).map_err(lookup_error)?;
     // Each plot stores its scale and all its variables in the same sample format.
     match (a.scale(), left, b.scale(), right) {
         (
@@ -104,7 +135,7 @@ pub fn diff_raw_plots(
         ) => {
             let a = Waveform::new(axis_a, values_a).map_err(DiffError::InvalidSamples)?;
             let b = Waveform::new(axis_b, values_b).map_err(DiffError::InvalidSamples)?;
-            diff_waveforms(&a, &b, opts)
+            compare_real(&a, &b, opts, on_mismatch)
         }
         (
             Signal::Complex(freq_a),
@@ -119,6 +150,7 @@ pub fn diff_raw_plots(
                 freq_b.iter().map(|z| z.re),
                 opts,
                 |f| (a.value_at(f), b.value_at(f)),
+                on_mismatch,
             )
         }
         _ => Err(DiffError::KindMismatch),
@@ -187,6 +219,7 @@ fn compare_grids(
     b: impl DoubleEndedIterator<Item = f64> + Clone,
     opts: &AnalogDiffOptions,
     values_at: impl Fn(f64) -> (Complex, Complex),
+    mut on_mismatch: impl FnMut(Interval<f64>, Complex, Complex),
 ) -> Result<WaveformDiff, DiffError> {
     validate_tolerances(opts.abs_tol, opts.rel_tol)?;
     let start = opts.start.unwrap_or(f64::NEG_INFINITY);
@@ -229,14 +262,18 @@ fn compare_grids(
         report.max_rel_error = report.max_rel_error.max(error.relative);
         if error.passes {
             if let Some(interval) = open.take() {
-                report.record(interval, opts.max_mismatches);
+                report.record(interval, opts.max_mismatches, &mut on_mismatch);
             }
         } else {
-            open.get_or_insert(Interval {
-                start: time,
-                end: time,
-            })
-            .end = time;
+            let (interval, _, _) = open.get_or_insert((
+                Interval {
+                    start: time,
+                    end: time,
+                },
+                left,
+                right,
+            ));
+            interval.end = time;
         }
         if time == end {
             break;
@@ -248,7 +285,7 @@ fn compare_grids(
             .min(*b.peek().unwrap_or(&end));
     }
     if let Some(interval) = open {
-        report.record(interval, opts.max_mismatches);
+        report.record(interval, opts.max_mismatches, &mut on_mismatch);
     }
     Ok(report)
 }

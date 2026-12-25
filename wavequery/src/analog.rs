@@ -78,6 +78,44 @@ impl<'a> Waveform<'a> {
         exact_value_at(at, self.segment(next)).to_f64()
     }
 
+    /// The exact maximum (`Greater`) or minimum (`Less`) over the closed
+    /// window `[start, end]`, and the first coordinate that holds it.
+    /// `rounded` is that extremum as [`Self::stats`] reports it for the same
+    /// window. An edge between samples is evaluated on its original segment,
+    /// so a value that rounds onto a level is still ordered against it.
+    pub(crate) fn exact_extremum(
+        &self,
+        start: f64,
+        end: f64,
+        side: Ordering,
+        rounded: f64,
+    ) -> (f64, BigRational) {
+        let exact = |t: f64| {
+            let next = self.time.partition_point(|&sample| sample < t);
+            if self.time[next] == t {
+                rational(self.value[next])
+            } else {
+                exact_value_at(&rational(t), self.segment(next))
+            }
+        };
+        // Only a sample that reports the extremum can hold it, and all such
+        // samples are equal, so the first stands for the rest.
+        let inside = self
+            .time
+            .iter()
+            .zip(self.value)
+            .find(|&(&t, &v)| start < t && t < end && v == rounded)
+            .map(|(&t, _)| t);
+        let mut best = (start, exact(start));
+        for t in inside.into_iter().chain([end]) {
+            let value = exact(t);
+            if value.cmp(&best.1) == side {
+                best = (t, value);
+            }
+        }
+        best
+    }
+
     /// A search for the times at which the signal crosses `threshold`.
     pub fn crossings(&self, threshold: f64) -> Crossings<'a> {
         Crossings {
