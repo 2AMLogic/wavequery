@@ -9,8 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use wavequery::diff::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
 use wavequery::model::{
-    Declaration, Logic, PackedVector, ScopeKind, SignalId, TimeUnit, Timescale, Trace, Transition,
-    Value,
+    Declaration, Logic, PackedVector, ScopeKind, SignalId, Timescale, Trace, Transition, Value,
 };
 use wavequery::parse_vcd;
 
@@ -43,7 +42,7 @@ pub fn execute_vcd(req: &Request) -> String {
         .unwrap_or(end_time)
         .clamp(w_start, end_time);
 
-    let tick_fs = trace.timescale.map_or(1_000_000u128, timescale_fs);
+    let tick_fs = trace.timescale.map_or(1_000_000u128, Timescale::tick_fs);
     let window_merged = trace.window(w_start, w_end, req.max_events);
 
     // Group declarations by physical SignalId so aliases share a single timeline row.
@@ -59,13 +58,13 @@ pub fn execute_vcd(req: &Request) -> String {
         }
     }
 
-    // Index reference declarations by canonical diff path when diffing.
+    // Index reference declarations by diff path when diffing.
     let mut ref_by_path: BTreeMap<String, (&Trace, &Declaration, u128)> = BTreeMap::new();
     if let Some(rt) = &ref_trace {
-        let rt_fs = rt.timescale.map_or(tick_fs, timescale_fs);
+        let rt_fs = rt.timescale.map_or(tick_fs, Timescale::tick_fs);
         for decl in rt.declarations() {
             ref_by_path
-                .entry(canonical_diff_path(rt, decl))
+                .entry(rt.diff_path(decl))
                 .or_insert((rt, decl, rt_fs));
         }
     }
@@ -218,7 +217,7 @@ impl TimescaleOut {
         Self {
             magnitude: u64::from(scale.magnitude),
             unit,
-            tick_fs: timescale_fs(scale),
+            tick_fs: scale.tick_fs(),
             label: format!("{}{}", scale.magnitude, unit),
         }
     }
@@ -540,7 +539,7 @@ fn signal_out(
 ) -> SignalOut {
     let decl = row.decl;
     let stats = &row.stats;
-    let diff_path = canonical_diff_path(trace, decl);
+    let diff_path = trace.diff_path(decl);
     let timeline = trace.transitions(decl.signal).unwrap_or(&[]);
     let (transitions, truncated) = slice_transitions(timeline, w_start, w_end, req.max_events);
 
@@ -755,18 +754,6 @@ fn logic_char(logic: Logic) -> &'static str {
     }
 }
 
-fn timescale_fs(ts: Timescale) -> u128 {
-    let unit = match ts.unit {
-        TimeUnit::S => 1_000_000_000_000_000,
-        TimeUnit::Ms => 1_000_000_000_000,
-        TimeUnit::Us => 1_000_000_000,
-        TimeUnit::Ns => 1_000_000,
-        TimeUnit::Ps => 1_000,
-        TimeUnit::Fs => 1,
-    };
-    u128::from(ts.magnitude) * unit
-}
-
 fn scope_kind_name(kind: ScopeKind) -> &'static str {
     match kind {
         ScopeKind::Module => "module",
@@ -782,33 +769,6 @@ fn short_name(decl: &Declaration) -> String {
         Some(range) => format!("{}{range}", decl.reference),
         None => decl.reference.clone(),
     }
-}
-
-/// Matches the path escaping used by `wavequery::diff::diff_vcd`.
-fn canonical_diff_path(trace: &Trace, decl: &Declaration) -> String {
-    let mut names = vec![decl.reference.as_str()];
-    let mut parent = decl.scope;
-    while let Some(idx) = parent {
-        let s = &trace.scopes()[idx];
-        names.push(s.name.as_str());
-        parent = s.parent;
-    }
-    let mut path = String::new();
-    for (i, name) in names.into_iter().rev().enumerate() {
-        if i > 0 {
-            path.push('.');
-        }
-        for ch in name.chars() {
-            if matches!(ch, '.' | '[' | ']' | '\\') {
-                path.push('\\');
-            }
-            path.push(ch);
-        }
-    }
-    if let Some(range) = decl.range {
-        path.push_str(&range.to_string());
-    }
-    path
 }
 
 fn mismatch_kind_label(kind: &VcdMismatchKind) -> String {

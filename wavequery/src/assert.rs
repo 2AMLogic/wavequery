@@ -1986,7 +1986,7 @@ fn edges(trace: &model::Trace, clock: SignalId, edge: Edge, start: u64, end: u64
 fn find_declaration<'a>(trace: &'a model::Trace, name: &str) -> Result<&'a Declaration, Problem> {
     let mut found = None;
     for declaration in trace.declarations() {
-        if diff::path(trace, declaration) != name {
+        if trace.diff_path(declaration) != name {
             continue;
         }
         match found {

@@ -140,6 +140,73 @@ fn display_paths_carry_scope_reference_and_range() {
 }
 
 #[test]
+fn diff_paths_escape_literal_separators_and_carry_the_range() {
+    let input = b"$scope module a $end $scope module b.c $end $var wire 8 # bus [7:0] $end \
+        $var wire 1 ! bit [3] $end $upscope $end $var real 64 $ \\x[1].y $end \
+        $upscope $end $var wire 1 ? root $end $enddefinitions $end";
+    let trace = parse_vcd(input.as_slice()).unwrap();
+    let paths: Vec<String> = trace
+        .declarations()
+        .iter()
+        .map(|declaration| trace.diff_path(declaration))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            r"a.b\.c.bus[7:0]",
+            r"a.b\.c.bit[3]",
+            r"a.\\x\[1\]\.y",
+            "root"
+        ]
+    );
+
+    // A dotted reference in `top` and the clock of `top.sub` stay distinct.
+    let input = b"$scope module top $end $var wire 1 ! sub.clk $end $scope module sub $end \
+        $var wire 1 c clk $end $upscope $end $upscope $end $enddefinitions $end";
+    let trace = parse_vcd(input.as_slice()).unwrap();
+    let paths: Vec<String> = trace
+        .declarations()
+        .iter()
+        .map(|declaration| trace.diff_path(declaration))
+        .collect();
+    assert_eq!(paths, [r"top.sub\.clk", "top.sub.clk"]);
+
+    let trace = parse_vcd(counter_trace(1).as_bytes()).unwrap();
+    assert_eq!(
+        trace.diff_path(&trace.declarations()[7]),
+        "top.sink.data[0:7]"
+    );
+}
+
+#[test]
+fn timescale_ticks_are_in_femtoseconds() {
+    for (unit, spelling, unit_fs) in [
+        (TimeUnit::S, "s", 1_000_000_000_000_000u128),
+        (TimeUnit::Ms, "ms", 1_000_000_000_000),
+        (TimeUnit::Us, "us", 1_000_000_000),
+        (TimeUnit::Ns, "ns", 1_000_000),
+        (TimeUnit::Ps, "ps", 1_000),
+        (TimeUnit::Fs, "fs", 1),
+    ] {
+        for magnitude in [1, 10, 100] {
+            let input = format!("$timescale {magnitude} {spelling} $end $enddefinitions $end");
+            let trace = parse_vcd(input.as_bytes()).unwrap();
+            let scale = trace.timescale.unwrap();
+            assert_eq!(
+                scale,
+                Timescale { magnitude, unit },
+                "{magnitude}{spelling}"
+            );
+            assert_eq!(
+                scale.tick_fs(),
+                u128::from(magnitude) * unit_fs,
+                "{magnitude}{spelling}"
+            );
+        }
+    }
+}
+
+#[test]
 fn kind_and_unit_names_are_what_the_reader_accepts() {
     let kinds = [
         (VarKind::Wire, "wire", false),

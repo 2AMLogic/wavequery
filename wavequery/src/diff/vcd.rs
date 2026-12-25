@@ -1,5 +1,5 @@
 use super::{validate_tolerances, DiffError, ErrorAtPoint, Interval};
-use crate::model::{BitRange, Declaration, TimeUnit, Trace, Transition, Value};
+use crate::model::{Timescale, Trace, Transition, Value};
 use crate::spice_raw::Complex;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,8 @@ pub struct VcdDiffOptions {
     pub max_mismatches: usize,
     /// Paths to compare, or all declarations when absent. Separate scope names
     /// with dots and append the optional `[index]` or `[left:right]` select.
-    /// Within names, escape each literal dot, bracket and backslash with a backslash.
+    /// Within names, escape each literal dot, bracket and backslash with a
+    /// backslash, as [`Trace::diff_path`](crate::model::Trace::diff_path) does.
     pub signals: Option<Vec<String>>,
 }
 
@@ -65,45 +66,13 @@ pub struct VcdDiff {
     pub truncated: bool,
 }
 
+/// One tick of `trace`, in femtoseconds. A trace without a `$timescale`
+/// cannot be placed on a physical axis.
 pub(crate) fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
-    let scale = trace.timescale.ok_or(DiffError::MissingTimescale)?;
-    let unit = match scale.unit {
-        TimeUnit::S => 1_000_000_000_000_000,
-        TimeUnit::Ms => 1_000_000_000_000,
-        TimeUnit::Us => 1_000_000_000,
-        TimeUnit::Ns => 1_000_000,
-        TimeUnit::Ps => 1_000,
-        TimeUnit::Fs => 1,
-    };
-    Ok(u128::from(scale.magnitude) * unit)
-}
-
-pub(crate) fn path(trace: &Trace, decl: &Declaration) -> String {
-    let mut names = vec![decl.reference.as_str()];
-    let mut parent = decl.scope;
-    while let Some(index) = parent {
-        let scope = &trace.scopes()[index];
-        names.push(&scope.name);
-        parent = scope.parent;
-    }
-    let mut path = String::new();
-    for (i, name) in names.into_iter().rev().enumerate() {
-        if i > 0 {
-            path.push('.');
-        }
-        for c in name.chars() {
-            if matches!(c, '.' | '[' | ']' | '\\') {
-                path.push('\\');
-            }
-            path.push(c);
-        }
-    }
-    match decl.range {
-        Some(BitRange::Index(i)) => path.push_str(&format!("[{i}]")),
-        Some(BitRange::Range(l, r)) => path.push_str(&format!("[{l}:{r}]")),
-        None => {}
-    }
-    path
+    trace
+        .timescale
+        .map(Timescale::tick_fs)
+        .ok_or(DiffError::MissingTimescale)
 }
 
 /// Compare declarations and effective signal values through the earlier trace end.
@@ -126,7 +95,7 @@ pub fn diff_vcd(
     let mut pairs = BTreeMap::new();
     for (side, trace) in [reference, candidate].into_iter().enumerate() {
         for decl in trace.declarations() {
-            let path = path(trace, decl);
+            let path = trace.diff_path(decl);
             if selected.as_ref().is_some_and(|s| !s.contains(&path)) {
                 continue;
             }
