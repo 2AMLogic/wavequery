@@ -92,7 +92,6 @@ struct FocusMeasurements {
     droop_from_initial: f64,
     overshoot_above_final: f64,
     threshold: f64,
-    hysteresis: f64,
     rising_count: usize,
     falling_count: usize,
     crossings: Vec<CrossingEvent>,
@@ -474,7 +473,8 @@ impl<'a> MeasurementsOut<'a> {
             },
             crossings: CrossingsOut {
                 threshold: m.threshold,
-                hysteresis: m.hysteresis,
+                // No band is applied; the key stays to keep the JSON shape.
+                hysteresis: 0.0,
                 total_count: m.rising_count + m.falling_count,
                 rising_count: m.rising_count,
                 falling_count: m.falling_count,
@@ -571,13 +571,11 @@ fn measure_focus(
     let overshoot_above_final = (stats.max - final_value).max(0.0);
 
     let threshold = req.threshold.unwrap_or(0.5 * (stats.min + stats.max));
-    let hysteresis = req.hysteresis;
 
     let search = |edge| -> Result<_, analog::Error> {
         Ok(wf
             .crossings(threshold)
             .edge(edge)
-            .hysteresis(hysteresis)
             .iter()?
             .filter(move |&t| t >= w_start && t <= w_end))
     };
@@ -639,7 +637,7 @@ fn measure_focus(
         None
     };
 
-    let target = req.settle_target.unwrap_or(final_value);
+    let target = final_value;
     let ref_span = if target.abs() > 1e-12 {
         target.abs()
     } else {
@@ -662,7 +660,6 @@ fn measure_focus(
         droop_from_initial,
         overshoot_above_final,
         threshold,
-        hysteresis,
         rising_count,
         falling_count,
         crossings: merged,

@@ -366,45 +366,17 @@ impl ValueOut {
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-enum TransitionOut {
-    Scalar {
-        t: f64,
-        kind: &'static str,
-        state: &'static str,
-    },
-    Vector {
-        t: f64,
-        kind: &'static str,
-        bits: String,
-        hex: String,
-        #[serde(rename = "hasXz")]
-        has_xz: bool,
-    },
-    Real {
-        t: f64,
-        kind: &'static str,
-        real: f64,
-    },
+struct TransitionOut {
+    t: f64,
+    #[serde(flatten)]
+    value: ValueOut,
 }
 
 impl TransitionOut {
     fn new(t: f64, value: &Value) -> Self {
-        match ValueOut::new(value) {
-            ValueOut::Scalar { kind, state } => Self::Scalar { t, kind, state },
-            ValueOut::Vector {
-                kind,
-                bits,
-                hex,
-                has_xz,
-            } => Self::Vector {
-                t,
-                kind,
-                bits,
-                hex,
-                has_xz,
-            },
-            ValueOut::Real { kind, real } => Self::Real { t, kind, real },
+        Self {
+            t,
+            value: ValueOut::new(value),
         }
     }
 }
