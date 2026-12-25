@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #72**: analog: report the 10-90 % transition time from the library and wq slew
+- **Issue #49** (closed): Move the 10-90 % transition time from the WASM harness into the library and report it from wq
 - **PR #65**: Add wq sample: signal values at each clock edge of a VCD
 - **PR #70**: refactor: spell four-state logic digits once, as Logic::name
 - **PR #69**: Measure period, frequency, duty cycle and jitter (wq period)
