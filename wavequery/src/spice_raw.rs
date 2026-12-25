@@ -308,18 +308,6 @@ impl RawFile {
     pub fn plot_named(&self, plotname: &str) -> Option<&Plot> {
         self.plots.iter().find(|plot| plot.plotname == plotname)
     }
-
-    /// Every plot whose `Plotname:` is `plotname`, in file order.
-    pub fn plots_named<'a>(&'a self, plotname: &'a str) -> impl Iterator<Item = &'a Plot> + 'a {
-        self.plots
-            .iter()
-            .filter(move |plot| plot.plotname == plotname)
-    }
-
-    /// Every plot, in file order, consuming the file.
-    pub fn into_plots(self) -> Vec<Plot> {
-        self.plots
-    }
 }
 
 /// Why a rawfile could not be read.
@@ -958,7 +946,6 @@ mod tests {
         );
         assert_eq!(plot.signal("time").unwrap().len(), 2);
         assert_eq!(file.plot(1), None);
-        assert_eq!(file.into_plots().len(), 1);
     }
 
     #[test]
@@ -1041,7 +1028,9 @@ mod tests {
             ["Transient Analysis", "Transient Analysis", "AC Analysis"]
         );
         assert_eq!(parsed.plot(1).unwrap().title(), "hand-written: with colons");
-        assert_eq!(parsed.plots_named("Transient Analysis").count(), 2);
+        let transients = parsed.plots().iter();
+        let transients = transients.filter(|plot| plot.plotname() == "Transient Analysis");
+        assert_eq!(transients.count(), 2);
         assert!(parsed.plot_named("AC Analysis").unwrap().is_complex());
         assert_eq!(parsed.plot_named("Operating Point"), None);
         assert_eq!(parsed.plots()[0], parsed.plots()[1]);
