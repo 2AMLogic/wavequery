@@ -10,8 +10,23 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #27**: feat: evaluate declarative waveform assertion manifests over sweeps
+- **Issue #26** (closed): Add declarative batch waveform assertion manifest runner over VCD and SPICE raw sweeps
+
 ### 2026-12-24
 
+- **PR #45**: analog: remove the superseded Waveform::settling_entry wrapper
+- **PR #44**: wasm: write the responses with serde_json instead of a hand-rolled writer
+- **PR #42**: model: share VCD signal names and kind/unit labels between wq and the WASM harness
+- **PR #41**: docs: describe the crate as it is and make the wq info example reproducible
+- **PR #39**: wq: stop the crossings search at the first hit past --end
+- **Issue #43** (closed): Remove the superseded Waveform::settling_entry wrapper
+- **Issue #36** (closed): Replace the hand-rolled JSON writer in wavequery-wasm with serde_json
+- **Issue #40** (closed): Share VCD signal names and kind/unit labels between wq and the WASM harness
+- **Issue #25** (closed): Stale crate description and an unreproducible README example
+- **Issue #24** (closed): wq crossings scans every crossing past the end of its window
 - **PR #22**: feat: add wq CLI with bounded JSON queries over VCD and SPICE raw files
 - **PR #34**: wasm: drop placeholder mean/rms from complex-plot stats
 - **Issue #18** (closed): Add wq CLI binary with bounded JSON query verbs over VCD and SPICE raw waveforms
