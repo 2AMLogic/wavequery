@@ -1,4 +1,4 @@
-//! The command line: one verb, one file, and the options each verb takes.
+//! The command line: one verb, its file or files, and the options it takes.
 
 use crate::diagnostic::{Code, Diagnostic};
 use crate::source::Format;
@@ -17,6 +17,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
                     [--settling-target <v> --settling-tol <tol>]
+       wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
+                    [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq --help
 
 options:
@@ -30,15 +32,24 @@ or as `#<n>` for the signal at index <n> of that listing. Every list stops at
 its limit, 1000 unless given, and says `"truncated":true` when more exists.
 See wavequery/README.md for the JSON documents.
 
-Exit status: 0 the query was answered, 1 it could not be, 2 the command line
-or the file is at fault. A failure is one JSON diagnostic on stderr:
+`diff` compares two VCD files or two rawfiles; `--format` and `--plot` apply
+to both. `--time-tol` is in femtoseconds, whatever the timescales, and is for
+VCD only: a disagreement that lasts no longer is ignored. `--start` and `--end`
+are for rawfiles only. `--abs-tol` and `--rel-tol` bound real and complex
+samples; every tolerance is 0 unless given. `--signals` takes names as `diff`
+prints them, which escapes a comma in a name as `\,` (and, in a VCD name, a
+literal dot, bracket or backslash with a backslash); `#<n>` is not accepted.
+
+Exit status: 0 the query was answered (for `diff`: and the traces match), 1 it
+could not be, 2 the command line or a file is at fault, 3 `diff` found
+differences and printed them on stdout. A failure is one JSON diagnostic on stderr:
   {"error":{"code":"unknown_signal","message":"..."}}
 "#;
 
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 15] = [
+const FLAGS: [&str; 18] = [
     "format",
     "plot",
     "limit",
@@ -54,15 +65,19 @@ const FLAGS: [&str; 15] = [
     "hysteresis",
     "settling-target",
     "settling-tol",
+    "time-tol",
+    "abs-tol",
+    "rel-tol",
 ];
 
-const VERBS: [&str; 6] = [
+const VERBS: [&str; 7] = [
     "info",
     "signals",
     "slice",
     "transitions",
     "crossings",
     "measure",
+    "diff",
 ];
 
 #[derive(Debug)]
@@ -111,6 +126,21 @@ pub enum Verb {
         end: Option<Bound>,
         settling: Option<(f64, f64)>,
     },
+    /// The file of [`Cli`] is the reference.
+    Diff(Diff),
+}
+
+#[derive(Debug)]
+pub struct Diff {
+    pub candidate: PathBuf,
+    /// Names with their escapes, which the format of the files gives meaning.
+    pub signals: Option<Vec<String>>,
+    pub time_tol_fs: Option<u64>,
+    pub abs_tol: f64,
+    pub rel_tol: f64,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub limit: usize,
 }
 
 /// The arguments after the program name, or `None` when help was requested.
@@ -122,7 +152,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
     else {
         return Ok(None);
     };
-    let (verb, file) = match positionals.as_slice() {
+    let (verb, file, candidate) = match positionals.as_slice() {
         [] => return Err(Diagnostic::usage("expected a verb and a file")),
         [verb, ..] if !verb.to_str().is_some_and(|verb| VERBS.contains(&verb)) => {
             return Err(Diagnostic::usage(format!(
@@ -136,8 +166,20 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
                 verb.to_string_lossy()
             )))
         }
-        [verb, file] => (verb.to_str().expect("a known verb"), file),
-        [_, _, extra, ..] => {
+        [verb, file] if verb != "diff" => (verb.to_str().expect("a known verb"), file, None),
+        [verb, _] if verb == "diff" => {
+            return Err(Diagnostic::usage(
+                "`diff` needs a reference file and a candidate file",
+            ));
+        }
+        [verb, file, candidate] if verb == "diff" => ("diff", file, Some(candidate)),
+        [_, _, extra, ..] if positionals[0] != "diff" => {
+            return Err(Diagnostic::usage(format!(
+                "unexpected argument `{}`",
+                extra.to_string_lossy()
+            )));
+        }
+        [.., extra] => {
             return Err(Diagnostic::usage(format!(
                 "unexpected argument `{}`",
                 extra.to_string_lossy()
@@ -151,6 +193,10 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "slice" => slice(&own),
         "transitions" => transitions(&own),
         "crossings" => crossings(&own),
+        "diff" => diff(
+            &own,
+            PathBuf::from(candidate.expect("`diff` has two files")),
+        ),
         _ => measure(&own),
     }?;
     Ok(Some(Cli {
@@ -473,6 +519,65 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         end,
         settling,
     })
+}
+
+fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
+    let mut request = Diff {
+        candidate,
+        signals: None,
+        time_tol_fs: None,
+        abs_tol: 0.0,
+        rel_tol: 0.0,
+        start: None,
+        end: None,
+        limit: DEFAULT_LIMIT,
+    };
+    for &(flag, value) in own {
+        match flag {
+            "signals" => request.signals = Some(escaped_list(flag, value)?),
+            "time-tol" => {
+                request.time_tol_fs = Some(value.parse().map_err(|_| {
+                    Diagnostic::usage(format!(
+                        "`--{flag}` expects a non-negative whole number of femtoseconds, got `{value}`"
+                    ))
+                })?);
+            }
+            "abs-tol" => request.abs_tol = non_negative(flag, value)?,
+            "rel-tol" => request.rel_tol = non_negative(flag, value)?,
+            "start" => request.start = Some(finite(flag, value)?),
+            "end" => request.end = Some(finite(flag, value)?),
+            "limit" => request.limit = whole(flag, value)?,
+            _ => return Err(unexpected("diff", flag)),
+        }
+    }
+    Ok(Verb::Diff(request))
+}
+
+/// Splits at every comma that no backslash escapes. The escapes are kept.
+fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
+    let mut names = vec![String::new()];
+    let mut escaped = false;
+    for c in value.chars() {
+        if c == ',' && !escaped {
+            names.push(String::new());
+        } else {
+            names.last_mut().expect("never empty").push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        Err(Diagnostic::usage(format!(
+            "`--{flag}` needs at least one name"
+        )))
+    } else {
+        Ok(names)
+    }
 }
 
 fn required<T>(verb: &str, flag: &str, value: Option<T>) -> Result<T, Diagnostic> {
