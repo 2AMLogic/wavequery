@@ -92,6 +92,7 @@
 //! # Ok::<(), wavequery::assert::ManifestError>(())
 //! ```
 
+pub use crate::analog::Edge;
 use crate::analog::{self, Waveform};
 use crate::diff::{
     self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
@@ -194,19 +195,6 @@ pub enum PlotSelector {
     Index(usize),
     /// Every plot whose `Plotname:` is this name.
     Name(String),
-}
-
-/// The direction of an edge or a crossing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Edge {
-    /// A change to `1`, or a crossing upward through the threshold.
-    #[default]
-    Rising,
-    /// A change to `0`, or a crossing downward through the threshold.
-    Falling,
-    /// Both directions, in time order.
-    Either,
 }
 
 /// What one assertion checks. Digital checks need a VCD trace, analog checks
@@ -1913,7 +1901,7 @@ fn four_state_check(frame: &Frame, trace: &model::Trace, check: &Check) -> Outco
             expected,
             times.as_deref(),
             clock.as_deref(),
-            edge.unwrap_or_default(),
+            edge.unwrap_or(Edge::Rising),
         ),
         Check::NoXz { signal, start, end } => Digital {
             frame,
@@ -2139,16 +2127,6 @@ struct Search {
     edge: Edge,
 }
 
-impl From<Edge> for analog::Edge {
-    fn from(edge: Edge) -> Self {
-        match edge {
-            Edge::Rising => Self::Rising,
-            Edge::Falling => Self::Falling,
-            Edge::Either => Self::Either,
-        }
-    }
-}
-
 /// A real variable of a plot, linear between its samples.
 struct Real<'a> {
     time: &'a [f64],
@@ -2254,7 +2232,7 @@ impl<'a> Real<'a> {
         let found = self
             .wave
             .crossings(search.threshold)
-            .edge(search.edge.into())
+            .edge(search.edge)
             .iter()?;
         Ok(found.filter(|&t| start <= t && t <= end).collect())
     }
@@ -2513,7 +2491,7 @@ impl<'a, 'f> Analog<'a, 'f> {
         let hits = match real
             .wave
             .crossings(search.threshold)
-            .edge(search.edge.into())
+            .edge(search.edge)
             .hysteresis(hysteresis)
             .iter()
         {
@@ -2693,7 +2671,7 @@ fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
         return misrouted(frame);
     };
     let analog = Analog::new(frame, plot, signal, start, end);
-    let rising = |edge: &Option<Edge>| edge.unwrap_or_default();
+    let rising = |edge: &Option<Edge>| edge.unwrap_or(Edge::Rising);
     let either = |edge: &Option<Edge>| edge.unwrap_or(Edge::Either);
     match check {
         Check::Bounds { min, max, .. } => analog.statistic(Statistic::Bounds, *min, *max),
