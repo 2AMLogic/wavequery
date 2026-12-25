@@ -5,6 +5,7 @@ pub mod analog;
 pub mod assert;
 pub mod diff;
 pub mod model;
+pub mod period;
 pub mod sample;
 pub mod spice_raw;
 pub mod vcd;

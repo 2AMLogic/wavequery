@@ -23,8 +23,9 @@ accident. `wq --help` prints the synopsis.
   `ambiguous_plot` error; select by index instead. Without `--plot` the first
   plot is used.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
-  document reports, or `null` when the file has none. `slice`,
-  `transitions` and `sample` take whole ticks. `crossings` and `measure` take tick counts
+  document reports, or `null` when the file has none. `slice`, `transitions`
+  and `sample` take whole ticks, as `period` does for a one-bit signal.
+  `crossings`, `measure` and `period` on a `real` signal take tick counts
   as numbers, because an interpolated time falls between ticks. Both analog
   verbs report `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
@@ -92,6 +93,7 @@ Options may come before or after the verb, written `--flag value` or
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
+| `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 
 Every document opens the same way. For a VCD:
@@ -214,6 +216,68 @@ is absent.
     wq measure dc.raw --signal 'v(in)' --start 0.25 --end 0.75
     {"format":"raw",...,"signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"peak_to_peak":0.5,"mean":0.5,"rms":0.520416499866533}
 
+### Period, duty cycle and jitter
+
+`period` reports the frequency, pulse widths and period jitter of one signal:
+
+    wq period clk.vcd --signal top.clk
+    {"format":"vcd","file":"clk.vcd","timescale":{"magnitude":1,"unit":"ns"},"signal":"top.clk","threshold":null,"hysteresis":null,"edge":"rising","start":0,"end":43,"periods":3,"unpaired_periods":0,"unknown_intervals":0,"period":{"min":10.0,"max":15.0,"mean":11.666666666666666},"high_time":{"min":3.0,"max":3.0,"mean":3.0},"low_time":{"min":7.0,"max":12.0,"mean":8.666666666666666},"frequency_hz":85714285.71428572,"duty_cycle":0.2571428571428571,"period_population_stddev":2.357022603955158,"max_adjacent_period_change":5.0,"shortest_period_start":5,"longest_period_start":15}
+
+The answer is computed over the whole window and is a fixed set of fields, so
+it takes no limit. The library form is [`wavequery::period`](src/period.rs).
+
+**Edges.** For a one-bit VCD signal, an edge is a change from `0` to `1`
+(rising) or from `1` to `0` (falling) between the final values of successive
+ticks: writes overridden at the same tick do not count, and a repeated value
+is no change. `--threshold` and `--hysteresis` are `unsupported` for it.
+For a `real` VCD variable or a rawfile variable, the edges are exactly those
+`wq crossings` reports for the same `--threshold` (required here),
+`--hysteresis` and window, including the search from the first sample. A
+multi-bit vector or an `event` is `unsupported`, a complex signal is
+`complex_signal`, and a rawfile plot whose scale is not of kind `time` (a DC
+or AC sweep) is `unsupported`.
+
+**Periods.** `--edge` chooses the edge that delimits a period: `rising` (the
+default) or `falling`. A period runs from one such edge to the next, with both
+inside the closed window `[start, end]`; what lies before the first or after
+the last does not count. The window defaults to the sampled range (a one-bit
+signal: tick 0 to the last timestamp).
+
+**High and low time.** The **last** edge of the other direction within a
+period splits it. With rising delimiters, high time runs from the opening edge
+to that falling edge and low time from there to the next rising edge; with
+falling delimiters, low time comes first. With `--hysteresis`, rising and
+falling crossings need not alternate. A dip that triggered a falling crossing
+is then superseded by a later one, and a period with no opposite edge is
+counted in the period figures but in none of the high, low or duty figures.
+
+**Unknown values.** An `x` or `z` breaks the sequence. No period spans it, a
+change into or out of it is no edge, and the periods on its two sides are not
+adjacent.
+
+| Field | Definition |
+| ----- | ---------- |
+| `signal`, `edge`, `start`, `end` | the signal, delimiting edge and window used |
+| `threshold`, `hysteresis` | the crossing settings; `null` for a one-bit signal |
+| `periods` | the number of complete periods |
+| `unpaired_periods` | how many of them hold no edge of the other direction |
+| `unknown_intervals` | the unbroken stretches of `x`/`z` that reach the window; a stretch ends where a `0` or `1` is written. Always 0 for a real signal |
+| `period` | `{min, max, mean}` of the period lengths |
+| `high_time`, `low_time` | `{min, max, mean}` over the paired (not unpaired) periods |
+| `frequency_hz` | 1 / mean period, in hertz; `null` when the VCD has no timescale |
+| `duty_cycle` | total high time / total duration of the paired periods, from 0 to 1 |
+| `period_population_stddev` | period jitter: the population standard deviation of the period (divisor `periods`), so 0 for one period |
+| `max_adjacent_period_change` | cycle-to-cycle jitter: the largest absolute difference between two periods that share an edge; `null` without two such periods |
+| `shortest_period_start`, `longest_period_start` | where the first of the shortest and longest periods starts, to `slice` there |
+
+Without a complete period, `periods` is 0 and every statistic, from `period`
+to the end of the table, is `null`; the same holds for `high_time`, `low_time`
+and `duty_cycle` when no period is paired. Times and durations are **ticks**
+of the reported `timescale` for a VCD and the units of the time scale
+(seconds) for a rawfile. Durations between interpolated edges are differences
+of the rounded crossing times, so an analog clock that is ideal can show
+jitter at the level of floating-point rounding.
+
 ### Comparing two files
 
     wq diff <reference> <candidate> [--signals a,b] [--abs-tol v] [--rel-tol r]
@@ -294,11 +358,11 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD |
-| 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values or on complex samples |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings` or `measure` on logic values; those or `period` on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` window leaves the sampled range, or `diff` has no range to compare |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings` or `measure` |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure` or `period` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, or a width is negative |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 

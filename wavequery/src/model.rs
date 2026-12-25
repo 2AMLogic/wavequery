@@ -196,6 +196,16 @@ impl Logic {
             _ => None,
         }
     }
+
+    /// The digit as every output spells it: `0`, `1`, `x`, `z`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zero => "0",
+            Self::One => "1",
+            Self::X => "x",
+            Self::Z => "z",
+        }
+    }
 }
 
 /// Four logic digits per byte. A short VCD literal stores its left extension
@@ -257,7 +267,7 @@ impl PackedVector {
 impl fmt::Display for PackedVector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for i in (0..self.width).rev() {
-            f.write_str(["0", "1", "x", "z"][self.digit(i) as usize])?;
+            f.write_str(self.digit(i).name())?;
         }
         Ok(())
     }

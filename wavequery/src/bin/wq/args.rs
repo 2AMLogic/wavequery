@@ -20,6 +20,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
                     [--settling-target <v> --settling-tol <tol>]
+       wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
+                    [--edge rising|falling] [--start <t0>] [--end <t1>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq --help
@@ -75,7 +77,7 @@ const FLAGS: [&str; 20] = [
     "rel-tol",
 ];
 
-const VERBS: [&str; 8] = [
+const VERBS: [&str; 9] = [
     "info",
     "signals",
     "slice",
@@ -83,6 +85,7 @@ const VERBS: [&str; 8] = [
     "sample",
     "crossings",
     "measure",
+    "period",
     "diff",
 ];
 
@@ -140,6 +143,16 @@ pub enum Verb {
         start: Option<Bound>,
         end: Option<Bound>,
         settling: Option<(f64, f64)>,
+    },
+    Period {
+        signal: String,
+        /// Required for a real signal, refused for a one-bit one.
+        threshold: Option<f64>,
+        hysteresis: Option<f64>,
+        /// The direction that delimits periods: rising or falling.
+        edge: Edge,
+        start: Option<Bound>,
+        end: Option<Bound>,
     },
     /// The file of [`Cli`] is the reference.
     Diff(Diff),
@@ -209,6 +222,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "transitions" => transitions(&own),
         "sample" => sample(&own),
         "crossings" => crossings(&own),
+        "period" => period(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -565,6 +579,43 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         start,
         end,
         settling,
+    })
+}
+
+fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut threshold = None;
+    let mut hysteresis = None;
+    let mut edge = Edge::Rising;
+    let mut start = None;
+    let mut end = None;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "threshold" => threshold = Some(finite(flag, value)?),
+            "hysteresis" => hysteresis = Some(non_negative(flag, value)?),
+            "edge" => {
+                edge = match edge_value(flag, value) {
+                    Ok(edge @ (Edge::Rising | Edge::Falling)) => edge,
+                    _ => {
+                        return Err(Diagnostic::usage(format!(
+                            "`--{flag}` of `period` expects rising or falling, got `{value}`"
+                        )))
+                    }
+                }
+            }
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            _ => return Err(unexpected("period", flag)),
+        }
+    }
+    Ok(Verb::Period {
+        signal: required("period", "signal", signal)?,
+        threshold,
+        hysteresis,
+        edge,
+        start,
+        end,
     })
 }
 

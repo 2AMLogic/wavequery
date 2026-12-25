@@ -346,7 +346,7 @@ impl ValueOut {
         match value {
             Value::Scalar(logic) => Self::Scalar {
                 kind: "scalar",
-                state: logic_char(*logic),
+                state: logic.name(),
             },
             Value::Vector(vec) => {
                 let (bits, hex, has_xz) = format_vector(vec);
@@ -667,7 +667,7 @@ fn slice_transitions(
 
 fn compact_value_label(value: &Value) -> String {
     match value {
-        Value::Scalar(l) => logic_char(*l).to_owned(),
+        Value::Scalar(l) => l.name().to_owned(),
         Value::Vector(v) => format_vector(v).1,
         Value::Real(r) => format!("{r}"),
     }
@@ -679,7 +679,7 @@ fn format_vector(vec: &PackedVector) -> (String, String, bool) {
     let mut bits = String::with_capacity(shown + 3);
     for i in (0..shown).rev() {
         let digit = vec.bit(i).unwrap_or(Logic::X);
-        bits.push_str(logic_char(digit));
+        bits.push_str(digit.name());
     }
     if width > shown {
         bits.push_str("...");
@@ -715,15 +715,6 @@ fn format_vector(vec: &PackedVector) -> (String, String, bool) {
     }
 
     (bits, hex, has_xz)
-}
-
-fn logic_char(logic: Logic) -> &'static str {
-    match logic {
-        Logic::Zero => "0",
-        Logic::One => "1",
-        Logic::X => "x",
-        Logic::Z => "z",
-    }
 }
 
 fn scope_kind_name(kind: ScopeKind) -> &'static str {

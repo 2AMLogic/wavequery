@@ -3,7 +3,7 @@
 use crate::args::{Bound, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Sample};
-use crate::source::{in_scope, Data, Raw, Source, Vcd};
+use crate::source::{in_scope, Data, Raw, Source, Vcd, VcdSelection};
 use num_rational::BigRational;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
@@ -11,7 +11,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use wavequery::analog::{self, Edge, SettlingEntry, TimeBound, Waveform};
-use wavequery::model::{BitRange, Transition, Value};
+use wavequery::model::{BitRange, Logic, Transition, Value, VarKind};
+use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::sample::{sample as sample_edges, Reading};
 use wavequery::spice_raw::{Plot, Signal};
 
@@ -81,6 +82,24 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             end,
             settling,
         } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
+        Verb::Period {
+            signal,
+            threshold,
+            hysteresis,
+            edge,
+            start,
+            end,
+        } => period(
+            source,
+            &PeriodQuery {
+                signal,
+                threshold: *threshold,
+                hysteresis: *hysteresis,
+                edge: *edge,
+                start: start.as_ref(),
+                end: end.as_ref(),
+            },
+        ),
         Verb::Diff(_) => unreachable!("`diff` reads two files; see `compare`"),
     }
 }
@@ -98,6 +117,7 @@ enum Report<'a> {
     Sampled(Sampled<'a>),
     Crossings(Crossings<'a>),
     Measure(Measure<'a>),
+    Period(Box<Period<'a>>),
 }
 
 #[derive(Serialize)]
@@ -329,6 +349,50 @@ struct Measure<'a> {
     /// not settle within the window.
     #[serde(skip_serializing_if = "Option::is_none")]
     settling_time: Option<Option<Coordinate>>,
+}
+
+#[derive(Serialize)]
+struct Period<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    /// `null` for a one-bit signal, as `hysteresis` is.
+    threshold: Option<Number>,
+    hysteresis: Option<Number>,
+    edge: &'static str,
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
+    periods: u64,
+    unpaired_periods: u64,
+    /// The `x` and `z` stretches of a one-bit signal that reach the window.
+    unknown_intervals: u64,
+    period: Option<SpreadOut>,
+    high_time: Option<SpreadOut>,
+    low_time: Option<SpreadOut>,
+    /// `null` for a VCD without a timescale.
+    frequency_hz: Option<Number>,
+    duty_cycle: Option<Number>,
+    period_population_stddev: Option<Number>,
+    max_adjacent_period_change: Option<Number>,
+    shortest_period_start: Option<Coordinate>,
+    longest_period_start: Option<Coordinate>,
+}
+
+#[derive(Serialize)]
+struct SpreadOut {
+    min: Number,
+    max: Number,
+    mean: Number,
+}
+
+impl From<Spread> for SpreadOut {
+    fn from(spread: Spread) -> Self {
+        Self {
+            min: Number(spread.min),
+            max: Number(spread.max),
+            mean: Number(spread.mean),
+        }
+    }
 }
 
 fn info<'a>(source: &'a Source, limit: usize) -> Report<'a> {
@@ -931,6 +995,271 @@ fn measure<'a>(
         rms: Number(stats.rms),
         settling_time,
     }))
+}
+
+/// What `period` was asked.
+struct PeriodQuery<'a> {
+    signal: &'a str,
+    threshold: Option<f64>,
+    hysteresis: Option<f64>,
+    edge: Edge,
+    start: Option<&'a Bound>,
+    end: Option<&'a Bound>,
+}
+
+/// The statistics of one signal with the window and the settings they used.
+struct Measured {
+    signal: String,
+    threshold: Option<f64>,
+    hysteresis: Option<f64>,
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
+    unknown_intervals: u64,
+    statistics: Statistics<Coordinate>,
+}
+
+fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>, Diagnostic> {
+    let digital = match &source.data {
+        Data::Vcd(vcd) => {
+            let selection = vcd.select(&source.file, query.signal)?;
+            (!selection.real).then_some((vcd, selection))
+        }
+        Data::Raw(_) => None,
+    };
+    let measured = match digital {
+        Some((vcd, selection)) => digital_period(source, vcd, selection, query)?,
+        None => analog_period(source, query)?,
+    };
+    let statistics = measured.statistics;
+    let frequency_hz = statistics.period.and_then(|period| {
+        // A scale that is not time was refused, so a rawfile period is in
+        // seconds. A VCD period is in ticks of the timescale, if it has one.
+        let hertz = match &source.data {
+            Data::Vcd(vcd) => 1e15 / (period.mean * vcd.trace.timescale?.tick_fs() as f64),
+            Data::Raw(_) => 1.0 / period.mean,
+        };
+        Some(Number(hertz))
+    });
+    Ok(Report::Period(Box::new(Period {
+        context: source.context(),
+        signal: measured.signal,
+        threshold: measured.threshold.map(Number),
+        hysteresis: measured.hysteresis.map(Number),
+        edge: edge_name(query.edge),
+        start: measured.start,
+        end: measured.end,
+        periods: statistics.periods,
+        unpaired_periods: statistics.unpaired_periods,
+        unknown_intervals: measured.unknown_intervals,
+        period: statistics.period.map(SpreadOut::from),
+        high_time: statistics.high_time.map(SpreadOut::from),
+        low_time: statistics.low_time.map(SpreadOut::from),
+        frequency_hz,
+        duty_cycle: statistics.duty_cycle.map(Number),
+        period_population_stddev: statistics.period_population_stddev.map(Number),
+        max_adjacent_period_change: statistics.max_adjacent_period_change.map(Number),
+        shortest_period_start: statistics.shortest_period_start,
+        longest_period_start: statistics.longest_period_start,
+    })))
+}
+
+fn accumulator<T: analysis::Instant>(edge: Edge) -> Result<Accumulator<T>, Diagnostic> {
+    Accumulator::new(edge).map_err(|error| Diagnostic::usage(error.to_string()))
+}
+
+/// The edges of a one-bit VCD signal are the changes between the final values
+/// of successive ticks.
+fn digital_period(
+    source: &Source,
+    vcd: &Vcd,
+    selection: VcdSelection,
+    query: &PeriodQuery<'_>,
+) -> Result<Measured, Diagnostic> {
+    let width = vcd.trace.declarations()[selection.index].width;
+    if width != 1 || selection.kind == VarKind::Event {
+        return Err(Code::Unsupported.with(format!(
+            "`{}` of `{}` is a {width}-bit {}; `period` needs a one-bit or a real signal",
+            selection.name,
+            source.file,
+            selection.kind.name()
+        )));
+    }
+    if query.threshold.is_some() || query.hysteresis.is_some() {
+        return Err(Code::Unsupported.with(format!(
+            "`--threshold` and `--hysteresis` apply to real signals; `{}` of `{}` is one bit",
+            selection.name, source.file
+        )));
+    }
+    let tick = |bound: Option<&Bound>, flag| bound.map(|b| b.tick(flag)).transpose();
+    let start = tick(query.start, "start")?.unwrap_or(0);
+    let end = tick(query.end, "end")?.unwrap_or(vcd.trace.end_time);
+    let (start, end) = window(start, end)?;
+
+    let mut periods = accumulator::<u64>(query.edge)?;
+    let mut unknown_intervals = 0;
+    // The final value of the last tick that wrote, and where the current
+    // unknown stretch began.
+    let mut level = None;
+    let mut unknown_since = None;
+    let changes = vcd.trace.transitions(selection.signal).unwrap_or(&[]);
+    for tick in changes.chunk_by(|a, b| a.time == b.time) {
+        let last = &tick[tick.len() - 1];
+        let at = last.time;
+        let Value::Scalar(value) = last.value else {
+            return Err(Code::InvalidWaveform.with(format!(
+                "`{}` of `{}`: the value at tick {at} is not one bit",
+                selection.name, source.file
+            )));
+        };
+        let next = match value {
+            Logic::Zero => Some(false),
+            Logic::One => Some(true),
+            Logic::X | Logic::Z => None,
+        };
+        match next {
+            None => {
+                periods.push(Mark::Break);
+                unknown_since.get_or_insert(at);
+            }
+            Some(high) => {
+                // The stretch is half-open: it ends where this value begins.
+                if let Some(since) = unknown_since.take() {
+                    unknown_intervals += u64::from(since <= end && at > start);
+                }
+                if level == Some(!high) && (start..=end).contains(&at) {
+                    periods.push(if high {
+                        Mark::Rising(at)
+                    } else {
+                        Mark::Falling(at)
+                    });
+                }
+            }
+        }
+        level = next;
+    }
+    unknown_intervals += u64::from(unknown_since.is_some_and(|since| since <= end));
+
+    let found = periods.finish();
+    let starts = (
+        found.shortest_period_start.map(Coordinate::Tick),
+        found.longest_period_start.map(Coordinate::Tick),
+    );
+    Ok(Measured {
+        signal: selection.name,
+        threshold: None,
+        hysteresis: None,
+        start: Some(Coordinate::Tick(start)),
+        end: Some(Coordinate::Tick(end)),
+        unknown_intervals,
+        statistics: with_starts(found, starts),
+    })
+}
+
+/// The edges of a real signal are its crossings, found as `crossings` finds
+/// them: from the first sample, then limited to the window.
+fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, Diagnostic> {
+    let (signal, wave) = waveform(source, "period", query.signal)?;
+    if let Data::Raw(raw) = &source.data {
+        let scale = raw.plot().variables().first();
+        let kind = scale.map_or("", |variable| variable.kind());
+        if !kind.eq_ignore_ascii_case("time") {
+            return Err(Code::Unsupported.with(format!(
+                "`period` needs a time scale; the scale of `{}` plot {} is of kind `{kind}`",
+                source.file, raw.index
+            )));
+        }
+    }
+    let Some(threshold) = query.threshold else {
+        return Err(Diagnostic::usage(format!(
+            "`period` needs `--threshold` for the real signal `{signal}`"
+        )));
+    };
+    let hysteresis = query.hysteresis.unwrap_or(0.0);
+    let (time, value) = wave.parts();
+    let waveform =
+        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let (lower, upper) = analog_bounds(source, query.start, query.end)?;
+    let start = lower
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.first().copied());
+    let end = upper
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.last().copied());
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
+    let mut search = waveform
+        .crossings(threshold)
+        .hysteresis(hysteresis)
+        .iter()
+        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let bounds = [lower.as_ref(), upper.as_ref()];
+    let mut periods = accumulator::<analog::EventTime>(query.edge)?;
+    while let Some((direction, event)) = search.next_edge() {
+        if upper
+            .as_ref()
+            .is_some_and(|b| b.compare_event(event).is_gt())
+        {
+            break;
+        }
+        if lower
+            .as_ref()
+            .is_some_and(|b| b.compare_event(event).is_lt())
+        {
+            continue;
+        }
+        // Refuses a time that a VCD tick count cannot hold exactly.
+        event_coordinate(vcd, event, "crossing", bounds)?;
+        periods.push(match direction {
+            Edge::Falling => Mark::Falling(event),
+            _ => Mark::Rising(event),
+        });
+    }
+    let found = periods.finish();
+    // A period start is written as `crossings` writes that crossing.
+    let coordinate = |event: Option<analog::EventTime>| {
+        event
+            .map(|event| event_coordinate(vcd, event, "crossing", bounds))
+            .transpose()
+    };
+    let starts = (
+        coordinate(found.shortest_period_start)?,
+        coordinate(found.longest_period_start)?,
+    );
+    let start = start.map(|t| reported_bound(vcd, t, lower.as_ref()));
+    let end = end.map(|t| reported_bound(vcd, t, upper.as_ref()));
+    Ok(Measured {
+        signal,
+        threshold: Some(threshold),
+        hysteresis: Some(hysteresis),
+        start,
+        end,
+        unknown_intervals: 0,
+        statistics: with_starts(found, starts),
+    })
+}
+
+/// `found` with its two period starts as the document writes them.
+fn with_starts<T>(
+    found: Statistics<T>,
+    (shortest, longest): (Option<Coordinate>, Option<Coordinate>),
+) -> Statistics<Coordinate> {
+    Statistics {
+        periods: found.periods,
+        unpaired_periods: found.unpaired_periods,
+        period: found.period,
+        high_time: found.high_time,
+        low_time: found.low_time,
+        duty_cycle: found.duty_cycle,
+        period_population_stddev: found.period_population_stddev,
+        max_adjacent_period_change: found.max_adjacent_period_change,
+        shortest_period_start: shortest,
+        longest_period_start: longest,
+    }
 }
 
 // At 2^52 ticks adjacent f64 values first become a whole tick apart.
