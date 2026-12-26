@@ -3,8 +3,6 @@
 //! [`Timescale`] gives the physical duration of one tick.
 
 use serde::ser::{Serialize, Serializer};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fmt::{self, Write};
 
 /// A number as JSON writes it. A finite number is a JSON number in its
@@ -286,20 +284,6 @@ pub struct Transition {
     pub value: Value,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct Event<'a> {
-    pub time: u64,
-    pub signal: SignalId,
-    pub value: &'a Value,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Window<'a> {
-    pub events: Vec<Event<'a>>,
-    /// True exactly when the interval contains an event beyond the limit.
-    pub truncated: bool,
-}
-
 #[derive(Debug, Default)]
 pub struct Trace {
     pub date: Option<String>,
@@ -430,36 +414,5 @@ impl Trace {
         let changes = self.transitions(signal)?;
         let end = changes.partition_point(|change| change.time <= time);
         Some(&changes.get(end.checked_sub(1)?)?.value)
-    }
-
-    /// Merge inclusive per-signal windows by tick, then first declaration.
-    /// Each physical signal contributes once regardless of its alias count.
-    pub fn window(&self, start: u64, end: u64, max_events: usize) -> Window<'_> {
-        let mut cursors = BinaryHeap::new();
-        for (signal, changes) in self.timelines.iter().enumerate() {
-            let index = changes.partition_point(|change| change.time < start);
-            if let Some(change) = changes.get(index).filter(|c| c.time <= end) {
-                cursors.push(Reverse((change.time, signal, index)));
-            }
-        }
-        let mut events = Vec::new();
-        while events.len() < max_events {
-            let Some(Reverse((time, signal, index))) = cursors.pop() else {
-                break;
-            };
-            let changes = &self.timelines[signal];
-            events.push(Event {
-                time,
-                signal: SignalId(signal),
-                value: &changes[index].value,
-            });
-            if let Some(next) = changes.get(index + 1).filter(|c| c.time <= end) {
-                cursors.push(Reverse((next.time, signal, index + 1)));
-            }
-        }
-        Window {
-            events,
-            truncated: !cursors.is_empty(),
-        }
     }
 }

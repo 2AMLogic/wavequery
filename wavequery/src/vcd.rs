@@ -181,7 +181,7 @@ impl<R: BufRead> Tokens<R> {
 /// let trace = parse_vcd(&input[..])?;
 /// let clk = trace.find(&["top"], "clk", None).unwrap().signal;
 /// assert_eq!(trace.value_at(clk, 4), Some(&Value::Scalar(Logic::Zero)));
-/// assert_eq!(trace.window(5, 10, 1).events[0].time, 5);
+/// assert_eq!(trace.transitions(clk).unwrap()[1].time, 5);
 /// # Ok::<(), wavequery::vcd::ParseError>(())
 /// ```
 pub fn parse_vcd(reader: impl BufRead) -> Result<Trace> {
