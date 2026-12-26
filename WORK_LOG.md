@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #75**: Remove Trace::window and count harness window events from per-signal totals
+- **Issue #58** (closed): Remove Trace::window and count windowEvents from per-signal totals in the WASM harness
+
 ### 2026-12-25
 
 - **PR #72**: analog: report the 10-90 % transition time from the library and wq slew
