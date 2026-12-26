@@ -43,7 +43,6 @@ pub fn execute_vcd(req: &Request) -> String {
         .clamp(w_start, end_time);
 
     let tick_fs = trace.timescale.map_or(1_000_000u128, Timescale::tick_fs);
-    let window_merged = trace.window(w_start, w_end, req.max_events);
 
     // Group declarations by physical SignalId so aliases share a single timeline row.
     let mut signal_groups: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -93,6 +92,11 @@ pub fn execute_vcd(req: &Request) -> String {
             }
         })
         .collect();
+    let window_total: usize = rows.iter().map(|row| row.stats.window_changes).sum();
+    let window_events = WindowEvents {
+        count: window_total.min(req.max_events),
+        truncated: window_total > req.max_events,
+    };
     let timescale = trace.timescale.map(TimescaleOut::new);
 
     // Build the compact agent summary JSON first so we can report its exact byte size.
@@ -100,8 +104,8 @@ pub fn execute_vcd(req: &Request) -> String {
         format: "vcd",
         timescale: timescale.as_ref(),
         window_ticks: [w_start as f64, w_end as f64],
-        window_event_count: window_merged.events.len(),
-        window_truncated: window_merged.truncated,
+        window_event_count: window_events.count,
+        window_truncated: window_events.truncated,
         signals: rows
             .iter()
             .map(|row| SummarySignal::new(&trace, row, w_end))
@@ -140,10 +144,7 @@ pub fn execute_vcd(req: &Request) -> String {
         max_events: req.max_events,
         scope_count: trace.scopes().len(),
         declaration_count: trace.declarations().len(),
-        window_events: WindowEvents {
-            count: window_merged.events.len(),
-            truncated: window_merged.truncated,
-        },
+        window_events,
         token_metrics: TokenMetrics::new(raw_bytes, &summary),
         agent_summary: &summary,
         scopes: trace

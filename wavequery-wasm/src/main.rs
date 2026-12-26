@@ -412,6 +412,87 @@ $end
     }
 
     #[test]
+    fn vcd_window_events_count_each_physical_signal_once() {
+        // Nine changes: five on clk, two on data and two on analog. The alias
+        // `clk_alias` is the same signal as `clk` and adds none.
+        let vcd = "\
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 1 ! clk_alias $end
+$var reg 8 # data [7:0] $end
+$var real 64 $ analog $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0! b0 # r0 $
+$end
+#1 1!
+#2 0! b1 #
+#3 1!
+#4 0! r1.5 $
+#6
+";
+        let query =
+            |t_start: Option<u64>, t_end: Option<u64>, max_events: usize| -> serde_json::Value {
+                let mut payload = String::from("===FORMAT===\nvcd\n");
+                for (key, bound) in [("T_START", t_start), ("T_END", t_end)] {
+                    if let Some(bound) = bound {
+                        payload.push_str(&format!("==={key}===\n{bound}\n"));
+                    }
+                }
+                payload.push_str(&format!(
+                    "===MAX_EVENTS===\n{max_events}\n===DATA===\n{vcd}"
+                ));
+                serde_json::from_str(&run_request(payload.as_bytes())).unwrap()
+            };
+        for (t_start, t_end, max_events, count, truncated) in [
+            (None, None, 10, 9, false),
+            (None, None, 9, 9, false),
+            (None, None, 8, 8, true),
+            (None, None, 1, 1, true),
+            (Some(1), Some(3), 5, 4, false),
+            (Some(1), Some(3), 4, 4, false),
+            (Some(1), Some(3), 3, 3, true),
+            (Some(2), Some(2), 1, 1, true),
+            (Some(0), Some(0), 2, 2, true),
+            (Some(5), None, 1, 0, false),
+            (Some(4), Some(2), 9, 2, false),
+        ] {
+            let json = query(t_start, t_end, max_events);
+            let case = format!("{t_start:?}..{t_end:?} with max_events={max_events}");
+            assert_eq!(
+                json["windowEvents"],
+                serde_json::json!({"count": count, "truncated": truncated}),
+                "{case}"
+            );
+            assert_eq!(json["agentSummary"]["windowEventCount"], count, "{case}");
+            assert_eq!(json["agentSummary"]["windowTruncated"], truncated, "{case}");
+        }
+
+        let json = query(None, None, 9);
+        let rows: Vec<(&str, u64, u64)> = json["agentSummary"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["path"].as_str().unwrap(),
+                    row["aliasCount"].as_u64().unwrap_or(0),
+                    row["windowTransitions"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("top.clk", 1, 5),
+                ("top.data[7:0]", 0, 2),
+                ("top.analog", 0, 2)
+            ]
+        );
+    }
+
+    #[test]
     fn numbers_that_are_not_finite_are_null() {
         let rawfile = |title: &str, vout: &str| {
             format!(

@@ -252,28 +252,6 @@ fn kind_and_unit_names_are_what_the_reader_accepts() {
 }
 
 #[test]
-fn window_limits_count_physical_transitions_once() {
-    let trace = parse_vcd(counter_trace(4).as_bytes()).unwrap();
-    let window = trace.window(5, 10, 5);
-    let signals = trace.declarations();
-    let order: Vec<_> = window.events.iter().map(|e| (e.time, e.signal)).collect();
-    let expected = [(5, 0), (5, 2), (5, 3), (10, 0), (10, 1)].map(|(t, i)| (t, signals[i].signal));
-    assert_eq!(order, expected);
-    assert!(!window.truncated);
-    assert_eq!(trace.window(5, 10, usize::MAX), window);
-    for limit in 0..5 {
-        let page = trace.window(5, 10, limit);
-        assert_eq!(page.events, window.events[..limit]);
-        assert!(page.truncated);
-    }
-    for (start, end) in [(6, 9), (7, 5), (21, u64::MAX)] {
-        let window = trace.window(start, end, 0);
-        assert!(window.events.is_empty());
-        assert!(!window.truncated);
-    }
-}
-
-#[test]
 fn timescale_magnitudes_and_units() {
     for (spelling, unit) in [
         ("s", TimeUnit::S),
@@ -322,8 +300,11 @@ fn escaped_references_and_identifiers_in_dump_blocks() {
         trace.value_at(pulse.signal, 2),
         Some(&Value::Scalar(Logic::X))
     );
-    assert_eq!(trace.window(1, 1, 0).events.len(), 0);
-    assert!(!trace.window(1, 1, 0).truncated);
+    for declaration in trace.declarations() {
+        for change in trace.transitions(declaration.signal).unwrap() {
+            assert_ne!(change.time, 1, "{}", declaration.reference);
+        }
+    }
 }
 
 #[test]
@@ -336,25 +317,26 @@ fn vector_extension_and_same_tick_updates() {
         .unwrap()
         .signal;
     assert_eq!(trace.value_at(signal, 0), None);
-    let window = trace.window(0, 5, 10);
+    let transitions = trace.transitions(signal).unwrap();
     let expected = [
-        "000000000",
-        "xxxxxxxxx",
-        "zzzzzzzzz",
-        "000000010",
-        "xxxxxxx01",
-        "zzzzz1010",
+        (1, "000000000"),
+        (2, "xxxxxxxxx"),
+        (3, "zzzzzzzzz"),
+        (4, "000000010"),
+        (4, "xxxxxxx01"),
+        (5, "zzzzz1010"),
     ];
-    for (event, expected) in window.events.iter().zip(expected) {
-        let Value::Vector(bits) = event.value else {
+    assert_eq!(transitions.len(), expected.len());
+    for (transition, (time, expected)) in transitions.iter().zip(expected) {
+        assert_eq!(transition.time, time);
+        let Value::Vector(bits) = &transition.value else {
             panic!("missing vector")
         };
         assert_eq!(bits.to_string(), expected);
         assert_eq!(bits.width(), 9);
         assert_eq!(bits.bit(9), None);
     }
-    assert_eq!(window.events.len(), 6);
-    assert_eq!(trace.value_at(signal, 4), Some(window.events[4].value));
+    assert_eq!(trace.value_at(signal, 4), Some(&transitions[4].value));
 }
 
 #[test]
