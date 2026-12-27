@@ -1,0 +1,13 @@
+$scope module a $end
+$scope module b.c $end
+$var wire 8 # bus [7:0] $end
+$var wire 1 ! bit [3] $end
+$upscope $end
+$var real 64 $ \x[1].y $end
+$upscope $end
+$var wire 1 ? root $end
+$enddefinitions $end
+b01010101 #
+1!
+r2.5 $
+0?

@@ -1,0 +1,14 @@
+$scope module m $end
+$var wire 1 ! a $end
+$var wire 1 ? b $end
+$upscope $end
+$enddefinitions $end
+0!
+#5
+1?
+1!
+0!
+#5
+1!
+#6
+1?

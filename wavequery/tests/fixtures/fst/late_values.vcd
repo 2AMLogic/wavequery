@@ -1,0 +1,11 @@
+$scope module m $end
+$var wire 1 ! busy $end
+$var wire 1 ? late $end
+$upscope $end
+$enddefinitions $end
+0!
+0?
+#5
+1!
+#5
+1?

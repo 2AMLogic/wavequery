@@ -1,0 +1,20 @@
+$scope module m $end
+$var wire 2 ! bus $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+b01 !
+$end
+#1
+$dumpall
+b10 !
+$end
+#2
+$dumpoff
+bX !
+$end
+#3
+$dumpon
+b11 !
+$end
