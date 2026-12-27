@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{counter_trace, raw_file, Sample, Scratch};
+use common::{close, counter_trace, raw_file, Sample, Scratch};
 use serde_json::{json, Value};
 use std::process::{Command, Output};
 
@@ -90,14 +90,6 @@ fn times(document: &Value) -> Vec<Value> {
 
 fn prefix(document: &Value, key: &str, count: usize) -> Value {
     Value::Array(document[key].as_array().expect("a list")[..count].to_vec())
-}
-
-fn close(actual: &Value, expected: f64) {
-    let actual = actual.as_f64().expect("a number");
-    assert!(
-        (actual - expected).abs() <= 1e-12 * expected.abs().max(f64::MIN_POSITIVE),
-        "{actual:e} is not {expected:e}"
-    );
 }
 
 #[test]

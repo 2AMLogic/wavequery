@@ -37,7 +37,9 @@
 //!   `*.vcd`, `*.fst` and `*.raw` files (`extensions` narrows that). The file
 //!   contents determine the format. Each canonical path is checked once under the first
 //!   target spelling in path-byte order. A rawfile contributes one trace per
-//!   plot.
+//!   plot. A relative target path, like a relative `diff` `reference`, is
+//!   taken from the working directory, or from the directory
+//!   [`Manifest::run_in`] names.
 //! - **Digital checks** (`equals`, `no_x_z`) need a VCD or an FST trace. A
 //!   signal of either is
 //!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
@@ -80,7 +82,9 @@
 //! ```
 //!
 //! An assertion that cannot be evaluated is an `errored` record with a
-//! `message` instead, and it keeps `pass` false as well.
+//! `message` instead, and it keeps `pass` false as well. So does a trace that
+//! cannot be read or a target that names none; [`Report::unchecked`] says
+//! whether the run produced any error record at all, cut or not.
 //!
 //! ```
 //! use wavequery::assert::Manifest;
@@ -161,13 +165,15 @@ pub struct Manifest {
 pub enum Target {
     /// The listed trace files.
     Files {
-        /// A path each, relative to the working directory.
+        /// A path each. A relative path is taken from the working directory,
+        /// or from the base directory [`Manifest::run_in`] names.
         paths: Vec<PathBuf>,
     },
     /// Every trace file directly inside a directory. Subdirectories are not
     /// entered.
     Directory {
-        /// The directory, relative to the working directory.
+        /// The directory. Relative paths resolve as a [`Target::Files`] path
+        /// does.
         path: PathBuf,
         /// The file extensions to sweep, each without a dot and matched
         /// without case. `vcd`, `fst` and `raw` when absent.
@@ -401,7 +407,8 @@ pub enum Check {
     },
     /// A trace agrees with a reference file within the tolerances.
     Diff {
-        /// The reference trace, relative to the working directory.
+        /// The reference trace. A relative path resolves as a [`Target::Files`]
+        /// path does.
         reference: PathBuf,
         /// The signals to compare: VCD paths, or rawfile variables. Each
         /// selected name is compared once. Every signal, or every variable
@@ -793,13 +800,23 @@ impl Manifest {
         }
     }
 
-    /// Evaluates every assertion on every trace the targets resolve to.
+    /// Evaluates every assertion on every trace the targets resolve to, with
+    /// the relative paths of the manifest taken from the working directory
+    /// ([`Manifest::run_in`] names another directory).
     ///
     /// Validates the manifest before reading any traces. An invalid manifest,
     /// unreadable trace or unevaluable assertion produces an error record and
     /// makes the report fail.
     pub fn run(&self) -> Report {
-        run(self)
+        self.run_in("")
+    }
+
+    /// [`Manifest::run`] with every relative path of the manifest resolved
+    /// against `base`: a target path and a `diff` `reference` that are
+    /// relative name a file inside `base`, and an absolute one is taken as it
+    /// is. A report then spells `trace_path` as the path was resolved.
+    pub fn run_in(&self, base: impl AsRef<Path>) -> Report {
+        run(self, base.as_ref())
     }
 }
 
@@ -828,12 +845,24 @@ pub struct Report {
     /// The retained failures and errors, ordered by trace path, plot index
     /// and assertion order.
     pub records: Vec<Record>,
+    /// The error records the run produced, retained or not.
+    #[serde(skip)]
+    error_records: usize,
 }
 
 impl Report {
     /// The report as one line of JSON in a fixed field order.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
+    }
+
+    /// An error record was produced: a check that could not be evaluated, a
+    /// trace that could not be read, a directory that could not be swept, an
+    /// invalid manifest or targets that name no trace. Exact under
+    /// truncation, unlike [`Report::errored`] and the retained records: a
+    /// run that is not `pass` either is unchecked or has a failed check.
+    pub fn unchecked(&self) -> bool {
+        self.error_records > 0
     }
 }
 
@@ -851,7 +880,7 @@ pub enum Record {
 /// expected and what it measured, and a slice of the signal around it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Failure {
-    /// The trace, as its target named it.
+    /// The trace: its target path as the run resolved it.
     pub trace_path: String,
     /// The plot of a rawfile. `None` for a VCD trace.
     pub plot_index: Option<usize>,
@@ -881,7 +910,8 @@ pub struct Failure {
 /// Why an assertion could not be evaluated.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Fault {
-    /// The trace, as its target named it. `None` when no trace is involved.
+    /// The trace, as [`Failure::trace_path`] spells it. `None` when no trace
+    /// is involved.
     pub trace_path: Option<String>,
     /// The plot of a rawfile.
     pub plot_index: Option<usize>,
@@ -1127,13 +1157,13 @@ fn sweep(dir: &Path, extensions: Option<&[String]>) -> std::io::Result<Vec<PathB
 struct References(BTreeMap<OsString, Result<Loaded, (Problem, String)>>);
 
 impl References {
-    fn load(manifest: &Manifest) -> Self {
+    fn load(manifest: &Manifest, base: &Path) -> Self {
         let mut references = BTreeMap::new();
         for assertion in &manifest.assertions {
             if let Check::Diff { reference, .. } = &assertion.check {
                 references
                     .entry(reference.as_os_str().to_owned())
-                    .or_insert_with(|| load(reference));
+                    .or_insert_with(|| load(&base.join(reference)));
             }
         }
         Self(references)
@@ -1166,6 +1196,7 @@ struct State {
     errored: usize,
     total_records: usize,
     records: Vec<Record>,
+    error_records: usize,
 }
 
 impl State {
@@ -1180,6 +1211,9 @@ impl State {
 
     fn push(&mut self, record: Record) {
         self.total_records += 1;
+        if matches!(record, Record::Errored(_)) {
+            self.error_records += 1;
+        }
         if self.records.len() < self.max_records {
             self.records.push(record);
         }
@@ -1228,6 +1262,7 @@ impl State {
             total_records: self.total_records,
             truncated: self.total_records > self.records.len(),
             records: self.records,
+            error_records: self.error_records,
         }
     }
 }
@@ -1259,8 +1294,9 @@ impl Found {
     }
 }
 
-/// Evaluates a manifest. See [`Manifest::run`].
-fn run(manifest: &Manifest) -> Report {
+/// Evaluates a manifest, resolving its relative paths against `base`. See
+/// [`Manifest::run`].
+fn run(manifest: &Manifest, base: &Path) -> Report {
     let mut state = State {
         max_records: manifest.max_records.max(1),
         total_traces: 0,
@@ -1270,6 +1306,7 @@ fn run(manifest: &Manifest) -> Report {
         errored: 0,
         total_records: 0,
         records: Vec::new(),
+        error_records: 0,
     };
     if let Err(error) = manifest.validate() {
         state.push(Record::Errored(Fault {
@@ -1282,16 +1319,21 @@ fn run(manifest: &Manifest) -> Report {
         }));
         return state.finish();
     }
-    let references = References::load(manifest);
+    let references = References::load(manifest, base);
     let mut paths = Vec::new();
     let mut unswept = Vec::new();
     for target in &manifest.targets {
         match target {
-            Target::Files { paths: listed } => paths.extend(listed.iter().cloned()),
-            Target::Directory { path, extensions } => match sweep(path, extensions.as_deref()) {
-                Ok(found) => paths.extend(found),
-                Err(err) => unswept.push((path.clone(), err)),
-            },
+            Target::Files { paths: listed } => {
+                paths.extend(listed.iter().map(|path| base.join(path)))
+            }
+            Target::Directory { path, extensions } => {
+                let path = base.join(path);
+                match sweep(&path, extensions.as_deref()) {
+                    Ok(found) => paths.extend(found),
+                    Err(err) => unswept.push((path, err)),
+                }
+            }
         }
     }
     paths.sort_by(|a, b| {

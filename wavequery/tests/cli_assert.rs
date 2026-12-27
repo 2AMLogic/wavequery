@@ -1,0 +1,1020 @@
+//! End-to-end tests of `wq assert`: the report and the exit status of a
+//! passed, a failed and an unchecked run, paths relative to the manifest,
+//! and the bounds on what it prints.
+
+mod common;
+
+use common::{close, raw_file, Sample};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PASSED: i32 = 0;
+const UNCHECKED: i32 = 1;
+const INVALID: i32 = 2;
+const FAILED: i32 = 3;
+
+/// `clk` rises at 5, 15, 25 and 35 and falls at 10, 20 and 30; `rst_n` is
+/// released at 15; `bus` is unknown before 15, `1010` until 34 and `0000`
+/// from 35.
+const VCD: &str = "$timescale 1ns $end $scope module top $end $var wire 1 ! clk $end \
+     $var reg 1 \" rst_n $end $var wire 4 # bus [3:0] $end $upscope $end \
+     $enddefinitions $end $dumpvars 0! 0\" bxxxx # $end #5 1! #10 0! #15 1! 1\" b1010 # \
+     #20 0! #25 1! #30 0! #35 1! 1\" b0000 # #40";
+
+/// Holds once the reset is released: sampled after the clock edge at 35.
+fn released() -> Value {
+    json!({
+        "id": "released", "kind": "equals", "signal": "top.rst_n",
+        "expected": "1", "clock": "top.clk", "start": 26
+    })
+}
+
+/// Holds while the bus carries `1010`.
+fn known() -> Value {
+    json!({ "id": "known", "kind": "no_x_z", "signal": "top.bus[3:0]", "start": 15, "end": 34 })
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A private directory under the system temp dir, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "wavequery-cli-assert-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create a temp dir");
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A transient plot of `v(out)`, one sample per microsecond.
+fn tran(out: &[f64]) -> Vec<u8> {
+    let points: Vec<Vec<Sample>> = out
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| vec![Sample::Real(1e-6 * index as f64), Sample::Real(value)])
+        .collect();
+    raw_file(
+        "Transient Analysis",
+        &[("time", "time"), ("v(out)", "voltage")],
+        &points,
+        false,
+    )
+}
+
+const STEP: [f64; 10] = [0.0, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 0.0];
+const RAMP: [f64; 10] = [0.0, 0.1, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+
+fn files(paths: &[&str]) -> Value {
+    json!([{ "source": "files", "paths": paths }])
+}
+
+fn bound(max: f64) -> Value {
+    json!({ "id": "vout_max", "kind": "bounds", "signal": "v(out)", "max": max })
+}
+
+/// The failure of [`bound`] on [`STEP`]: the first sample above the bound,
+/// with the samples around it.
+fn above_max() -> Value {
+    json!({
+        "status": "failed", "trace_path": "step.raw", "plot_index": 0,
+        "assertion": "vout_max", "signal": "v(out)", "reason": "above_max",
+        "at": 1e-6, "expected": 1.0, "actual": 1.5,
+        "window": { "start": 0.0, "end": 2e-6 },
+        "samples": [
+            { "at": 0.0, "signal": "v(out)", "value": 0.0 },
+            { "at": 1e-6, "signal": "v(out)", "value": 1.5 },
+            { "at": 2e-6, "signal": "v(out)", "value": 1.5 }
+        ],
+        "truncated": false
+    })
+}
+
+fn assert_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wq"))
+        .arg("assert")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("wq runs")
+}
+
+/// Runs a check from `dir` that must complete with `status`. The report is
+/// one line on stdout, the same on a second run, and says `pass` for 0.
+fn verdict(dir: &Path, args: &[&str], status: i32) -> Value {
+    let output = assert_in(dir, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{args:?}: {stderr}");
+    assert!(output.stderr.is_empty(), "{args:?}: {stderr}");
+    assert_eq!(
+        assert_in(dir, args).stdout,
+        output.stdout,
+        "{args:?}: not repeatable"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert_eq!(stdout.find('\n'), Some(stdout.len() - 1), "{stdout}");
+    let document: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(document["pass"], status == PASSED, "{stdout}");
+    document
+}
+
+/// Runs a check from `dir` that must not complete, and returns its message.
+fn err(dir: &Path, args: &[&str], status: i32, code: &str) -> String {
+    let output = assert_in(dir, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(status), "{args:?}: {stderr}");
+    assert!(output.stdout.is_empty(), "{args:?}");
+    assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    let diagnostic: Value = serde_json::from_str(&stderr).expect("a diagnostic");
+    assert_eq!(diagnostic["error"]["code"], code, "{args:?}: {stderr}");
+    diagnostic["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .to_owned()
+}
+
+#[test]
+fn a_passing_manifest_exits_zero_with_exact_counts() {
+    let dir = Dir::new();
+    dir.write("corners/a.vcd", VCD);
+    dir.write("corners/b.vcd", VCD);
+    dir.write(
+        "digital.json",
+        json!({
+            "targets": [
+                { "source": "directory", "path": "corners" },
+                { "source": "files", "paths": ["corners/a.vcd"] }
+            ],
+            "assertions": [
+                released(),
+                known(),
+                { "id": "bus_value", "kind": "equals", "signal": "top.bus[3:0]", "expected": "1010", "times": [15, 20, 24] }
+            ]
+        })
+        .to_string(),
+    );
+    let empty = json!({
+        "pass": true, "failed": 0, "errored": 0, "total_records": 0, "truncated": false, "records": []
+    });
+    let mut expected = empty.clone();
+    expected["total_traces"] = json!(2);
+    expected["total_assertions"] = json!(6);
+    expected["passed"] = json!(6);
+    assert_eq!(verdict(&dir.0, &["digital.json"], PASSED), expected);
+
+    dir.write("ramp.raw", tran(&RAMP));
+    dir.write(
+        "analog.json",
+        json!({
+            "targets": files(&["ramp.raw"]),
+            "assertions": [
+                { "id": "one_rise", "kind": "crossings", "signal": "v(out)", "threshold": 0.5, "max_count": 1 },
+                { "id": "settles", "kind": "settling", "signal": "v(out)", "target": 1.0, "tolerance": 0.02, "max_settle_time": 6e-6 },
+                { "id": "in_range", "kind": "bounds", "signal": "v(out)", "min": 0.0, "max": 1.0 },
+                { "id": "low", "kind": "rms", "signal": "v(out)", "max": 0.9 }
+            ]
+        })
+        .to_string(),
+    );
+    let mut expected = empty;
+    expected["total_traces"] = json!(1);
+    expected["total_assertions"] = json!(4);
+    expected["passed"] = json!(4);
+    assert_eq!(
+        verdict(&dir.0, &["analog.json", "--limit", "1"], PASSED),
+        expected
+    );
+}
+
+#[test]
+fn a_failed_check_exits_three_with_its_counterexample_window() {
+    let dir = Dir::new();
+    dir.write("step.raw", tran(&STEP));
+    dir.write(
+        "m.json",
+        json!({ "targets": files(&["step.raw"]), "assertions": [bound(1.0)] }).to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    assert_eq!(
+        report,
+        json!({
+            "pass": false, "total_traces": 1, "total_assertions": 1, "passed": 0,
+            "failed": 1, "errored": 0, "total_records": 1, "truncated": false,
+            "records": [above_max()]
+        })
+    );
+}
+
+#[test]
+fn digital_failures_name_the_tick_the_value_and_the_window() {
+    let dir = Dir::new();
+    dir.write("corners/a.vcd", VCD);
+    dir.write("corners/b.vcd", VCD);
+    dir.write(
+        "m.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "corners" }],
+            "assertions": [
+                { "id": "bus_known", "kind": "no_x_z", "signal": "top.bus[3:0]", "start": 0, "end": 10 },
+                known(),
+                { "id": "wrong", "kind": "equals", "signal": "top.bus[3:0]", "expected": "0101", "times": [15] }
+            ]
+        })
+        .to_string(),
+    );
+    let unknown = json!({
+        "status": "failed", "trace_path": "corners/a.vcd", "plot_index": null,
+        "assertion": "bus_known", "signal": "top.bus[3:0]", "reason": "unknown_state",
+        "at": 0, "expected": null, "actual": "xxxx",
+        "window": { "start": 0, "end": 10 },
+        "samples": [{ "at": 0, "signal": "top.bus[3:0]", "value": "xxxx" }],
+        "truncated": false
+    });
+    let mismatch = json!({
+        "status": "failed", "trace_path": "corners/a.vcd", "plot_index": null,
+        "assertion": "wrong", "signal": "top.bus[3:0]", "reason": "value_mismatch",
+        "at": 15, "expected": "0101", "actual": "1010",
+        "window": { "start": 15, "end": 15 },
+        "samples": [{ "at": 15, "signal": "top.bus[3:0]", "value": "1010" }],
+        "truncated": false
+    });
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    assert_eq!(
+        (
+            report["total_traces"].clone(),
+            report["passed"].clone(),
+            report["failed"].clone()
+        ),
+        (json!(2), json!(2), json!(4))
+    );
+    for (record, trace) in report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["a", "a", "b", "b"])
+    {
+        let expected = match record["assertion"].as_str().unwrap() {
+            "bus_known" => &unknown,
+            _ => &mismatch,
+        };
+        let mut expected = expected.clone();
+        expected["trace_path"] = json!(format!("corners/{trace}.vcd"));
+        assert_eq!(record, &expected);
+    }
+}
+
+#[test]
+fn a_check_on_a_missing_signal_cannot_be_evaluated() {
+    let dir = Dir::new();
+    dir.write("step.raw", tran(&STEP));
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["step.raw"]),
+            "assertions": [
+                { "id": "nope", "kind": "bounds", "signal": "v(nope)", "max": 1.0 },
+                { "id": "digital_on_raw", "kind": "no_x_z", "signal": "top.clk" }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["total_assertions"].clone(),
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone(),
+            report["total_records"].clone(),
+            report["truncated"].clone(),
+        ),
+        (
+            json!(2),
+            json!(0),
+            json!(0),
+            json!(2),
+            json!(2),
+            json!(false)
+        )
+    );
+    assert_eq!(
+        report["records"][0],
+        json!({
+            "status": "errored", "trace_path": "step.raw", "plot_index": 0,
+            "assertion": "nope", "signal": "v(nope)", "reason": "unknown_signal",
+            "message": "no variable named `v(nope)` in plot 0 of `step.raw`"
+        })
+    );
+    let second = &report["records"][1];
+    assert_eq!(
+        (
+            second["status"].clone(),
+            second["assertion"].clone(),
+            second["reason"].clone()
+        ),
+        (
+            json!("errored"),
+            json!("digital_on_raw"),
+            json!("unsupported")
+        )
+    );
+}
+
+#[test]
+fn a_run_with_a_failure_and_an_error_is_one_that_could_not_be_checked() {
+    let dir = Dir::new();
+    dir.write("step.raw", tran(&STEP));
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["step.raw"]),
+            "assertions": [bound(1.0), { "id": "nope", "kind": "bounds", "signal": "v(nope)", "max": 1.0 }]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone(),
+            report["total_records"].clone(),
+        ),
+        (json!(0), json!(1), json!(1), json!(2))
+    );
+    assert_eq!(report["records"][0]["status"], "failed");
+    assert_eq!(report["records"][1]["status"], "errored");
+    // The error wins whatever order the report lists them in.
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["step.raw"]),
+            "assertions": [{ "id": "nope", "kind": "bounds", "signal": "v(nope)", "max": 1.0 }, bound(1.0)]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(report["records"][0]["status"], "errored");
+    assert_eq!(report["records"][1]["status"], "failed");
+}
+
+#[test]
+fn an_unreadable_trace_is_an_error_for_every_check() {
+    let dir = Dir::new();
+    dir.write("a.vcd", VCD);
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["a.vcd", "missing.vcd", "a.vcd"]),
+            "assertions": [released(), known()]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["total_traces"].clone(),
+            report["total_assertions"].clone(),
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone(),
+            report["total_records"].clone(),
+        ),
+        (json!(2), json!(4), json!(2), json!(0), json!(2), json!(1))
+    );
+    let fault = &report["records"][0];
+    assert_eq!(
+        (
+            fault["status"].clone(),
+            fault["trace_path"].clone(),
+            fault["plot_index"].clone(),
+            fault["assertion"].clone(),
+            fault["reason"].clone(),
+        ),
+        (
+            json!("errored"),
+            json!("missing.vcd"),
+            Value::Null,
+            Value::Null,
+            json!("cannot_read")
+        )
+    );
+    assert!(
+        fault["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot read `missing.vcd`: "),
+        "{fault}"
+    );
+}
+
+#[test]
+fn targets_that_name_no_trace_cannot_pass() {
+    let dir = Dir::new();
+    dir.write("empty/notes.txt", "no trace here");
+    dir.write(
+        "m.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "empty" }],
+            "assertions": [released()]
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        verdict(&dir.0, &["m.json"], UNCHECKED),
+        json!({
+            "pass": false, "total_traces": 0, "total_assertions": 0, "passed": 0,
+            "failed": 0, "errored": 0, "total_records": 1, "truncated": false,
+            "records": [{
+                "status": "errored", "trace_path": null, "plot_index": null,
+                "assertion": null, "signal": null, "reason": "no_traces",
+                "message": "the targets name no trace: list trace files, or a directory that holds `.vcd`, `.fst` or `.raw` files directly inside it"
+            }]
+        })
+    );
+}
+
+#[test]
+fn an_unsweepable_directory_is_an_error_even_beside_passing_traces() {
+    let dir = Dir::new();
+    dir.write("corners/a.vcd", VCD);
+    dir.write("corners/b.vcd", VCD);
+    dir.write(
+        "passing.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "corners" }, { "source": "directory", "path": "z_missing" }],
+            "assertions": [released(), known()]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["passing.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["total_traces"].clone(),
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone(),
+            report["total_records"].clone(),
+        ),
+        (json!(2), json!(4), json!(0), json!(0), json!(1))
+    );
+    let fault = &report["records"][0];
+    assert_eq!(
+        (
+            fault["trace_path"].clone(),
+            fault["assertion"].clone(),
+            fault["reason"].clone(),
+        ),
+        (json!("z_missing"), Value::Null, json!("cannot_read"))
+    );
+    assert!(
+        fault["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot read directory `z_missing`: "),
+        "{fault}"
+    );
+
+    // Failures that fill the record limit hide the error from the retained
+    // records, and the status still says the run could not be checked.
+    dir.write(
+        "failing.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "corners" }, { "source": "directory", "path": "z_missing" }],
+            "assertions": [
+                { "id": "wrong", "kind": "equals", "signal": "top.bus[3:0]", "expected": "0101", "times": [15] },
+                { "id": "still_wrong", "kind": "equals", "signal": "top.rst_n", "expected": "0", "times": [16] }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["failing.json", "--limit", "4"], UNCHECKED);
+    assert_eq!(
+        (
+            report["failed"].clone(),
+            report["errored"].clone(),
+            report["total_records"].clone(),
+            report["truncated"].clone(),
+        ),
+        (json!(4), json!(0), json!(5), json!(true))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records.len(), 4);
+    assert!(
+        records.iter().all(|record| record["status"] == "failed"),
+        "{records:?}"
+    );
+    let full = verdict(&dir.0, &["failing.json"], UNCHECKED);
+    assert_eq!(full["records"][4]["trace_path"], "z_missing");
+    assert_eq!(full["records"][4]["reason"], "cannot_read");
+}
+
+#[test]
+fn a_manifest_that_cannot_be_used_is_a_diagnostic() {
+    let dir = Dir::new();
+    dir.write("step.raw", tran(&STEP));
+    dir.write("empty.json", "");
+    for (text, message) in [
+        ("", "EOF while parsing a value at line 1 column 0"),
+        ("{", "EOF while parsing an object at line 1 column 1"),
+        ("not json", "expected ident at line 1 column 2"),
+        (
+            "{}",
+            "missing field `targets` at line 1 column 2",
+        ),
+        (
+            r#"{"targets": [], "assertions": []}"#,
+            "a manifest names at least one target",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["step.raw"]}], "assertions": []}"#,
+            "a manifest holds at least one assertion",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": []}], "assertions": [{"id": "a", "kind": "no_x_z", "signal": "top.clk"}]}"#,
+            "a files target lists at least one path",
+        ),
+        (
+            r#"{"nope": 1}"#,
+            "unknown field `nope`, expected one of `targets`, `assertions`, `max_events`, \
+             `max_counterexamples`, `max_records` at line 1 column 7",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["step.raw"]}], "assertions": [{"id": "a", "kind": "equals", "signal": "top.clk", "expected": "2", "times": [1]}]}"#,
+            "assertion `a`: `expected` \"2\" is not a four-state literal of `0`, `1`, `x` and `z` digits",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["step.raw"]}], "assertions": [{"id": "a", "kind": "bounds", "signal": "v(out)", "max": 1.0}], "max_records": 0}"#,
+            "max_records is at least 1",
+        ),
+    ] {
+        dir.write("bad.json", text);
+        assert_eq!(
+            err(&dir.0, &["bad.json"], INVALID, "invalid_manifest"),
+            format!("`bad.json`: invalid manifest: {message}"),
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        err(&dir.0, &["nowhere.json"], INVALID, "cannot_read_file"),
+        "`nowhere.json`: cannot read file: No such file or directory (os error 2)"
+    );
+    assert!(err(&dir.0, &["corners"], INVALID, "cannot_read_file")
+        .starts_with("`corners`: cannot read file: "));
+    #[cfg(unix)]
+    {
+        let raw = dir.0.join("raw.json");
+        std::fs::write(&raw, [0xff, 0xfe, b'{']).unwrap();
+        let message = err(
+            &dir.0,
+            &[raw.to_str().unwrap()],
+            INVALID,
+            "cannot_read_file",
+        );
+        assert!(
+            message.starts_with(&format!("`{}`: cannot read file: ", raw.display())),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn relative_paths_resolve_from_the_manifest_not_the_working_directory() {
+    let dir = Dir::new();
+    dir.write("regress/corners/tt.raw", tran(&STEP));
+    dir.write("regress/corners/ff.raw", tran(&RAMP));
+    dir.write("regress/golden.raw", tran(&RAMP));
+    let mut manifest = json!({
+        "targets": [
+            { "source": "directory", "path": "corners" },
+            { "source": "files", "paths": ["corners/tt.raw"] }
+        ],
+        "assertions": [
+            { "id": "golden", "kind": "diff", "reference": "golden.raw", "signals": ["v(out)"], "abs_tol": 1e-3 },
+            { "id": "nope", "kind": "bounds", "signal": "v(nope)", "max": 1.0 }
+        ]
+    });
+    dir.write("regress/m.json", manifest.to_string());
+    let absolute = dir.path("regress/m.json");
+
+    // From the manifest's directory: the paths spell as the manifest does.
+    let inside = verdict(Path::new(&dir.path("regress")), &["m.json"], UNCHECKED);
+    assert_eq!(inside["records"][0]["trace_path"], "corners/ff.raw");
+    assert_eq!(
+        inside["records"][0]["message"],
+        "no variable named `v(nope)` in plot 0 of `corners/ff.raw`"
+    );
+
+    // From its parent: resolved against the manifest's directory, which is
+    // not the working directory.
+    let parent = verdict(&dir.0, &["regress/m.json"], UNCHECKED);
+    assert_eq!(parent["records"][0]["trace_path"], "regress/corners/ff.raw");
+    assert_eq!(
+        parent["records"][0]["message"],
+        "no variable named `v(nope)` in plot 0 of `regress/corners/ff.raw`"
+    );
+
+    // From anywhere else, by absolute path: the same report every time.
+    let elsewhere = verdict(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[&absolute],
+        UNCHECKED,
+    );
+    assert_eq!(
+        elsewhere,
+        verdict(&std::env::temp_dir(), &[&absolute], UNCHECKED)
+    );
+    for report in [&inside, &parent, &elsewhere] {
+        for key in [
+            "pass",
+            "total_traces",
+            "total_assertions",
+            "passed",
+            "failed",
+            "errored",
+            "total_records",
+            "truncated",
+        ] {
+            assert_eq!(report[key], elsewhere[key], "{key}");
+        }
+        let records = report["records"].as_array().unwrap();
+        let named: Vec<(&str, &str, &str)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["trace_path"]
+                        .as_str()
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap(),
+                    record["assertion"].as_str().unwrap(),
+                    record["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("ff.raw", "nope", "errored"),
+                ("tt.raw", "golden", "failed"),
+                ("tt.raw", "nope", "errored")
+            ]
+        );
+    }
+    assert_eq!(
+        (
+            elsewhere["total_traces"].clone(),
+            elsewhere["passed"].clone(),
+            elsewhere["failed"].clone(),
+            elsewhere["errored"].clone(),
+            elsewhere["total_records"].clone(),
+        ),
+        (json!(2), json!(1), json!(1), json!(2), json!(3))
+    );
+    assert_eq!(
+        elsewhere["records"][0]["trace_path"],
+        dir.path("regress/corners/ff.raw")
+    );
+    assert_eq!(
+        elsewhere["records"][1]["trace_path"],
+        dir.path("regress/corners/tt.raw")
+    );
+    assert_eq!(elsewhere["records"][1]["reason"], "reference_mismatch");
+
+    // The reference was found through the manifest: with the check that
+    // cannot run gone, the run is a failure and not an error.
+    let mut assertions = manifest["assertions"].as_array().unwrap().clone();
+    assertions.pop();
+    manifest["assertions"] = Value::Array(assertions);
+    dir.write("regress/m.json", manifest.to_string());
+    let clean = verdict(&dir.0, &["regress/m.json"], FAILED);
+    assert_eq!(
+        (
+            clean["passed"].clone(),
+            clean["failed"].clone(),
+            clean["errored"].clone()
+        ),
+        (json!(1), json!(1), json!(0))
+    );
+}
+
+#[test]
+fn limit_and_max_events_bound_the_report_and_keep_the_counts() {
+    let dir = Dir::new();
+    dir.write("ramp.raw", tran(&RAMP));
+    let quiet = json!({ "id": "quiet", "kind": "rms", "signal": "v(out)", "max": 0.5 });
+    dir.write(
+        "stats.json",
+        json!({ "targets": files(&["ramp.raw"]), "assertions": [quiet, bound(0.5)] }).to_string(),
+    );
+    let window = |report: &Value, samples: usize, truncated: bool| {
+        let record = &report["records"][0];
+        assert_eq!(record["reason"], "above_max");
+        assert_eq!(record["at"], Value::Null);
+        assert_eq!(record["expected"], json!(0.5));
+        assert_eq!(record["window"], json!({ "start": 0.0, "end": 9e-6 }));
+        // The integral of RAMP squared is 0.91 V²·µs over the rise and 5 V²·µs at 1 V.
+        close(&record["actual"], (5.91_f64 / 9.0).sqrt());
+        assert_eq!(
+            record["samples"].as_array().unwrap().len(),
+            samples,
+            "{record}"
+        );
+        assert_eq!(record["truncated"], truncated, "{record}");
+        assert_eq!(
+            report["truncated"], false,
+            "a cut window is not a cut record list"
+        );
+    };
+    window(&verdict(&dir.0, &["stats.json"], FAILED), 10, false);
+    window(
+        &verdict(&dir.0, &["stats.json", "--max-events", "3"], FAILED),
+        3,
+        true,
+    );
+    window(
+        &verdict(&dir.0, &["stats.json", "--max-events", "10"], FAILED),
+        10,
+        false,
+    );
+    window(
+        &verdict(&dir.0, &["stats.json", "--max-events", "16"], FAILED),
+        10,
+        false,
+    );
+
+    dir.write(
+        "quiet.json",
+        json!({
+            "targets": files(&["ramp.raw"]),
+            "assertions": [quiet],
+            "max_events": 2,
+            "max_records": 1
+        })
+        .to_string(),
+    );
+    window(&verdict(&dir.0, &["quiet.json"], FAILED), 2, true);
+    window(
+        &verdict(&dir.0, &["quiet.json", "--max-events", "7"], FAILED),
+        7,
+        true,
+    );
+
+    dir.write("corners/a.vcd", VCD);
+    dir.write("corners/b.vcd", VCD);
+    let wrong = json!([
+        { "id": "wrong", "kind": "equals", "signal": "top.bus[3:0]", "expected": "0101", "times": [15] },
+        { "id": "unknown", "kind": "no_x_z", "signal": "top.bus[3:0]", "start": 0, "end": 10 }
+    ]);
+    dir.write(
+        "records.json",
+        json!({ "targets": [{ "source": "directory", "path": "corners" }], "assertions": wrong })
+            .to_string(),
+    );
+    for (args, kept, truncated) in [
+        (vec!["records.json"], 4, false),
+        (vec!["records.json", "--limit", "1"], 1, true),
+        (vec!["records.json", "--limit", "3"], 3, true),
+        (vec!["records.json", "--limit", "4"], 4, false),
+        (vec!["records.json", "--limit", "5000"], 4, false),
+    ] {
+        let report = verdict(&dir.0, &args, FAILED);
+        assert_eq!(
+            report["records"].as_array().unwrap().len(),
+            kept,
+            "{args:?}"
+        );
+        assert_eq!(report["truncated"], truncated, "{args:?}");
+        assert_eq!(report["total_records"], 4, "{args:?}");
+        assert_eq!(report["failed"], 4, "{args:?}");
+        assert_eq!(report["passed"], 0, "{args:?}");
+    }
+    dir.write(
+        "records.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "corners" }],
+            "assertions": wrong,
+            "max_records": 2
+        })
+        .to_string(),
+    );
+    for (extra, kept, truncated) in [
+        (vec!["--limit", "1"], 1, true),
+        (vec!["--limit", "3"], 3, true),
+        (vec![], 2, true),
+    ] {
+        let args: Vec<&str> = ["records.json"]
+            .iter()
+            .chain(extra.iter())
+            .copied()
+            .collect();
+        let report = verdict(&dir.0, &args, FAILED);
+        assert_eq!(
+            report["records"].as_array().unwrap().len(),
+            kept,
+            "{args:?}"
+        );
+        assert_eq!(report["truncated"], truncated, "{args:?}");
+        assert_eq!(report["total_records"], 4, "{args:?}");
+    }
+
+    // Without a limit of its own, a report keeps 1000 records and counts the rest.
+    let paths: Vec<String> = (0..1005)
+        .map(|index| format!("missing{index}.raw"))
+        .collect();
+    dir.write(
+        "many.json",
+        json!({ "targets": [{ "source": "files", "paths": paths }], "assertions": [released()] })
+            .to_string(),
+    );
+    let report = verdict(&dir.0, &["many.json"], UNCHECKED);
+    assert_eq!(report["records"].as_array().unwrap().len(), 1000);
+    assert_eq!(
+        (report["total_records"].clone(), report["truncated"].clone()),
+        (json!(1005), json!(true))
+    );
+    assert_eq!(
+        (report["total_traces"].clone(), report["errored"].clone()),
+        (json!(1005), json!(1005))
+    );
+    let cut = verdict(&dir.0, &["many.json", "--limit", "5"], UNCHECKED);
+    assert_eq!(cut["records"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        (cut["total_records"].clone(), cut["truncated"].clone()),
+        (json!(1005), json!(true))
+    );
+}
+
+#[test]
+fn options_that_do_not_apply_are_refused() {
+    let dir = Dir::new();
+    dir.write("step.raw", tran(&STEP));
+    let m = "m.json";
+    dir.write(
+        m,
+        json!({ "targets": files(&["step.raw"]), "assertions": [bound(2.0)] }).to_string(),
+    );
+    for flag in [
+        "format", "plot", "scope", "filter", "signals", "signal", "start", "end", "edge",
+    ] {
+        assert_eq!(
+            err(
+                &dir.0,
+                &[m, &format!("--{flag}"), "x"],
+                INVALID,
+                "invalid_arguments"
+            ),
+            format!("`assert` takes no `--{flag}`"),
+            "{flag}"
+        );
+    }
+    for flag in ["format", "plot"] {
+        assert_eq!(
+            err(
+                &dir.0,
+                &[m, &format!("--{flag}=auto")],
+                INVALID,
+                "invalid_arguments"
+            ),
+            format!("`assert` takes no `--{flag}`"),
+            "{flag}"
+        );
+    }
+    for (flag, value) in [
+        ("limit", "0"),
+        ("max-events", "0"),
+        ("limit", "-1"),
+        ("limit", "x"),
+        ("max-events", "1.5"),
+    ] {
+        assert_eq!(
+            err(
+                &dir.0,
+                &[m, &format!("--{flag}={value}")],
+                INVALID,
+                "invalid_arguments"
+            ),
+            format!("`--{flag}` expects a whole number of at least 1, got `{value}`"),
+            "{flag} {value}"
+        );
+    }
+    for flag in ["limit", "max-events"] {
+        assert_eq!(
+            err(
+                &dir.0,
+                &[m, &format!("--{flag}")],
+                INVALID,
+                "invalid_arguments"
+            ),
+            format!("`--{flag}` needs a value")
+        );
+    }
+    assert_eq!(
+        err(&dir.0, &[m, "--nope", "1"], INVALID, "invalid_arguments"),
+        "unrecognized option `--nope`"
+    );
+    // Both spellings and positions are accepted.
+    for args in [
+        vec![m, "--limit=2", "--max-events=2"],
+        vec!["--limit", "2", m, "--max-events", "2"],
+    ] {
+        verdict(&dir.0, &args, PASSED);
+    }
+}
+
+#[test]
+fn the_command_line_names_one_manifest() {
+    let dir = Dir::new();
+    assert_eq!(
+        err(&dir.0, &[], INVALID, "invalid_arguments"),
+        "`assert` needs a file"
+    );
+    assert_eq!(
+        err(&dir.0, &["a.json", "b.json"], INVALID, "invalid_arguments"),
+        "unexpected argument `b.json`"
+    );
+    assert_eq!(
+        err(&dir.0, &["--helpx"], INVALID, "invalid_arguments"),
+        "unrecognized option `--helpx`"
+    );
+}
+
+#[test]
+fn help_documents_the_verb_and_its_exit_statuses() {
+    for args in [vec!["--help"], vec!["-h"], vec!["assert", "--help"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_wq"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let help = String::from_utf8(output.stdout).unwrap();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "wq assert <manifest> [--limit <n>] [--max-events <n>]",
+            "`assert` runs an assertion manifest",
+            "taken from the manifest's own directory",
+            "for `assert`: and every check passed",
+            "1 it could not be (for `assert`: a check could not be evaluated, a trace could not be read or the targets name no trace, even when another check failed; the report is on stdout)",
+            "3 `diff` found differences or `assert` has a failed check, printed on stdout",
+            "`--format` and `--plot` do not apply",
+        ] {
+            assert!(flat.contains(text), "missing {text:?} in:\n{help}");
+        }
+    }
+}
+
+#[test]
+fn the_readme_example_is_reproducible() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let lines: Vec<&str> = readme.lines().collect();
+    let command = lines
+        .iter()
+        .position(|line| line == &"    wq assert tests/fixtures/assert.json")
+        .expect("the README runs the fixture");
+
+    // The manifest the README shows is the fixture.
+    let shown: Vec<String> = readme
+        .lines()
+        .skip_while(|line| *line != "    {")
+        .take_while(|line| *line != "    }")
+        .map(|line| line.strip_prefix("    ").expect("indented").to_owned())
+        .collect();
+    let fixture = std::fs::read_to_string(root.join("tests/fixtures/assert.json")).unwrap();
+    assert_eq!(format!("{}\n}}", shown.join("\n")), fixture.trim_end());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_wq"))
+        .args(["assert", "tests/fixtures/assert.json"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n", lines[command + 1].strip_prefix("    ").unwrap())
+    );
+}
