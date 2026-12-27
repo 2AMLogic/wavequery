@@ -165,6 +165,12 @@ impl fmt::Display for BitRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SignalId(usize);
 
+impl SignalId {
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 #[derive(Debug)]
 pub struct Declaration {
     pub scope: Option<usize>,

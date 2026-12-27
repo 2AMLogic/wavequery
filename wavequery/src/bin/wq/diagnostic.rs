@@ -10,10 +10,12 @@ pub enum Code {
     InvalidArguments,
     /// The file could not be opened or read.
     CannotReadFile,
-    /// Neither format starts the way the file does.
+    /// No format starts the way the file does.
     UndetectableFormat,
     /// The VCD reader rejected the file.
     InvalidVcd,
+    /// The FST reader rejected the file.
+    InvalidFst,
     /// The rawfile reader rejected the file.
     InvalidRaw,
     /// The result could not be written.
@@ -49,6 +51,7 @@ impl Code {
             Self::CannotReadFile => "cannot_read_file",
             Self::UndetectableFormat => "undetectable_format",
             Self::InvalidVcd => "invalid_vcd",
+            Self::InvalidFst => "invalid_fst",
             Self::InvalidRaw => "invalid_raw",
             Self::CannotWriteOutput => "cannot_write_output",
             Self::UnknownPlot => "unknown_plot",
@@ -84,6 +87,7 @@ impl Code {
             | Self::CannotReadFile
             | Self::UndetectableFormat
             | Self::InvalidVcd
+            | Self::InvalidFst
             | Self::InvalidRaw
             | Self::CannotWriteOutput => 2,
         }

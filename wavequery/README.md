@@ -13,10 +13,20 @@ accident. `wq --help` prints the synopsis.
 
 ### Formats, plots and coordinates
 
-- `wq` reads IEEE 1364 VCD files and SPICE rawfiles (`.raw`), with an ASCII or
-  a binary payload, real or complex.
+- `wq` reads IEEE 1364 VCD files, FST files and SPICE rawfiles (`.raw`), the
+  last with an ASCII or a binary payload, real or complex.
 - The format is detected from the file, not its name: a rawfile opens with
-  `Title:`, a VCD with `$`. `--format vcd` or `--format raw` forces a reader.
+  `Title:`, a VCD with `$`, an FST file with its header block.
+  `--format vcd`, `--format fst` or `--format raw` forces a reader.
+- An FST file gives the same answers as the VCD it was converted from, with
+  `"format":"fst"`. Every verb that reads a VCD reads it. What it holds is
+  what the trace holds: a value change inside a `$dumpoff` region stays, a
+  signal nothing was written to is `x` from the start rather than without a
+  value, and a real signal is 64 bits wide. Not read, each an `invalid_fst`
+  diagnostic that names the construct: FastLZ, bzip2 and zstd blocks,
+  SystemVerilog and VHDL variable and scope types, variable-length strings,
+  and a declared length or count larger than its bytes can carry (no block
+  may expand past 1 GiB).
 - A rawfile holds one or more plots. `--plot <n>` selects one by index and
   `--plot <name>` by a name that only one plot has, for example
   `--plot "Transient Analysis"`. A name that several plots share is an
@@ -402,11 +412,11 @@ exits nonzero:
 | ---- | ---- | ---- |
 | 2 | `invalid_arguments` | the command line is not a valid request |
 | 2 | `cannot_read_file` | the file cannot be opened or read |
-| 2 | `undetectable_format` | the file does not open like either format |
-| 2 | `invalid_vcd`, `invalid_raw` | the reader rejects the file |
+| 2 | `undetectable_format` | the file does not open like any of the three formats |
+| 2 | `invalid_vcd`, `invalid_fst`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, or `diff` has no range to compare |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |

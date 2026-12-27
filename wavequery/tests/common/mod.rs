@@ -1,7 +1,9 @@
-//! Fixtures shared by the integration tests: the synthetic VCD corpus and
-//! builders for scratch waveform files.
+//! Fixtures shared by the integration tests: the synthetic VCD corpus,
+//! builders for scratch waveform files and a minimal FST writer.
 
 #![allow(dead_code)]
+
+pub mod fst_writer;
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -133,4 +135,193 @@ pub fn raw_file(
         }
         out.into_bytes()
     }
+}
+
+/// The VCD documents the FST differential test converts and compares: the
+/// constructs of the reader's own corpus, by name.
+pub fn vcd_corpus() -> Vec<(&'static str, String)> {
+    vec![
+        ("counter", counter_trace(4)),
+        ("counter_one_cycle", counter_trace(1)),
+        (
+            "no_header",
+            "$var wire 1 ! a $end $enddefinitions $end 0! #6 1!".to_owned(),
+        ),
+        (
+            "reopened_scopes",
+            "$scope module tb $end
+             $scope module dut $end $var wire 1 ! a $end $upscope $end
+             $upscope $end
+             $scope module other $end
+             $scope module dut $end $var wire 1 ? c $end $upscope $end
+             $upscope $end
+             $scope module tb $end
+             $scope module dut $end $var wire 1 % b $end $upscope $end
+             $upscope $end
+             $enddefinitions $end
+             0! 1? 1%"
+                .to_owned(),
+        ),
+        (
+            "paths",
+            "$scope module a $end $scope module b.c $end $var wire 8 # bus [7:0] $end \
+             $var wire 1 ! bit [3] $end $upscope $end $var real 64 $ \\x[1].y $end \
+             $upscope $end $var wire 1 ? root $end $enddefinitions $end \
+             b01010101 # 1! r2.5 $ 0?"
+                .to_owned(),
+        ),
+        (
+            "dotted_names",
+            "$scope module top $end $var wire 1 ! sub.clk $end $scope module sub $end \
+             $var wire 1 c clk $end $var wire 8 d bus[7:0] $end \
+             $var integer 32 e ram[2] [31:0] $end $upscope $end $upscope $end \
+             $enddefinitions $end 0! 1c b1010 d b0 e"
+                .to_owned(),
+        ),
+        (
+            "vector_extension",
+            "$var wire 9 ! bus[8:0] $end $enddefinitions $end\n\
+             #1 b0 ! #2 bx ! #3 bZ ! #4 b10 ! #4 bX01 ! #5 bz1010 !"
+                .to_owned(),
+        ),
+        (
+            "all_var_types",
+            "$timescale 100 ns $end
+             $var event 1 a e $end $var integer 32 b i [31:0] $end $var parameter 8 c p $end \
+             $var real 64 d r $end $var reg 4 f reg $end $var supply0 1 g s0 $end \
+             $var supply1 1 h s1 $end $var time 64 t t $end $var tri 1 j tri $end \
+             $var triand 1 k ta $end $var trior 1 l to $end $var trireg 1 m tr $end \
+             $var tri0 1 n t0 $end $var tri1 1 o t1 $end $var wand 1 p wand $end \
+             $var wire 2 q w $end $var wor 1 s wor $end $var realtime 64 u rt $end \
+             $var logic 3 v logic $end $enddefinitions $end
+             #0 1a b0 b r1.5 d b0000 f 0g 1h b0 t 1j 0k 1l 0m 1n 0o 0p b00 q 0s r2.25 u b01z v
+             #7 xj b01 q b0001 f r-0.5 u bz01 v r3 d"
+                .to_owned(),
+        ),
+        (
+            "scope_kinds",
+            "$comment ignored $end
+             $scope function f $end $scope begin b $end $scope fork p $end
+             $var integer 32 !c ram[2] [31:0] $end
+             $var parameter 8 !b value[-4:3] $end
+             $var event 1 !! \\pulse[7].a $end
+             $upscope $end $upscope $end $upscope $end $enddefinitions $end
+             $dumpvars b1 !c b01 !b X!! $end
+             #1 0!! b1010 !b b1 !c"
+                .to_owned(),
+        ),
+        (
+            "same_tick_writes",
+            "$scope module m $end $var wire 1 ! a $end $var wire 1 ? b $end $upscope $end \
+             $enddefinitions $end 0! #5 1? 1! 0! #5 1! #6 1?"
+                .to_owned(),
+        ),
+        (
+            "reals",
+            "$var real 64 $ v $end $enddefinitions $end r0 $ #1 r0.9 $ #2 r1.2 $ #3 r1.2 $ \
+             #4 r-1e-3 $ #5 r1e10 $ #6 rnan $ #7 rinf $ #8 r-inf $ #9 r0.1 $"
+                .to_owned(),
+        ),
+        (
+            "large_ticks",
+            "$var wire 1 ! q $end $enddefinitions $end #9007199254740992 0! \
+             #9007199254740993 1! #18446744073709551615 0!"
+                .to_owned(),
+        ),
+        (
+            "timescales",
+            "$timescale 1 s $end $var wire 1 ! a $end $enddefinitions $end #3 1!".to_owned(),
+        ),
+        (
+            "timescale_100fs",
+            "$timescale 100fs $end $var wire 1 ! a $end $enddefinitions $end #3 1!".to_owned(),
+        ),
+        (
+            "wide",
+            format!(
+                "$var wire {} ! wide $end $enddefinitions $end bZ1 ! #1 b1 !",
+                1 << 16
+            ),
+        ),
+        (
+            "changes_before_first_time",
+            "$var wire 1 ! a $end $enddefinitions $end $dumpvars 1! $end #4 0! $dumpvars x! $end"
+                .to_owned(),
+        ),
+        (
+            "late_values",
+            "$scope module m $end $var wire 1 ! busy $end $var wire 1 ? late $end \
+             $upscope $end $enddefinitions $end 0! 0?\n#5 1!\n#5 1?\n"
+                .to_owned(),
+        ),
+        ("many_changes", {
+            let mut text = String::from(
+                "$var reg 32 ! cnt [31:0] $end $var wire 1 \" clk $end $var real 64 # v $end \
+                     $enddefinitions $end #0 $dumpvars b0 ! 0\" r0.0 # $end",
+            );
+            for i in 1..3000u32 {
+                text.push_str(&format!(
+                    "\n#{i} b{:032b} ! {}\" r{} #",
+                    i.wrapping_mul(7919),
+                    if i % 2 == 0 { "0" } else { "1" },
+                    f64::from(i) * 0.5
+                ));
+            }
+            text
+        }),
+    ]
+}
+
+/// The VCD with one directive and one change a line: `vcd2fst` reads only
+/// the last change of a line and drops declarations that share one. The
+/// trace is unchanged.
+pub fn one_change_per_line(vcd: &str) -> String {
+    /// Header directives, which end at their `$end`.
+    const HEADERS: [&str; 8] = [
+        "$date",
+        "$version",
+        "$timescale",
+        "$scope",
+        "$upscope",
+        "$var",
+        "$comment",
+        "$enddefinitions",
+    ];
+    let mut out = String::new();
+    let mut tokens = vcd.split_whitespace().peekable();
+    let mut directive: Vec<&str> = Vec::new();
+    while let Some(token) = tokens.next() {
+        if !directive.is_empty() {
+            // The identifier of a `$var` may itself be spelled `$end`.
+            let is_identifier = directive[0] == "$var" && directive.len() == 3;
+            directive.push(token);
+            if token == "$end" && !is_identifier {
+                out.push_str(&directive.join(" "));
+                out.push('\n');
+                directive.clear();
+            }
+        } else if HEADERS.contains(&token) {
+            directive.push(token);
+        } else if token.starts_with(['b', 'B', 'r', 'R']) && tokens.peek().is_some() {
+            out.push_str(token);
+            out.push(' ');
+            out.push_str(tokens.next().unwrap());
+            out.push('\n');
+        } else {
+            out.push_str(token);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A VCD whose `$dumpoff` and `$dumpall` blocks carry changes: the VCD
+/// reader skips them and an FST writer keeps them.
+pub fn dump_blocks_vcd() -> String {
+    "$scope module m $end $var wire 2 ! bus $end $upscope $end $enddefinitions $end\n\
+     #0 $dumpvars b01 ! $end\n\
+     #1 $dumpall b10 ! $end\n\
+     #2 $dumpoff bX ! $end\n\
+     #3 $dumpon b11 ! $end"
+        .to_owned()
 }

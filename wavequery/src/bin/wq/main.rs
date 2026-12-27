@@ -1,5 +1,5 @@
-//! `wq`: query or compare VCD files and SPICE rawfiles, answering with one
-//! bounded JSON document.
+//! `wq`: query or compare VCD files, FST files and SPICE rawfiles, answering
+//! with one bounded JSON document.
 
 mod args;
 mod compare;

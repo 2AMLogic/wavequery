@@ -34,11 +34,12 @@
 //! ```
 //!
 //! - **Targets** are explicit files, or a directory swept non-recursively for
-//!   `*.vcd` and `*.raw` files (`extensions` narrows that). The file contents
-//!   determine the format. Each canonical path is checked once under the first
+//!   `*.vcd`, `*.fst` and `*.raw` files (`extensions` narrows that). The file
+//!   contents determine the format. Each canonical path is checked once under the first
 //!   target spelling in path-byte order. A rawfile contributes one trace per
 //!   plot.
-//! - **Digital checks** (`equals`, `no_x_z`) need a VCD trace. A VCD signal is
+//! - **Digital checks** (`equals`, `no_x_z`) need a VCD or an FST trace. A
+//!   signal of either is
 //!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
 //!   a four-state literal; a short literal is extended on the left as in VCD.
 //! - **Analog checks** (`bounds`, `overshoot`, `settling`, `crossings`,
@@ -98,6 +99,7 @@ use crate::diff::{
     self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
     VcdMismatchKind,
 };
+use crate::fst::parse_fst;
 use crate::model::{self, Declaration, Logic, Number, SignalId, Value};
 use crate::sample::{clock_edges, effective_changes};
 use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
@@ -168,7 +170,7 @@ pub enum Target {
         /// The directory, relative to the working directory.
         path: PathBuf,
         /// The file extensions to sweep, each without a dot and matched
-        /// without case. Both `vcd` and `raw` when absent.
+        /// without case. `vcd`, `fst` and `raw` when absent.
         #[serde(default)]
         extensions: Option<Vec<String>>,
     },
@@ -1070,16 +1072,25 @@ fn load(path: &Path) -> Result<Loaded, (Problem, String)> {
                 format!("`{shown}` is not a VCD: {err}"),
             )
         })
+    } else if crate::fst::is_fst(&bytes) {
+        parse_fst(&bytes).map(Loaded::Vcd).map_err(|err| {
+            (
+                Problem::InvalidTrace,
+                format!("`{shown}` is not an FST file: {err}"),
+            )
+        })
     } else {
         Err((
             Problem::UnknownFormat,
-            format!("`{shown}` opens like neither a VCD (`$`) nor a rawfile (`Title:`)"),
+            format!(
+                "`{shown}` opens like neither a VCD (`$`), an FST file nor a rawfile (`Title:`)"
+            ),
         ))
     }
 }
 
 fn sweep(dir: &Path, extensions: Option<&[String]>) -> std::io::Result<Vec<PathBuf>> {
-    let default = ["vcd", "raw"].map(str::to_owned);
+    let default = ["vcd", "fst", "raw"].map(str::to_owned);
     let wanted: Vec<String> = extensions
         .map(|list| {
             list.iter()
@@ -1299,7 +1310,7 @@ fn run(manifest: &Manifest) -> Report {
             assertion: None,
             signal: None,
             reason: Problem::NoTraces,
-            message: "the targets name no trace: list trace files, or a directory that holds `.vcd` or `.raw` files directly inside it".to_owned(),
+            message: "the targets name no trace: list trace files, or a directory that holds `.vcd`, `.fst` or `.raw` files directly inside it".to_owned(),
         }));
     }
     // A directory that could not be swept is reported where its path falls.
