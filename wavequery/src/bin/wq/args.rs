@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use wavequery::analog::{Edge, TransitionSpec};
 use wavequery::sample::Reading;
 
-pub const USAGE: &str = r#"wq: query VCD and SPICE raw waveforms as bounded JSON
+pub const USAGE: &str = r#"wq: query VCD, FST and SPICE raw waveforms as bounded JSON
 
 usage: wq [options] info <file> [--limit <n>]
        wq [options] signals <file> [--scope <prefix>] [--filter <text>] [--limit <n>]
@@ -29,11 +29,11 @@ usage: wq [options] info <file> [--limit <n>]
        wq --help
 
 options:
-  --format auto|vcd|raw   which reader to use; auto, the default, tells from the file
+  --format auto|vcd|fst|raw  which reader to use; auto, the default, tells from the file
   --plot <index|name>     plot of a SPICE rawfile, by index or by a name only
                           one plot has; the first plot by default
 
-VCD times are whole ticks in the file's timescale. The times of a rawfile are
+VCD and FST times are whole ticks in the file's timescale. The times of a rawfile are
 the scale of the selected plot. A signal is named as `wq signals` spells it,
 or as `#<n>` for the signal at index <n> of that listing. Every list stops at
 its limit, 1000 unless given, and says `"truncated":true` when more exists.
@@ -43,9 +43,10 @@ See wavequery/README.md for the JSON documents.
 `--high-fraction` (0.9) of the way from `--low` to `--high`, which are the
 values at the window ends unless given.
 
-`diff` compares two VCD files or two rawfiles; `--format` and `--plot` apply
-to both. `--time-tol` is in femtoseconds, whatever the timescales, and is for
-VCD only: a disagreement that lasts no longer is ignored. `--start` and `--end`
+`diff` compares two VCD files, two FST files or two rawfiles; `--format` and
+`--plot` apply to both. `--time-tol` is in femtoseconds, whatever the
+timescales, and is for VCD and FST only: a disagreement that lasts no longer
+is ignored. `--start` and `--end`
 are for rawfiles only. `--abs-tol` and `--rel-tol` bound real and complex
 samples; every tolerance is 0 unless given. `--signals` takes names as `diff`
 prints them, which escapes a comma in a name as `\,` (and, in a VCD name, a
@@ -316,7 +317,7 @@ fn global(options: &[RawOption]) -> Result<(Format, Option<String>, Vec<Flag<'_>
             "format" => {
                 format = Format::parse(value).ok_or_else(|| {
                     Diagnostic::usage(format!(
-                        "`--format` expects auto, vcd or raw, got `{value}`"
+                        "`--format` expects auto, vcd, fst or raw, got `{value}`"
                     ))
                 })?;
             }

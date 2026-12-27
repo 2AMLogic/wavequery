@@ -90,10 +90,13 @@ pub fn sample(signal: Signal<'_>, index: usize) -> Option<Sample<'static>> {
 }
 
 /// The format, the file and what gives its coordinates meaning: the
-/// timescale of a VCD, the selected plot and its scale of a rawfile.
+/// timescale of a VCD or an FST file, the selected plot and its scale of a
+/// rawfile.
 pub enum Context<'a> {
     Vcd {
         file: &'a str,
+        /// `vcd` or `fst`: the format of the file, which gives the trace.
+        format: &'static str,
         timescale: Option<Timescale>,
     },
     Raw {
@@ -125,8 +128,12 @@ impl Serialize for Context<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         match *self {
-            Self::Vcd { file, timescale } => {
-                map.serialize_entry("format", "vcd")?;
+            Self::Vcd {
+                file,
+                format,
+                timescale,
+            } => {
+                map.serialize_entry("format", format)?;
                 map.serialize_entry("file", file)?;
                 let timescale = timescale.map(|scale| TimescaleOut {
                     magnitude: scale.magnitude,

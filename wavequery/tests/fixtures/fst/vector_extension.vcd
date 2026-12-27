@@ -1,0 +1,14 @@
+$var wire 9 ! bus[8:0] $end
+$enddefinitions $end
+#1
+b0 !
+#2
+bx !
+#3
+bZ !
+#4
+b10 !
+#4
+bX01 !
+#5
+bz1010 !

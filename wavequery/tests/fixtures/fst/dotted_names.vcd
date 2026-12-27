@@ -1,0 +1,13 @@
+$scope module top $end
+$var wire 1 ! sub.clk $end
+$scope module sub $end
+$var wire 1 c clk $end
+$var wire 8 d bus[7:0] $end
+$var integer 32 e ram[2] [31:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+0!
+1c
+b1010 d
+b0 e

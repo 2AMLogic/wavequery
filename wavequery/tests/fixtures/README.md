@@ -43,3 +43,24 @@ changes from run to run, so regenerated files differ in those places only.
   count (the log says `Warning: Interpolated raw file data!`). `tran_interp_binary.raw`
   is such a file: 3 points declared, 62 present. It is the malformed case that
   `tests/spice_raw.rs` expects the reader to reject.
+
+## FST fixtures (`fst/`)
+
+Output of `vcd2fst` 3.3.127 (Debian package `gtkwave`), run as an external
+black-box program, for the VCD corpus the tests share
+(`wavequery/tests/common/mod.rs`, `vcd_corpus`). `<name>.vcd` is the corpus
+entry as the converter read it, one directive and one change a line;
+`<name>.fst` is its conversion. `counter_zlib.fst`, `counter_gzip.fst` and
+`counter_fastlz.fst` are the counter trace under `-Z`, `-c` and `-F`.
+
+`wavequery/tests/fst.rs` converts the corpus itself where `vcd2fst` is on
+`PATH` (or named by `VCD2FST`) and reads these files where it is not, so a
+checkout without the converter compares the same cases.
+
+### Regenerating
+
+    VCD2FST=/path/to/vcd2fst wavequery/tests/fixtures/fst/generate.sh
+
+It rewrites every file here. The converter stamps its own date and version
+where the VCD has none, so regenerated files differ in those header strings
+and in the gzip wrapper's timestamp.

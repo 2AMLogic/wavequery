@@ -26,7 +26,7 @@ Numbered as in [`README.md`](README.md) §The plan.
 |---|---|---|
 | 1 | Streaming VCD reader and data model | Done (#2): [`vcd.rs`](wavequery/src/vcd.rs), [`model.rs`](wavequery/src/model.rs), corpus test [`vcd_corpus.rs`](wavequery/tests/vcd_corpus.rs) |
 | 2 | SPICE rawfile reader | Done (#3): [`spice_raw.rs`](wavequery/src/spice_raw.rs), ASCII and binary transient, DC, AC and multi-plot [fixtures](wavequery/tests/fixtures/README.md) |
-| 3 | Clean-room FST reader | Not started: no issue, no specification under [`docs/specs/`](docs/specs/README.md), no `docs/sources.md` |
+| 3 | Clean-room FST reader | Done (#78): [`fst.rs`](wavequery/src/fst.rs), written from the permissive reference recorded in [`docs/sources.md`](docs/sources.md), differential tests [`fst.rs`](wavequery/tests/fst.rs) against `vcd2fst` output and committed [fixtures](wavequery/tests/fixtures/fst/) |
 | 4 | `wq` CLI and JSON query verbs | Not on `main`; approved in PR #22 (#18), not yet merged |
 | 5 | Waveform diff and batch assertion runner | Diff done (#19): [`diff.rs`](wavequery/src/diff.rs). Assertion runner not on `main`; PR #27 (#26) is open with changes requested |
 
@@ -81,13 +81,15 @@ These follow directly from the two items above and are already filed.
 
 Named in [`README.md`](README.md) but with no issue and no agreed order.
 
-- **Clean-room FST reader** (plan item 3). The route is fixed by
-  [`CONTRIBUTING.md`](CONTRIBUTING.md) §The spec route for copyleft sources: a
-  `Spec:` issue names the source, a reading session writes only `docs/specs/`
-  and `docs/sources.md`, a separate session reviews it, and implementing
-  sessions read only the specification. Differential tests run `fst2vcd` and
-  `vcd2fst` as external black-box programs. The README also allows a
-  permissively licensed reference instead.
+- **FST reader coverage** (plan item 3 is done through #78). The reader
+  takes the permissively licensed route the README allows, with the source
+  and its licence recorded in [`docs/sources.md`](docs/sources.md), and is
+  checked against `vcd2fst` run as an external black-box program. Not yet
+  read: FastLZ, bzip2 and zstd blocks, SystemVerilog and VHDL variable and
+  scope types, and variable-length strings, each a typed `unsupported`
+  error today. Widening the trace model for those, or taking the spec route
+  in [`CONTRIBUTING.md`](CONTRIBUTING.md) for a construct with no
+  permissive reference, is the next step.
 - **The remaining measurements** listed under Where it stands, each tested
   against an analytical waveform with a known answer.
 - **Schema alignment with the sibling projects** the README names
@@ -104,9 +106,8 @@ Named in [`README.md`](README.md) but with no issue and no agreed order.
   dependency additions (#16). It needs its review findings resolved and an
   operator decision on the hold.
 - **`wq assert`** waits on both #18 and #26.
-- **FST reader** waits on a `Spec:` issue and a reviewed specification; no
-  Rust for it may be written before that exists
-  ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
+- Nothing waits for the FST reader: #78 landed it through the permissive
+  reference route ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ## Not planned
 
@@ -124,10 +125,10 @@ Only what the repository already rules out.
 
 ## Open direction questions
 
-1. FST is plan item 3 but has no issue and no specification. Should the next
-   new work be the `Spec:` issue for FST, and if so which source does it name:
-   the copyleft reference through the spec route, or a permissively licensed
-   one such as `wellen`?
+1. The FST reader (#78) refuses SystemVerilog and VHDL constructs rather
+   than reading them. Should the trace model grow scope and variable kinds
+   for them, and should the remaining block compressions be read, before or
+   after the measurements listed under Where it stands?
 2. The README's opening sentence lists logic analyzer exports as an input, but
    §The plan has no item for them. Are they in scope, and which export formats?
 3. Of the measurements the README promises but nothing tracks (propagation

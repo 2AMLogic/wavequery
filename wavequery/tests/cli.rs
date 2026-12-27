@@ -1406,7 +1406,8 @@ fn formats_are_detected_from_content_and_overridden_by_flag() {
         let file = Scratch::write("mystery.dat", contents);
         assert_eq!(
             err(&["info", &file.arg()], 2, "undetectable_format"),
-            "cannot tell the format of `<file>` from its first bytes; pass `--format vcd` or `--format raw`"
+            "cannot tell the format of `<file>` from its first bytes; pass `--format vcd`, \
+             `--format fst` or `--format raw`"
                 .replace("<file>", &file.arg())
         );
     }
@@ -1415,6 +1416,108 @@ fn formats_are_detected_from_content_and_overridden_by_flag() {
     assert!(
         err(&["--format", "vcd", "info", &file.arg()], 2, "invalid_vcd").contains("VCD line 1")
     );
+}
+
+fn without_file_and_format(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("file");
+            map.remove("format");
+            for child in map.values_mut() {
+                without_file_and_format(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_file_and_format),
+        _ => {}
+    }
+}
+
+#[test]
+fn fst_files_are_detected_and_read_like_vcd() {
+    let fst = fixture("fst/counter.fst");
+    let (_, page) = ok(&["info", &fst]);
+    assert_eq!(page["format"], "fst");
+    assert_eq!(page["file"], fst);
+    assert_eq!(page["timescale"], json!({"magnitude": 10, "unit": "ps"}));
+    assert_eq!(page["end_time"], 20);
+    assert_eq!(page["scopes"], 2);
+    assert_eq!(page["signals"], 9);
+
+    // The answers the VCD it was converted from gives, bar file and format.
+    let vcd = Scratch::write("counter.vcd", counter_trace(4));
+    let answers = |verb: &str, options: &[&str], file: &str| {
+        let mut args: Vec<&str> = vec![verb, file];
+        args.extend_from_slice(options);
+        let output = wq(&args);
+        let text = String::from_utf8_lossy(if output.stdout.is_empty() {
+            &output.stderr
+        } else {
+            &output.stdout
+        })
+        .into_owned();
+        let mut page: Value = serde_json::from_str(text.trim_end()).expect("JSON");
+        without_file_and_format(&mut page);
+        (output.status.code(), page)
+    };
+    for (verb, options) in [
+        ("info", vec![]),
+        ("signals", vec![]),
+        ("transitions", vec!["--signal", "top.count[7:0]"]),
+        ("transitions", vec!["--signal", "top.monitor"]),
+        ("transitions", vec!["--signal", "top.clk"]),
+        (
+            "sample",
+            vec!["--clock", "top.clk", "--signals", "top.valid"],
+        ),
+        ("diff", vec!["--signals", "top.clk"]),
+    ] {
+        assert_eq!(
+            answers(verb, &options, &vcd.arg()),
+            answers(verb, &options, &fst),
+            "{verb} {options:?}"
+        );
+    }
+
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    assert_eq!(
+        err(&["--format", "fst", "info", &file.arg()], 2, "invalid_fst"),
+        format!("`{}`: FST offset 0x0: not an FST file", file.arg())
+    );
+    ok(&["--format", "vcd", "info", &file.arg()]);
+    assert!(err(&["--format", "vcd", "info", &fst], 2, "invalid_vcd").contains("VCD line 1"));
+    ok(&["--format", "fst", "info", &fst]);
+    assert_eq!(
+        err(&["--plot", "0", "info", &fst], 1, "unsupported"),
+        format!("`--plot` selects a plot of a SPICE rawfile; `{fst}` is an FST file")
+    );
+    assert!(err(
+        &["--format", "fstd", "info", &file.arg()],
+        2,
+        "invalid_arguments"
+    )
+    .contains("expects auto, vcd, fst or raw"));
+    let fastlz = fixture("fst/counter_fastlz.fst");
+    assert!(
+        err(&["info", &fastlz], 2, "invalid_fst").ends_with(": FastLZ-compressed value changes")
+    );
+    let bytes = std::fs::read(&fst).unwrap();
+    err(
+        &["info", &Scratch::write("cut.fst", &bytes[..0]).arg()],
+        2,
+        "undetectable_format",
+    );
+    for cut in [33, 100, 330, 400, bytes.len() - 1] {
+        let truncated = Scratch::write("cut.fst", &bytes[..cut]);
+        let message = err(&["info", &truncated.arg()], 2, "invalid_fst");
+        assert!(
+            message.starts_with(&format!("`{}`: FST offset ", truncated.arg())),
+            "{cut}: {message}"
+        );
+    }
+    let gzip = fixture("fst/counter_gzip.fst");
+    let (_, page) = ok(&["signals", &gzip]);
+    assert_eq!(page["format"], "fst");
+    assert_eq!(names(&page).len(), 9);
 }
 
 #[test]
@@ -1553,7 +1656,7 @@ fn invalid_options_are_usage_errors() {
         ),
         (
             vec!["info", file, "--format", "xml"],
-            "`--format` expects auto, vcd or raw, got `xml`",
+            "`--format` expects auto, vcd, fst or raw, got `xml`",
         ),
         (
             vec!["info", file, "--threshold", "1"],

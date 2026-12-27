@@ -6,6 +6,7 @@ use crate::json::Context;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
+use wavequery::fst::parse_fst;
 use wavequery::model::{Declaration, SignalId, Trace, VarKind};
 use wavequery::parse_vcd;
 use wavequery::spice_raw::{Plot, RawFile};
@@ -15,6 +16,7 @@ use wavequery::spice_raw::{Plot, RawFile};
 pub enum Format {
     Auto,
     Vcd,
+    Fst,
     Raw,
 }
 
@@ -23,17 +25,35 @@ impl Format {
         match text {
             "auto" => Some(Self::Auto),
             "vcd" => Some(Self::Vcd),
+            "fst" => Some(Self::Fst),
             "raw" => Some(Self::Raw),
             _ => None,
         }
     }
 }
 
-/// One of the two readers.
+/// One of the three readers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reader {
     Vcd,
+    Fst,
     Raw,
+}
+
+/// Which file a trace came from, as the JSON `format` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceFormat {
+    Vcd,
+    Fst,
+}
+
+impl TraceFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vcd => "vcd",
+            Self::Fst => "fst",
+        }
+    }
 }
 
 /// A parsed file and what the command line selected from it.
@@ -52,6 +72,8 @@ pub struct Vcd {
     pub trace: Trace,
     /// The canonical name of every declaration, in order.
     pub names: Vec<String>,
+    /// Whether the file was a VCD or an FST file.
+    pub format: TraceFormat,
 }
 
 pub struct Raw {
@@ -90,6 +112,7 @@ impl Source {
         match &self.data {
             Data::Vcd(vcd) => Context::Vcd {
                 file: &self.file,
+                format: vcd.format.name(),
                 timescale: vcd.trace.timescale,
             },
             Data::Raw(raw) => Context::Raw {
@@ -100,8 +123,8 @@ impl Source {
         }
     }
 
-    /// The VCD behind the file, or the failure of `what`, which only a VCD
-    /// can serve.
+    /// The trace behind the file, or the failure of `what`, which only a VCD
+    /// or an FST file can serve.
     pub fn vcd(&self, what: &str) -> Result<&Vcd, Diagnostic> {
         match &self.data {
             Data::Vcd(vcd) => Ok(vcd),
@@ -116,8 +139,12 @@ impl Source {
 const RAW_SIGNATURE: &[u8] = b"Title:";
 
 /// The first non-blank token opens a rawfile header (`Title:`) or a VCD
-/// directive (`$`); anything else is no format this command reads.
+/// directive (`$`); an FST file opens with its own header block. Anything
+/// else is no format this command reads.
 fn detect(head: &[u8]) -> Option<Reader> {
+    if wavequery::fst::is_fst(head) {
+        return Some(Reader::Fst);
+    }
     let first = head.iter().position(|byte| !byte.is_ascii_whitespace());
     let first = first.map(|at| &head[at..])?;
     if first.starts_with(RAW_SIGNATURE) {
@@ -140,28 +167,54 @@ pub fn load(path: &Path, format: Format, plot: Option<&str>) -> Result<Source, D
         Format::Auto => detect(&head).ok_or_else(|| {
             Code::UndetectableFormat.with(format!(
                 "cannot tell the format of `{path}` from its first bytes; \
-                 pass `--format vcd` or `--format raw`"
+                 pass `--format vcd`, `--format fst` or `--format raw`"
             ))
         })?,
         Format::Vcd => Reader::Vcd,
+        Format::Fst => Reader::Fst,
         Format::Raw => Reader::Raw,
     };
     let data = match reader {
-        Reader::Vcd => {
+        Reader::Vcd | Reader::Fst => {
             if plot.is_some() {
+                let is = match reader {
+                    Reader::Fst => "an FST file",
+                    _ => "a VCD file",
+                };
                 return Err(Code::Unsupported.with(format!(
-                    "`--plot` selects a plot of a SPICE rawfile; `{path}` is a VCD file"
+                    "`--plot` selects a plot of a SPICE rawfile; `{path}` is {is}"
                 )));
             }
-            let reader = BufReader::new(Cursor::new(head).chain(file));
-            let trace = parse_vcd(reader)
-                .map_err(|error| Code::InvalidVcd.with(format!("`{path}`: {error}")))?;
+            let (trace, format) = match reader {
+                Reader::Fst => {
+                    let mut bytes = head;
+                    file.read_to_end(&mut bytes)
+                        .map_err(|error| cannot_read(path, &error))?;
+                    (
+                        parse_fst(&bytes)
+                            .map_err(|error| Code::InvalidFst.with(format!("`{path}`: {error}")))?,
+                        TraceFormat::Fst,
+                    )
+                }
+                _ => {
+                    let source = BufReader::new(Cursor::new(head).chain(file));
+                    (
+                        parse_vcd(source)
+                            .map_err(|error| Code::InvalidVcd.with(format!("`{path}`: {error}")))?,
+                        TraceFormat::Vcd,
+                    )
+                }
+            };
             let names = trace
                 .declarations()
                 .iter()
                 .map(|declaration| trace.display_path(declaration))
                 .collect();
-            Data::Vcd(Vcd { trace, names })
+            Data::Vcd(Vcd {
+                trace,
+                names,
+                format,
+            })
         }
         Reader::Raw => {
             let mut bytes = head;

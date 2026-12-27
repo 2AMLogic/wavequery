@@ -1,0 +1,47 @@
+$timescale 100 ns $end
+$var event 1 a e $end
+$var integer 32 b i [31:0] $end
+$var parameter 8 c p $end
+$var real 64 d r $end
+$var reg 4 f reg $end
+$var supply0 1 g s0 $end
+$var supply1 1 h s1 $end
+$var time 64 t t $end
+$var tri 1 j tri $end
+$var triand 1 k ta $end
+$var trior 1 l to $end
+$var trireg 1 m tr $end
+$var tri0 1 n t0 $end
+$var tri1 1 o t1 $end
+$var wand 1 p wand $end
+$var wire 2 q w $end
+$var wor 1 s wor $end
+$var realtime 64 u rt $end
+$var logic 3 v logic $end
+$enddefinitions $end
+#0
+1a
+b0 b
+r1.5 d
+b0000 f
+0g
+1h
+b0 t
+1j
+0k
+1l
+0m
+1n
+0o
+0p
+b00 q
+0s
+r2.25 u
+b01z v
+#7
+xj
+b01 q
+b0001 f
+r-0.5 u
+bz01 v
+r3 d

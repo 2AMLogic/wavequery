@@ -1,0 +1,5 @@
+$timescale 1 s $end
+$var wire 1 ! a $end
+$enddefinitions $end
+#3
+1!
