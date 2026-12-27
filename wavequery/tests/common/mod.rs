@@ -9,6 +9,15 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Checks a computed JSON number with a relative tolerance of 1e-12.
+pub fn close(actual: &serde_json::Value, expected: f64) {
+    let actual = actual.as_f64().expect("a number");
+    assert!(
+        (actual - expected).abs() <= 1e-12 * expected.abs().max(f64::MIN_POSITIVE),
+        "{actual:e} is not {expected:e}"
+    );
+}
+
 // After reset, valid stays asserted. Ready alternates on falling edges.
 // Each accepted transfer increments the bus and steps the analog monitor.
 pub fn counter_trace(half_cycles: u32) -> String {

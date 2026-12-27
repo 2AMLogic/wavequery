@@ -23,7 +23,9 @@ pulse.
 
 `assert.json` is not simulator output: it is an assertion manifest over `tran_ascii.raw`,
 the example `wavequery/README.md` §Checking traces against assertions shows.
-`tests/cli_assert.rs` runs it and compares the report with the README.
+`tests/cli_assert.rs` runs it and compares the report with the README byte for byte.
+At 3 µs the bounds check interpolates between two recorded samples and rounds
+the result once. Keep statistics such as RMS in tests with a numeric tolerance.
 
 ## Regenerating
 

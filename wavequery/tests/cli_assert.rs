@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{raw_file, Sample};
+use common::{close, raw_file, Sample};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -732,22 +732,12 @@ fn limit_and_max_events_bound_the_report_and_keep_the_counts() {
     );
     let window = |report: &Value, samples: usize, truncated: bool| {
         let record = &report["records"][0];
-        assert_eq!(
-            (
-                record["reason"].clone(),
-                record["at"].clone(),
-                record["expected"].clone(),
-                record["actual"].clone(),
-                record["window"].clone(),
-            ),
-            (
-                json!("above_max"),
-                Value::Null,
-                json!(0.5),
-                json!(0.8103497187428813),
-                json!({ "start": 0.0, "end": 9e-6 })
-            )
-        );
+        assert_eq!(record["reason"], "above_max");
+        assert_eq!(record["at"], Value::Null);
+        assert_eq!(record["expected"], json!(0.5));
+        assert_eq!(record["window"], json!({ "start": 0.0, "end": 9e-6 }));
+        // The integral of RAMP squared is 0.91 V²·µs over the rise and 5 V²·µs at 1 V.
+        close(&record["actual"], (5.91_f64 / 9.0).sqrt());
         assert_eq!(
             record["samples"].as_array().unwrap().len(),
             samples,
