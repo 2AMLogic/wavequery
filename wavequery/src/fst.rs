@@ -10,11 +10,11 @@
 //! allocated for it, and no block may expand past [`MAX_BLOCK_BYTES`].
 //!
 //! What the file says is what the trace holds: values written inside a
-//! blackout are kept, the frame of initial values a block carries is
-//! recorded only where no change falls on the block's first time, so a
-//! signal has no value before its first change, as in VCD, and a real signal
-//! is 64 bits wide. Metadata the model has no field for
-//! (source locations, comments, array and enumeration attributes) is
+//! blackout are kept, and the frame of initial values the first block
+//! carries is recorded where no change falls on the block's first time, so
+//! a signal nothing was written to is `x` there rather than without a
+//! value. A real signal is 64 bits wide. Metadata the model has no field
+//! for (source locations, comments, array and enumeration attributes) is
 //! skipped. A construct that changes a name or a value and has no VCD
 //! equivalent is [`ErrorKind::Unsupported`].
 
