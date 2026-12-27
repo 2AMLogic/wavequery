@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify Repo Skills handoff notes stay local
-        run: git -c core.excludesFile=/dev/null check-ignore -v -- .claude/handoff.md
+        run: git -c core.excludesFile=/dev/null check-ignore -q -- .claude/handoff.md
       - run: rustup show active-toolchain
       - run: cargo test --workspace
 
