@@ -841,3 +841,103 @@ fn constructs_the_model_cannot_hold_are_typed_errors() {
     weak[at + 3] = (1 << 3) | (2 << 1) | 1;
     unsupported("a weak one-bit value", weak);
 }
+
+#[test]
+fn hierarchy_names_split_into_references_and_ranges_like_vcd_selects() {
+    const WIRE: u8 = 16;
+    const REG: u8 = 5;
+    const REAL: u8 = 3;
+    // An FST whose hierarchy declares one `kind` signal named `name`, its
+    // entry saying eight bits and the geometry `width`, with no value
+    // change: the file, and the length of its decompressed hierarchy, whose
+    // offsets the reader reports errors at.
+    let file = |name: &str, kind: u8, width: u32| {
+        let mut hier = Vec::new();
+        w::scope(&mut hier, 0, "top");
+        w::var(&mut hier, kind, name, 8, 0);
+        w::upscope(&mut hier);
+        let widths = [width];
+        let frame = w::frame_of(&widths);
+        let data = w::section(0, 0, &widths, &[0], Some(&frame), &[]);
+        let mut file = w::header(0, -9, "writer", "");
+        file.extend(data);
+        file.extend(w::geometry(&widths));
+        let hierarchy = hier.len();
+        file.extend(w::hierarchy(&hier));
+        (w::finish(file), hierarchy)
+    };
+    let kept = [
+        ("data [-4:3]", REG, 8, "data", Some(BitRange::Range(-4, 3))),
+        ("data [3:-4]", REG, 8, "data", Some(BitRange::Range(3, -4))),
+        (
+            "data [ 7 : 0 ]",
+            REG,
+            8,
+            "data",
+            Some(BitRange::Range(7, 0)),
+        ),
+        ("bit [3]", WIRE, 8, "bit", Some(BitRange::Index(3))),
+        (
+            "analog [63:0]",
+            REAL,
+            0,
+            "analog",
+            Some(BitRange::Range(63, 0)),
+        ),
+        (r"\bus[7:0]", WIRE, 8, r"\bus[7:0]", None),
+        ("odd [7:]", WIRE, 8, "odd [7:]", None),
+        ("odd [7:", WIRE, 8, "odd [7:", None),
+        ("odd [a:b]", WIRE, 8, "odd [a:b]", None),
+        ("odd []", WIRE, 8, "odd []", None),
+    ];
+    for (name, kind, width, reference, range) in kept {
+        let (file, _) = file(name, kind, width);
+        let trace = parse_fst(&file).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let declaration = &trace.declarations()[0];
+        assert_eq!(
+            (declaration.reference.as_str(), declaration.range),
+            (reference, range),
+            "{name}"
+        );
+    }
+    let refused = [
+        (
+            "data [7:1]",
+            REG,
+            8,
+            "range [7:1] spans 7 bits but `data [7:1]` is 8 bits wide",
+        ),
+        (
+            "data [1:7]",
+            REG,
+            8,
+            "range [1:7] spans 7 bits but `data [1:7]` is 8 bits wide",
+        ),
+        (
+            "bus [-9223372036854775808:9223372036854775807]",
+            WIRE,
+            8,
+            "range [-9223372036854775808:9223372036854775807] spans \
+             18446744073709551616 bits but `bus [-9223372036854775808:9223372036854775807]` \
+             is 8 bits wide",
+        ),
+        (
+            "analog [7:0]",
+            REAL,
+            0,
+            "range [7:0] spans 8 bits but `analog [7:0]` is 64 bits wide",
+        ),
+    ];
+    for (name, kind, width, message) in refused {
+        let (file, hierarchy) = file(name, kind, width);
+        let error = parse_fst(&file)
+            .err()
+            .unwrap_or_else(|| panic!("{name} parses"));
+        assert!(
+            matches!(error.kind, ErrorKind::Corrupt(ref text) if text == message),
+            "{name}: {error}"
+        );
+        // The reader stood past the declaration when it refused the range.
+        assert_eq!(error.offset as usize, hierarchy - 1, "{name}: {error}");
+    }
+}

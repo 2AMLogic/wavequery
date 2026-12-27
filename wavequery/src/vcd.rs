@@ -317,18 +317,6 @@ fn parse_timescale(tokens: &mut Tokens<impl BufRead>, word: &mut Word) -> Result
     Ok(Timescale { magnitude, unit })
 }
 
-fn parse_range(s: &str) -> Option<BitRange> {
-    let indices = s.strip_prefix('[')?.strip_suffix(']')?;
-    if let Some((left, right)) = indices.split_once(':') {
-        Some(BitRange::Range(
-            left.trim().parse().ok()?,
-            right.trim().parse().ok()?,
-        ))
-    } else {
-        Some(BitRange::Index(indices.trim().parse().ok()?))
-    }
-}
-
 fn parse_reference(
     tokens: &mut Tokens<impl BufRead>,
     word: &mut Word,
@@ -374,17 +362,16 @@ fn parse_reference(
     let range = if select.is_empty() {
         None
     } else {
-        let range = parse_range(&select).ok_or_else(|| ParseError {
+        let range = BitRange::parse(&select).ok_or_else(|| ParseError {
             line: select_line,
             kind: ErrorKind::Syntax("invalid variable range".into()),
         })?;
-        if let (Some(width), BitRange::Range(left, right)) = (bit_width, range) {
-            let span = u128::from(left.abs_diff(right)) + 1;
+        if let (Some(width), Some(span)) = (bit_width, range.span()) {
             if span != width as u128 {
                 return Err(ParseError {
                     line: select_line,
                     kind: ErrorKind::Syntax(format!(
-                        "variable range [{left}:{right}] spans {span} bits but declared width is {width}"
+                        "variable range {range} spans {span} bits but declared width is {width}"
                     )),
                 });
             }
