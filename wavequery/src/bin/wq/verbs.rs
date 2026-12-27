@@ -1855,7 +1855,9 @@ fn tick_delays(
 ) -> Result<Paired, Diagnostic> {
     let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
     let trace = &source.vcd("delay")?.trace;
-    let edges = |signal, edge| {
+    // The window selects triggers only: a response is the next edge of its
+    // signal, wherever it falls.
+    let edges = |signal, edge, start, end| {
         clock_edges(trace, signal, edge, start, end)
             .filter(|edge| edge.clean)
             .map(|edge| Moment {
@@ -1864,8 +1866,8 @@ fn tick_delays(
             })
     };
     let (found, rows, unmatched) = pair_delays(
-        &mut edges(from, query.trigger.edge),
-        &mut edges(to, query.response.edge),
+        &mut edges(from, query.trigger.edge, start, end),
+        &mut edges(to, query.response.edge, 0, trace.end_time),
         |from: u64, to: u64| to - from,
         query.limit,
     );

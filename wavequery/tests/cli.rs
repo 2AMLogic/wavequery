@@ -3740,6 +3740,33 @@ fn delay_pairs_each_trigger_with_the_next_response() {
 }
 
 #[test]
+fn delay_looks_for_responses_past_the_end_of_the_window() {
+    // `areal` is `resp` as a real variable, so both pairing paths are asked
+    // the same question.
+    let file = Scratch::write(
+        "past_end.vcd",
+        "$var wire 1 ! trig $end $var wire 1 \" resp $end $var real 64 # areal $end \
+         $enddefinitions $end \
+         #0 0! 0\" r0 # #10 1! #12 r0 # #13 1\" r2 # #14 0! 0\" r0 # #20 1! #25 r0 # #26 1\" r2 # #30",
+    );
+    let file = file.arg();
+    let args = ["delay", &file, "--trigger", "trig", "--end", "20"];
+    for response in [
+        &["--response", "resp"][..],
+        &["--response", "areal", "--response-threshold", "1"],
+    ] {
+        let (_, page) = ok(&with(&args, response));
+        let rows = page["delays"].as_array().expect("a delay list");
+        let triggers: Vec<_> = rows.iter().map(|row| row["trigger"].as_u64()).collect();
+        assert_eq!(triggers, [Some(10), Some(20)], "{response:?}");
+        // The response to the trigger at 20 lies after `--end`.
+        assert!(rows[1]["response"].as_f64() > Some(20.0), "{response:?}");
+        assert_eq!(page["unmatched"], 0, "{response:?}");
+        assert_eq!(page["delay"]["count"], 2, "{response:?}");
+    }
+}
+
+#[test]
 fn delay_takes_only_clean_edges_of_the_final_tick_values() {
     // `t`: x to 1 is no edge; the final values of ticks 3 and 4 are 0 and 1.
     // `r`: every change into or out of x and z is no edge, so 0 to 1 at 14
