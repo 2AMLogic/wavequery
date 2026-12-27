@@ -6,8 +6,9 @@ Agent-first MIT Rust library and CLI for VCD and SPICE raw waveforms: analog mea
 
     cargo run --bin wq -- <verb> <file> [options]
 
-`wq` answers one question about a waveform file, or compares two, and prints
-the answer as **one line of JSON** on stdout, in a fixed field order. Every list is cut at a
+`wq` answers one question about a waveform file, compares two, or checks the
+assertions of a manifest against a set of traces, and prints the answer as
+**one line of JSON** on stdout, in a fixed field order. Every list is cut at a
 finite limit and says so, so an agent never receives an unbounded dump by
 accident. `wq --help` prints the synopsis.
 
@@ -106,6 +107,7 @@ Options may come before or after the verb, written `--flag value` or
 | `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
+| `assert <manifest> [--limit n] [--max-events n]` | do the assertions hold on every trace? | the traces the manifest names | the plots the manifest names |
 
 Every document opens the same way. For a VCD:
 
@@ -426,3 +428,65 @@ exits nonzero:
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,
 with its document on stdout and nothing on stderr, when the traces differ.
+
+### Checking traces against assertions: `assert`
+
+    wq assert <manifest> [--limit <n>] [--max-events <n>]
+
+`wq assert` runs an assertion manifest: a JSON file that names the traces to
+check and the ordered checks to run on each, for a regression script. The
+manifest, the checks and the report are those of the library's
+[`wavequery::assert`](src/assert.rs); this page summarises them.
+
+- **Targets** are files, or directories swept for `.vcd`, `.fst` and `.raw`
+  files directly inside them. The contents decide the reader, and a rawfile
+  contributes one trace per plot.
+- **A relative path in a manifest is taken from the manifest's own directory**,
+  whichever directory `wq` runs from; an absolute path is taken as it is.
+  `trace_path` spells each path as it was resolved, so it carries the
+  directory prefix of the manifest's own path on the command line.
+- **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
+  signals as `wq signals` spells them. **Analog checks** (`bounds`,
+  `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
+  real rawfile plot. **`diff`** compares with a reference file, whose
+  `reference` path resolves like a target path. An unknown key, an unknown
+  check kind or a value that makes no sense makes the manifest invalid.
+- **The report** counts the checks, then lists one record per failed check
+  and per error, in trace path, plot and manifest order. A failure carries
+  the counterexample: `at`, `expected`, `actual` and the `window` it was
+  found in, with up to `max_events` samples around it. An error carries a
+  `reason` and a `message`. `pass` is `true` only when nothing failed, no
+  check went unevaluated and at least one trace was found.
+
+`tests/fixtures/assert.json` checks the pulse of `tran_ascii.raw` and its RC
+output from 3 µs on:
+
+    {
+      "targets": [{ "source": "files", "paths": ["tran_ascii.raw"] }],
+      "assertions": [
+        { "id": "vin_drives_high", "kind": "bounds", "signal": "v(in)", "min": 0.99, "start": 3e-6 },
+        { "id": "vout_follows", "kind": "bounds", "signal": "v(out)", "min": 0.9, "start": 3e-6 }
+      ]
+    }
+
+    wq assert tests/fixtures/assert.json
+    {"pass":false,"total_traces":1,"total_assertions":2,"passed":1,"failed":1,"errored":0,"total_records":1,"truncated":false,"records":[{"status":"failed","trace_path":"tests/fixtures/tran_ascii.raw","plot_index":0,"assertion":"vout_follows","signal":"v(out)","reason":"below_min","at":3e-6,"expected":0.9,"actual":0.0024968342718414854,"window":{"start":3e-6,"end":3.100000000000002e-6},"samples":[{"at":3e-6,"signal":"v(out)","value":0.0024968342718414854},{"at":3.100000000000002e-6,"signal":"v(out)","value":0.002596580598561234}],"truncated":false}]}
+
+The input is high by then, but with a 1 ms time constant the output has
+reached only 2.5 mV: `vout_follows` fails at the first sample of its window,
+and the record shows that sample and the next one.
+
+- **Limits.** The manifest bounds the report with `max_records` (1000),
+  `max_counterexamples` per failing check on a trace (16) and `max_events`
+  samples per window (16). `--limit` and `--max-events` replace the first and
+  the last of these from the command line. Every count stays exact: a record
+  list that was cut says `"truncated":true`, and so does a window that was
+  cut, on its record.
+- **Exit status.** A script keeps the three outcomes apart:
+
+  | Status | Outcome |
+  | ------- | ------- |
+  | 0 | **Passed.** Every check held on every trace, and at least one trace was found. |
+  | 1 | **Could not be checked.** A check could not be evaluated (a signal no trace has, a check that does not apply to the trace), a trace or a directory could not be read, or the targets name no trace. The report on stdout says which. A run with both a failure and an error has this status too: its failures are not a complete verdict. |
+  | 2 | The command line is at fault, or the manifest cannot be read or is not valid. One JSON diagnostic on stderr, `cannot_read_file` or `invalid_manifest`; nothing on stdout. |
+  | 3 | **At least one check failed** and nothing went wrong. The counterexamples are on stdout. |

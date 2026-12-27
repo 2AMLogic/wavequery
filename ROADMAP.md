@@ -12,7 +12,7 @@ window. Every reader and measurement is to be tested against analytical
 waveforms with exactly known answers and checked differentially against
 external tools ([`README.md`](README.md) §Correctness).
 
-Status as of 2026-12-21, `main` @ `80405e5`. This file orders the work. It is
+Status as of 2026-12-27, `main` @ `818ad8a`. This file orders the work. It is
 not the evidence: what exists is the code and tests under
 [`wavequery/`](wavequery/), the rules are in [`CLAUDE.md`](CLAUDE.md) and
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and `WORK_PLAN.md` is a generated
@@ -27,8 +27,8 @@ Numbered as in [`README.md`](README.md) §The plan.
 | 1 | Streaming VCD reader and data model | Done (#2): [`vcd.rs`](wavequery/src/vcd.rs), [`model.rs`](wavequery/src/model.rs), corpus test [`vcd_corpus.rs`](wavequery/tests/vcd_corpus.rs) |
 | 2 | SPICE rawfile reader | Done (#3): [`spice_raw.rs`](wavequery/src/spice_raw.rs), ASCII and binary transient, DC, AC and multi-plot [fixtures](wavequery/tests/fixtures/README.md) |
 | 3 | Clean-room FST reader | Done (#78): [`fst.rs`](wavequery/src/fst.rs), written from the permissive reference recorded in [`docs/sources.md`](docs/sources.md), differential tests [`fst.rs`](wavequery/tests/fst.rs) against `vcd2fst` output and committed [fixtures](wavequery/tests/fixtures/fst/) |
-| 4 | `wq` CLI and JSON query verbs | Not on `main`; approved in PR #22 (#18), not yet merged |
-| 5 | Waveform diff and batch assertion runner | Diff done (#19): [`diff.rs`](wavequery/src/diff.rs). Assertion runner not on `main`; PR #27 (#26) is open with changes requested |
+| 4 | `wq` CLI and JSON query verbs | Done (#18): [`wq`](wavequery/src/bin/wq/main.rs), its verbs documented in [`wavequery/README.md`](wavequery/README.md) and tested end to end in [`cli.rs`](wavequery/tests/cli.rs) |
+| 5 | Waveform diff and batch assertion runner | Done (#19, #26, #46, #82): [`diff.rs`](wavequery/src/diff.rs) behind `wq diff`, and [`assert.rs`](wavequery/src/assert.rs) behind `wq assert` |
 
 Also on `main`:
 
@@ -37,18 +37,17 @@ Also on `main`:
   [`analog.rs`](wavequery/src/analog.rs).
 - Rise and fall transition time (#49): `Waveform::transition` in
   [`analog.rs`](wavequery/src/analog.rs) and `wq slew`.
+- The verbs that followed the CLI: `wq sample` (#47), `wq period` (#48),
+  `wq slew` (#49), `wq diff` (#46) and `wq assert` (#82), which runs an
+  assertion manifest with paths taken from the manifest's own directory and
+  the exit statuses 0 passed, 1 could not be checked and 3 failed.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 
 Not on `main`, and not yet tracked by any issue:
 
-- The digital and mixed measurements [`README.md`](README.md) §Why build this
-  item 2 lists beyond what `analog.rs` provides: propagation delay, setup/hold
-  margin, frequency/duty/jitter, and overshoot. (#26 covers
-  overshoot and propagation-delay bounds only as assertion checks.)
-- Sampling at clock edges and bus-transition summaries as query verbs
-  ([`README.md`](README.md) §Why build this item 1); #18 scopes `info`,
-  `signals`, `slice`, `transitions`, `crossings` and `measure`.
+- Bus-transition summaries as a query verb ([`README.md`](README.md) §Why
+  build this item 1); sampling at clock edges landed as `wq sample` (#47).
 - Logic analyzer exports, which the README's opening sentence names as an
   input but §The plan does not.
 
@@ -58,24 +57,17 @@ predates the diff engine.
 
 ## Now
 
-- **Land the `wq` CLI** (#18, PR #22; the tracker marks it very important).
-  It is the first surface that exposes the readers and measurements to agents
-  and CI, under the bounded-output rule in [`CLAUDE.md`](CLAUDE.md).
-- **Land the batch assertion runner** (#26, PR #27): the `wavequery::assert`
-  library module with declarative manifests over VCD and `.raw` sweeps and
-  bounded counterexample windows. It completes plan item 5.
+Nothing of the five plan items is in flight: the `wq` CLI (#18) and the batch
+assertion runner (#26) are on `main`, and `wq assert` (#82) runs a manifest
+from the command line.
 
 ## Next
 
-These follow directly from the two items above and are already filed.
+What follows from the CLI and the runner being on `main`.
 
-- Stop `wq crossings` scanning past the end of its window, with boundary
-  regressions (#24).
-- Correct the placeholder crate description and make the crate README's
-  `wq info` example reproducible from a checked-in fixture (#25).
-- Wire the assertion runner into a `wq assert` subcommand once both #18 and
-  #26 are on `main`. #26 names this as the intended follow-on; no issue exists
-  for it yet.
+- Propagation delay and setup and hold margin as `wq` measurements (#81,
+  filed). Until it lands, #26 bounds propagation delay and overshoot only as
+  assertion checks.
 
 ## Later
 
@@ -100,12 +92,8 @@ Named in [`README.md`](README.md) but with no issue and no agreed order.
 
 ## Blocked and waiting
 
-- **#24 and #25 (second half)** wait on PR #22: the code and the README
-  example they correct exist only on that branch.
-- **PR #27** carries `loom:changes-requested` and a hold for its `Cargo.toml`
-  dependency additions (#16). It needs its review findings resolved and an
-  operator decision on the hold.
-- **`wq assert`** waits on both #18 and #26.
+- Nothing in this file waits on another item: `wq assert` (#82) followed #18
+  and #26 onto `main`.
 - Nothing waits for the FST reader: #78 landed it through the permissive
   reference route ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
 

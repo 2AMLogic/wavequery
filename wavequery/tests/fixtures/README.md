@@ -21,6 +21,10 @@ with `.options filetype=ascii` inserted after the title line. `<name>_binary.raw
 and `i(v1)` is `-v(in) / 1 kΩ`. `tran.cir` drives the same RC with a 1 µs rise-time
 pulse.
 
+`assert.json` is not simulator output: it is an assertion manifest over `tran_ascii.raw`,
+the example `wavequery/README.md` §Checking traces against assertions shows.
+`tests/cli_assert.rs` runs it and compares the report with the README.
+
 ## Regenerating
 
     ./generate.sh

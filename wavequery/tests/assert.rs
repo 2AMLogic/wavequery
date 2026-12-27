@@ -2148,6 +2148,157 @@ fn a_sweep_without_a_single_trace_cannot_pass() {
 }
 
 #[test]
+fn run_in_resolves_relative_paths_from_a_base_directory() {
+    let dir = TempDir::new();
+    let raw = dir.write("corners/step.raw", text(&STEP));
+    let reference = dir.write("golden/step.raw", text(&STEP));
+    let request = |targets: Value, reference: &str, max: f64| {
+        json!({
+            "targets": targets,
+            "assertions": [
+                { "id": "golden", "kind": "diff", "reference": reference },
+                { "id": "vout_max", "kind": "bounds", "signal": "v(out)", "max": max }
+            ]
+        })
+    };
+    let files = |paths: &[&str]| json!([{ "source": "files", "paths": paths }]);
+    let relative = json!([
+        { "source": "directory", "path": "corners" },
+        { "source": "files", "paths": ["corners/step.raw"] }
+    ]);
+    let absolute = json!([
+        { "source": "directory", "path": dir.0.join("corners") },
+        { "source": "files", "paths": [raw] }
+    ]);
+
+    // The directory is swept and the reference read from the base, so the
+    // report is the one the same manifest gives with absolute paths.
+    let from_base = manifest(&request(relative, "golden/step.raw", 0.5)).run_in(&dir.0);
+    assert_eq!(
+        from_base,
+        manifest(&request(absolute.clone(), &reference, 0.5)).run()
+    );
+    assert!(!from_base.pass && !from_base.unchecked());
+    assert_eq!(
+        (from_base.total_traces, from_base.passed, from_base.failed),
+        (1, 1, 1)
+    );
+    assert_eq!(failures(&from_base)[0].trace_path, raw);
+
+    // An absolute path is taken as it is, whatever the base.
+    let passing = manifest(&request(absolute, &reference, 1.5));
+    assert!(passing.run_in(&dir.0).pass);
+    assert!(passing.run_in("").pass);
+    assert!(
+        manifest(&request(files(&[&raw]), &reference, 1.5))
+            .run_in(dir.0.join("elsewhere"))
+            .pass
+    );
+
+    // A relative path that resolves to nothing is reported where it resolved.
+    let missing = manifest(&request(
+        files(&["corners/step.raw"]),
+        "golden/nowhere.raw",
+        1.5,
+    ))
+    .run_in(&dir.0);
+    assert_eq!(
+        (
+            missing.passed,
+            missing.failed,
+            missing.errored,
+            missing.total_records,
+            missing.unchecked()
+        ),
+        (1, 0, 1, 1, true)
+    );
+    let fault = faults(&missing)[0];
+    assert_eq!(fault.trace_path.as_deref(), Some(raw.as_str()));
+    assert_eq!(fault.reason, Problem::CannotRead);
+    assert!(fault.message.contains(&dir.path("golden/nowhere.raw")));
+}
+
+#[test]
+fn unchecked_sees_every_error_record_even_one_cut_from_the_report() {
+    let dir = TempDir::new();
+    let raw = dir.write("step.raw", text(&STEP));
+    std::fs::create_dir(dir.0.join("nothing")).unwrap();
+    let failing = json!([
+        { "id": "a", "kind": "bounds", "signal": "v(out)", "max": 0.5 },
+        { "id": "b", "kind": "rms", "signal": "v(out)", "max": 0.5 },
+        { "id": "c", "kind": "settling", "signal": "v(out)", "target": 1.0, "tolerance": 0.01, "max_settle_time": 1e-6 }
+    ]);
+    let nowhere = dir.0.join("zz_nowhere");
+    let request = |max_records| {
+        json!({
+            "max_records": max_records,
+            "targets": [
+                { "source": "files", "paths": [raw] },
+                { "source": "directory", "path": nowhere }
+            ],
+            "assertions": failing
+        })
+    };
+
+    // Failures fill the record limit, so the retained records hold no error.
+    let cut = run(&request(1));
+    assert_eq!(
+        (
+            cut.pass,
+            cut.failed,
+            cut.errored,
+            cut.total_records,
+            cut.truncated
+        ),
+        (false, 3, 0, 4, true)
+    );
+    assert_eq!(failures(&cut).len(), 1);
+    assert!(faults(&cut).is_empty());
+    assert!(cut.unchecked());
+    let full = run(&request(4));
+    assert_eq!(faults(&full).len(), 1);
+    assert_eq!(full, run(&request(4)));
+    assert_eq!(full.unchecked(), cut.unchecked());
+
+    // Failures alone are a verdict. An error that counts no check is not
+    // hidden by one, and the JSON report is unchanged by what it reports.
+    let mut invalid = manifest(&json!({ "targets": files(&[&raw]), "assertions": failing }));
+    invalid.assertions.clear();
+    let reports = [
+        run(&json!({ "targets": files(&[&raw]), "assertions": failing })),
+        invalid.run(),
+        run(&json!({
+            "targets": [{ "source": "directory", "path": dir.0.join("nothing") }],
+            "assertions": failing
+        })),
+        run(&json!({
+            "targets": files(&[&dir.path("missing.vcd")]),
+            "assertions": failing
+        })),
+        run(&json!({
+            "targets": files(&[&raw]),
+            "assertions": [
+                { "id": "a", "kind": "bounds", "signal": "v(out)", "max": 1.5 },
+                { "id": "b", "kind": "no_x_z", "signal": "top.clk" }
+            ]
+        })),
+        run(&json!({
+            "targets": files(&[&raw]),
+            "assertions": [{ "id": "a", "kind": "bounds", "signal": "v(out)", "max": 1.5 }]
+        })),
+    ];
+    let unchecked = [false, true, true, true, true, false];
+    for (report, unchecked) in reports.iter().zip(unchecked) {
+        assert_eq!(report.unchecked(), unchecked, "{report:?}");
+        assert_eq!(!report.pass, unchecked || report.failed > 0, "{report:?}");
+        let json: Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 9);
+    }
+    assert_eq!((reports[0].failed, reports[0].total_records), (3, 3));
+    assert!(reports[5].pass);
+}
+
+#[test]
 fn a_reference_that_cannot_be_used_is_reported_for_every_candidate() {
     let dir = TempDir::new();
     let raw = dir.write("step.raw", text(&STEP));
