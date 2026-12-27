@@ -110,7 +110,11 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Delay(query) => delay(source, query),
         Verb::Margin(query) => margin(source, query),
-        Verb::Diff(_) => unreachable!("`diff` reads two files; see `compare`"),
+        Verb::Diff(_) | Verb::Assert(_) => {
+            unreachable!(
+                "`diff` reads two files and `assert` a manifest; see `compare` and `assert`"
+            )
+        }
     }
 }
 

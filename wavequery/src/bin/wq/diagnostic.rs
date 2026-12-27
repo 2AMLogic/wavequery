@@ -18,6 +18,8 @@ pub enum Code {
     InvalidFst,
     /// The rawfile reader rejected the file.
     InvalidRaw,
+    /// The assertion manifest is not well-formed JSON or does not validate.
+    InvalidManifest,
     /// The result could not be written.
     CannotWriteOutput,
     /// No plot has that index or name.
@@ -53,6 +55,7 @@ impl Code {
             Self::InvalidVcd => "invalid_vcd",
             Self::InvalidFst => "invalid_fst",
             Self::InvalidRaw => "invalid_raw",
+            Self::InvalidManifest => "invalid_manifest",
             Self::CannotWriteOutput => "cannot_write_output",
             Self::UnknownPlot => "unknown_plot",
             Self::AmbiguousPlot => "ambiguous_plot",
@@ -89,6 +92,7 @@ impl Code {
             | Self::InvalidVcd
             | Self::InvalidFst
             | Self::InvalidRaw
+            | Self::InvalidManifest
             | Self::CannotWriteOutput => 2,
         }
     }

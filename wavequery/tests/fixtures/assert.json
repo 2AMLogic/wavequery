@@ -1,0 +1,7 @@
+{
+  "targets": [{ "source": "files", "paths": ["tran_ascii.raw"] }],
+  "assertions": [
+    { "id": "vin_drives_high", "kind": "bounds", "signal": "v(in)", "min": 0.99, "start": 3e-6 },
+    { "id": "vout_follows", "kind": "bounds", "signal": "v(out)", "min": 0.9, "start": 3e-6 }
+  ]
+}

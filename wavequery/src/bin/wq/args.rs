@@ -31,6 +31,7 @@ usage: wq [options] info <file> [--limit <n>]
                     [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
+       wq assert <manifest> [--limit <n>] [--max-events <n>]
        wq --help
 
 options:
@@ -68,9 +69,22 @@ samples; every tolerance is 0 unless given. `--signals` takes names as `diff`
 prints them, which escapes a comma in a name as `\,` (and, in a VCD name, a
 literal dot, bracket or backslash with a backslash); `#<n>` is not accepted.
 
-Exit status: 0 the query was answered (for `diff`: and the traces match), 1 it
-could not be, 2 the command line or a file is at fault, 3 `diff` found
-differences and printed them on stdout. A failure is one JSON diagnostic on stderr:
+`assert` runs an assertion manifest, a JSON file that names the traces to
+check and the checks to run on each. A relative path in the manifest is taken
+from the manifest's own directory. The report counts the checks that passed,
+failed and could not be evaluated, then lists each failure with its
+counterexample window and each error: at most `--limit` records (the
+manifest's `max_records`, 1000 by default) with at most `--max-events`
+samples each (its `max_events`, 16 by default). `--format` and `--plot` do
+not apply.
+
+Exit status: 0 the query was answered (for `diff`: and the traces match; for
+`assert`: and every check passed), 1 it could not be (for `assert`: a check
+could not be evaluated, a trace could not be read or the targets name no
+trace, even when another check failed; the report is on stdout), 2 the
+command line or a file is at fault, 3 `diff` found differences or `assert`
+has a failed check, printed on stdout. A failure is one JSON diagnostic on
+stderr:
   {"error":{"code":"unknown_signal","message":"..."}}
 "#;
 
@@ -111,7 +125,7 @@ const FLAGS: [&str; 31] = [
     "response-threshold",
 ];
 
-const VERBS: [&str; 12] = [
+const VERBS: [&str; 13] = [
     "info",
     "signals",
     "slice",
@@ -124,6 +138,7 @@ const VERBS: [&str; 12] = [
     "delay",
     "margin",
     "diff",
+    "assert",
 ];
 
 #[derive(Debug)]
@@ -202,6 +217,8 @@ pub enum Verb {
     Diff(Diff),
     Delay(Delay),
     Margin(Margin),
+    /// The file of [`Cli`] is the manifest.
+    Assert(Assert),
 }
 
 #[derive(Debug)]
@@ -250,6 +267,14 @@ pub struct Margin {
     pub limit: usize,
 }
 
+#[derive(Debug)]
+pub struct Assert {
+    /// Replaces the manifest's `max_records`.
+    pub limit: Option<usize>,
+    /// Replaces the manifest's `max_events`.
+    pub max_events: Option<usize>,
+}
+
 /// The arguments after the program name, or `None` when help was requested.
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, Diagnostic> {
     let Some(Arguments {
@@ -293,6 +318,14 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
             )));
         }
     };
+    if verb == "assert" {
+        return Ok(Some(Cli {
+            format: Format::Auto,
+            plot: None,
+            file: PathBuf::from(file),
+            verb: Verb::Assert(assert(&options)?),
+        }));
+    }
     let (format, plot, own) = global(&options)?;
     let verb = match verb {
         "info" => info(&own),
@@ -834,6 +867,21 @@ fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
     Ok(Verb::Diff(request))
 }
 
+/// `assert` reads a manifest, not a waveform, so it takes none of the global
+/// options: `--format` and `--plot` are refused like any other.
+fn assert(options: &[RawOption]) -> Result<Assert, Diagnostic> {
+    let mut limit = None;
+    let mut max_events = None;
+    for (flag, value) in options {
+        match flag.as_str() {
+            "limit" => limit = Some(positive(flag, value)?),
+            "max-events" => max_events = Some(positive(flag, value)?),
+            _ => return Err(unexpected("assert", flag)),
+        }
+    }
+    Ok(Assert { limit, max_events })
+}
+
 /// Splits at every comma that no backslash escapes. The escapes are kept.
 fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
     let mut names = vec![String::new()];
@@ -871,6 +919,19 @@ fn whole(flag: &str, value: &str) -> Result<usize, Diagnostic> {
             "`--{flag}` expects a non-negative whole number, got `{value}`"
         ))
     })
+}
+
+/// A count that replaces a manifest limit, which is at least 1.
+fn positive(flag: &str, value: &str) -> Result<usize, Diagnostic> {
+    value
+        .parse()
+        .ok()
+        .filter(|count| *count >= 1)
+        .ok_or_else(|| {
+            Diagnostic::usage(format!(
+                "`--{flag}` expects a whole number of at least 1, got `{value}`"
+            ))
+        })
 }
 
 fn tick(flag: &str, value: &str) -> Result<u64, Diagnostic> {

@@ -1,7 +1,9 @@
-//! `wq`: query or compare VCD files, FST files and SPICE rawfiles, answering
-//! with one bounded JSON document.
+//! `wq`: query or compare VCD files, FST files and SPICE rawfiles, or check
+//! an assertion manifest against them, answering with one bounded JSON
+//! document.
 
 mod args;
+mod assert;
 mod compare;
 mod diagnostic;
 mod json;
@@ -25,6 +27,12 @@ fn main() -> ExitCode {
         }
         Err(diagnostic) => return fail(diagnostic),
     };
+    if let args::Verb::Assert(request) = &cli.verb {
+        return match assert::run(&cli.file, request) {
+            Ok(report) => print(&report, ExitCode::from(assert::exit(&report))),
+            Err(diagnostic) => fail(diagnostic),
+        };
+    }
     let source = match source::load(&cli.file, cli.format, cli.plot.as_deref()) {
         Ok(source) => source,
         Err(diagnostic) => return fail(diagnostic),
