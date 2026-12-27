@@ -627,24 +627,13 @@ fn reference(name: &str, width: usize, cursor: &Cursor<'_>) -> Result<(String, O
     else {
         return Ok((name.to_owned(), None));
     };
-    let inner = &name[open + 1..name.len() - 1];
-    let range = match inner.split_once(':') {
-        Some((left, right)) => match (left.trim().parse(), right.trim().parse()) {
-            (Ok(left), Ok(right)) => Some(BitRange::Range(left, right)),
-            _ => None,
-        },
-        None => inner.trim().parse().ok().map(BitRange::Index),
-    };
-    let Some(range) = range else {
+    let Some(range) = BitRange::parse(&name[open..]) else {
         return Ok((name.to_owned(), None));
     };
-    if let BitRange::Range(left, right) = range {
-        let span = u128::from(left.abs_diff(right)) + 1;
-        if span != width as u128 {
-            return Err(cursor.error(ErrorKind::Corrupt(format!(
-                "range [{left}:{right}] spans {span} bits but `{name}` is {width} bits wide"
-            ))));
-        }
+    if let Some(span) = range.span().filter(|&span| span != width as u128) {
+        return Err(cursor.error(ErrorKind::Corrupt(format!(
+            "range {range} spans {span} bits but `{name}` is {width} bits wide"
+        ))));
     }
     Ok((name[..open].trim_end().to_owned(), Some(range)))
 }

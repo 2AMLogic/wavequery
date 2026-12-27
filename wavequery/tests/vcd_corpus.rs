@@ -105,6 +105,62 @@ fn ranges_match_declared_width_in_either_direction() {
 }
 
 #[test]
+fn selects_keep_their_endpoints_and_only_bit_vectors_check_their_span() {
+    // A range keeps its signed endpoints in declaration order, an index is
+    // not held to the declared width, and a real is not checked at all.
+    for (kind, width, select, range) in [
+        ("wire", 8, "[-4:3]", Some(BitRange::Range(-4, 3))),
+        ("wire", 8, "[3:-4]", Some(BitRange::Range(3, -4))),
+        ("wire", 8, "[ -4 : 3 ]", Some(BitRange::Range(-4, 3))),
+        ("wire", 8, "[3]", Some(BitRange::Index(3))),
+        ("real", 64, "[7:0]", Some(BitRange::Range(7, 0))),
+    ] {
+        let input = format!("$var {kind} {width} ! bus {select} $end $enddefinitions $end");
+        let trace = parse_vcd(input.as_bytes()).unwrap();
+        assert_eq!(trace.declarations()[0].range, range, "{input}");
+        assert!(trace.find(&[], "bus", range).is_some(), "{input}");
+    }
+    let input = r"$var wire 8 ! \bus[7:0] $end $enddefinitions $end";
+    let trace = parse_vcd(input.as_bytes()).unwrap();
+    assert_eq!(trace.declarations()[0].reference, r"\bus[7:0]");
+    assert_eq!(trace.declarations()[0].range, None);
+
+    for (input, line, message) in [
+        (
+            "$var wire 8 ! bus [7:1] $end",
+            1,
+            "variable range [7:1] spans 7 bits but declared width is 8",
+        ),
+        (
+            "$var wire 8 ! bus [1:7] $end",
+            1,
+            "variable range [1:7] spans 7 bits but declared width is 8",
+        ),
+        (
+            "$var wire 8 ! bus [-9223372036854775808:9223372036854775807] $end",
+            1,
+            "variable range [-9223372036854775808:9223372036854775807] spans \
+             18446744073709551616 bits but declared width is 8",
+        ),
+        ("$var wire 8 ! bus [7:] $end", 1, "invalid variable range"),
+        (
+            "$var wire 8 ! bus [1:2:3] $end",
+            1,
+            "invalid variable range",
+        ),
+        ("$var wire 8 ! bus\n[7:] $end", 2, "invalid variable range"),
+    ] {
+        let input = format!("{input} $enddefinitions $end");
+        let error = parse_vcd(input.as_bytes()).unwrap_err();
+        assert_eq!(error.line, line, "{input}");
+        assert!(
+            matches!(error.kind, ErrorKind::Syntax(ref text) if text == message),
+            "{input}: {error}"
+        );
+    }
+}
+
+#[test]
 fn display_paths_carry_scope_reference_and_range() {
     let input = b"$scope module a $end $scope module b.c $end $var wire 8 # bus [7:0] $end \
         $var wire 1 ! bit [3] $end $upscope $end $var real 64 $ \\x[1].y $end \

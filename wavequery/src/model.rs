@@ -151,6 +151,34 @@ pub enum BitRange {
     Range(i64, i64),
 }
 
+impl BitRange {
+    /// The select a `$var` or an FST hierarchy name spells in brackets: `[i]`
+    /// or `[left:right]`, with whitespace allowed around each index. `None`
+    /// for anything else.
+    pub(crate) fn parse(select: &str) -> Option<Self> {
+        let indices = select.strip_prefix('[')?.strip_suffix(']')?;
+        if let Some((left, right)) = indices.split_once(':') {
+            Some(Self::Range(
+                left.trim().parse().ok()?,
+                right.trim().parse().ok()?,
+            ))
+        } else {
+            Some(Self::Index(indices.trim().parse().ok()?))
+        }
+    }
+
+    /// The width a range declares: the count of indices from one end to the
+    /// other, whichever direction they run, as a `u128` so the span between
+    /// the extreme signed indices is exact. `None` for a single index, which
+    /// does not say how wide its vector is.
+    pub(crate) fn span(self) -> Option<u128> {
+        match self {
+            Self::Index(_) => None,
+            Self::Range(left, right) => Some(u128::from(left.abs_diff(right)) + 1),
+        }
+    }
+}
+
 impl fmt::Display for BitRange {
     /// `[i]` for one bit; `[left:right]` as declared, so `[0:7]` is ascending.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
