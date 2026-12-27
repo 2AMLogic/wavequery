@@ -1469,6 +1469,30 @@ fn fst_files_are_detected_and_read_like_vcd() {
             "sample",
             vec!["--clock", "top.clk", "--signals", "top.valid"],
         ),
+        (
+            "delay",
+            vec![
+                "--trigger",
+                "top.clk",
+                "--response",
+                "top.ready",
+                "--trigger-edge",
+                "either",
+                "--response-edge",
+                "either",
+            ],
+        ),
+        (
+            "margin",
+            vec![
+                "--clock",
+                "top.clk",
+                "--data",
+                "top.count[7:0]",
+                "--edge",
+                "either",
+            ],
+        ),
         ("diff", vec!["--signals", "top.clk"]),
     ] {
         assert_eq!(
@@ -1627,12 +1651,46 @@ fn every_verb_runs_on_every_supported_combination() {
         ],
         vec!["measure", &file, "--signal", "top.monitor"],
         vec!["slew", &file, "--signal", "top.monitor"],
+        vec![
+            "delay",
+            &file,
+            "--trigger",
+            "top.monitor",
+            "--trigger-threshold",
+            "0",
+            "--response",
+            "top.clk",
+            "--response-edge",
+            "either",
+        ],
+        vec![
+            "margin",
+            &file,
+            "--clock",
+            "top.clk",
+            "--data",
+            "top.count[7:0]",
+            "--edge",
+            "either",
+        ],
     ] {
         ok(&args);
     }
     assert_eq!(
         err(&["--plot", "0", "info", &file], 1, "unsupported"),
         format!("`--plot` selects a plot of a SPICE rawfile; `{file}` is a VCD file")
+    );
+    err(
+        &[
+            "margin",
+            &fixture("tran_ascii.raw"),
+            "--clock",
+            "time",
+            "--data",
+            "v(out)",
+        ],
+        1,
+        "unsupported",
     );
 }
 
@@ -1808,6 +1866,74 @@ fn invalid_options_are_usage_errors() {
             vec!["--plot", "", "info", file],
             "`--plot` needs a plot index or name",
         ),
+        (vec!["delay", file], "`delay` needs `--trigger`"),
+        (
+            vec!["delay", file, "--trigger", "top.clk"],
+            "`delay` needs `--response`",
+        ),
+        (
+            vec![
+                "delay",
+                file,
+                "--trigger",
+                "top.clk",
+                "--response",
+                "top.clk",
+                "--limit",
+                "x",
+            ],
+            "`--limit` expects a non-negative whole number, got `x`",
+        ),
+        (
+            vec![
+                "delay",
+                file,
+                "--trigger",
+                "top.clk",
+                "--trigger-edge",
+                "sideways",
+                "--response",
+                "top.clk",
+            ],
+            "`--trigger-edge` expects rising, falling or either, got `sideways`",
+        ),
+        (
+            vec![
+                "delay",
+                file,
+                "--trigger",
+                "top.monitor",
+                "--trigger-threshold",
+                "inf",
+                "--response",
+                "top.clk",
+            ],
+            "`--trigger-threshold` expects a finite number, got `inf`",
+        ),
+        (vec!["margin", file], "`margin` needs `--clock`"),
+        (
+            vec!["margin", file, "--clock", "top.clk"],
+            "`margin` needs `--data`",
+        ),
+        (
+            vec![
+                "margin", file, "--clock", "top.clk", "--data", "top.clk", "--start", "1.5",
+            ],
+            "`--start` expects a non-negative whole tick, got `1.5`",
+        ),
+        (
+            vec![
+                "margin",
+                file,
+                "--clock",
+                "top.clk",
+                "--data",
+                "top.clk",
+                "--threshold",
+                "1",
+            ],
+            "`margin` takes no `--threshold`",
+        ),
     ] {
         assert_eq!(
             err(&args, 2, "invalid_arguments"),
@@ -1828,6 +1954,8 @@ fn invalid_options_are_usage_errors() {
         "transitions",
         "crossings",
         "measure",
+        "delay",
+        "margin",
     ] {
         assert!(help.contains(verb), "{verb}");
     }
@@ -3442,4 +3570,795 @@ fn slew_agrees_with_the_browser_harness() {
     let file = fixture("tran_ascii.raw");
     let (_, page) = ok(&["slew", &file, "--signal", "v(out)"]);
     assert_eq!(page["transition_time"], 4.399963592075687e-6);
+}
+
+/// `trig` rises at ticks 10, 20, 40 and 80; `resp` rises at 13, 26 and 40,
+/// written before `trig` at their shared tick.
+const DELAYED: &str = "$scope module top $end $var wire 1 ! trig $end $var wire 1 \" resp $end \
+     $upscope $end $enddefinitions $end \
+     #0 0! 0\" #10 1! #13 1\" #14 0! 0\" #20 1! #26 1\" #27 0! 0\" #40 1\" 1! #41 0! 0\" \
+     #80 1! #90";
+
+fn delay_args<'a>(file: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    with(
+        &[
+            "delay",
+            file,
+            "--trigger",
+            "top.trig",
+            "--response",
+            "top.resp",
+        ],
+        extra,
+    )
+}
+
+/// `[trigger, response, delay]` of every row.
+fn delays(document: &Value) -> Value {
+    document["delays"]
+        .as_array()
+        .expect("a delay list")
+        .iter()
+        .map(|row| json!([row["trigger"], row["response"], row["delay"]]))
+        .collect()
+}
+
+#[test]
+fn delay_pairs_each_trigger_with_the_next_response() {
+    let file = Scratch::write("delayed.vcd", DELAYED);
+    let file = file.arg();
+    let (stdout, mut document) = ok(&delay_args(&file, &[]));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":null,"#,
+            r#""trigger":{{"index":0,"name":"top.trig","edge":"rising","threshold":null}},"#,
+            r#""response":{{"index":1,"name":"top.resp","edge":"rising","threshold":null}},"#,
+            r#""start":0,"end":90,"limit":1000,"unmatched":1,"#,
+            r#""delay":{{"count":3,"min":0,"max":6,"mean":3,"min_at":40,"max_at":20}},"#,
+            r#""delays":[{{"trigger":10,"response":13,"delay":3}},{{"trigger":20,"response":26,"delay":6}},"#,
+            r#"{{"trigger":40,"response":40,"delay":0}}],"unmatched_triggers":[80],"truncated":false}}"#
+        ),
+        file
+    ) + "\n";
+    assert_eq!(stdout, expected);
+
+    // The order of the two signals' writes at tick 40 does not matter.
+    let other = Scratch::write("delayed.vcd", DELAYED.replace("#40 1\" 1!", "#40 1! 1\""));
+    let (_, mut page) = ok(&delay_args(&other.arg(), &[]));
+    without_file_and_format(&mut page);
+    without_file_and_format(&mut document);
+    assert_eq!(page, document);
+
+    // Each side takes its own direction.
+    let (_, page) = ok(&delay_args(
+        &file,
+        &["--trigger-edge", "either", "--response-edge", "falling"],
+    ));
+    assert_eq!(
+        delays(&page),
+        json!([
+            [10, 14, 4],
+            [14, 14, 0],
+            [20, 27, 7],
+            [27, 27, 0],
+            [40, 41, 1],
+            [41, 41, 0]
+        ])
+    );
+    assert_eq!(page["unmatched_triggers"], json!([80]));
+    assert_eq!(
+        page["delay"],
+        json!({"count": 6, "min": 0, "max": 7, "mean": 2, "min_at": 14, "max_at": 20})
+    );
+
+    // The window selects trigger edges, both ends included; a response is
+    // looked for from its trigger on.
+    let (_, page) = ok(&delay_args(&file, &["--start", "14", "--end", "79"]));
+    assert_eq!((&page["start"], &page["end"]), (&json!(14), &json!(79)));
+    assert_eq!(delays(&page), json!([[20, 26, 6], [40, 40, 0]]));
+    assert_eq!(page["unmatched"], 0);
+
+    // The lists stop at the limit; the summary and the counts do not.
+    let (_, page) = ok(&delay_args(&file, &["--limit", "2"]));
+    assert_eq!(delays(&page), json!([[10, 13, 3], [20, 26, 6]]));
+    assert_eq!(page["unmatched_triggers"], json!([80]));
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["delay"], document["delay"]);
+    // The worst delay lies outside the page, and the summary still says where.
+    let (_, page) = ok(&delay_args(&file, &["--limit", "1"]));
+    assert_eq!(delays(&page), json!([[10, 13, 3]]));
+    assert_eq!(
+        page["delay"],
+        json!({"count": 3, "min": 0, "max": 6, "mean": 3, "min_at": 40, "max_at": 20})
+    );
+    for (limit, rows, truncated) in [
+        ("3", json!([[10, 13, 3], [20, 26, 6], [40, 40, 0]]), false),
+        ("0", json!([]), true),
+    ] {
+        let (_, page) = ok(&delay_args(&file, &["--limit", limit]));
+        assert_eq!(delays(&page), rows, "limit {limit}");
+        assert_eq!(page["truncated"], truncated, "limit {limit}");
+        assert_eq!(page["unmatched"], 1, "limit {limit}");
+    }
+
+    // No trigger edge in the window: nothing measured and nothing unmatched.
+    let (_, page) = ok(&delay_args(&file, &["--start", "50", "--end", "70"]));
+    assert_eq!(page["delay"], Value::Null);
+    assert_eq!(page["unmatched"], 0);
+    assert_eq!(delays(&page), json!([]));
+    assert_eq!(page["truncated"], false);
+
+    // Several triggers before one response each pair with that response.
+    let file = Scratch::write(
+        "shared.vcd",
+        "$var wire 1 ! t $end $var wire 1 \" r $end $enddefinitions $end \
+         #0 0! 0\" #10 1! #12 0! #14 1! #15 1\" #20",
+    );
+    let (_, page) = ok(&delay_args(
+        &file.arg(),
+        &[
+            "--trigger",
+            "t",
+            "--response",
+            "r",
+            "--trigger-edge",
+            "either",
+            "--response-edge",
+            "either",
+        ],
+    ));
+    assert_eq!(
+        delays(&page),
+        json!([[10, 15, 5], [12, 15, 3], [14, 15, 1]])
+    );
+    assert_eq!(
+        page["delay"],
+        json!({"count": 3, "min": 1, "max": 5, "mean": 3, "min_at": 14, "max_at": 10})
+    );
+
+    // The unmatched triggers are a list of their own, cut at the same limit.
+    let file = Scratch::write(
+        "lonely.vcd",
+        "$var wire 1 ! t $end $var wire 1 \" r $end $enddefinitions $end \
+         #0 0! 0\" #10 1! #11 0! #20 1! #21 0! #30 1! #40",
+    );
+    let (_, page) = ok(&[
+        "delay",
+        &file.arg(),
+        "--trigger",
+        "t",
+        "--response",
+        "r",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(delays(&page), json!([]));
+    assert_eq!(page["unmatched_triggers"], json!([10]));
+    assert_eq!(page["unmatched"], 3);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["delay"], Value::Null);
+}
+
+#[test]
+fn delay_takes_only_clean_edges_of_the_final_tick_values() {
+    // `t`: x to 1 is no edge; the final values of ticks 3 and 4 are 0 and 1.
+    // `r`: every change into or out of x and z is no edge, so 0 to 1 at 14
+    // is its only one.
+    let file = Scratch::write(
+        "unknown.vcd",
+        "$var wire 1 ! t $end $var wire 1 \" r $end $enddefinitions $end \
+         #0 x! z\" #1 1! #2 0! #3 1! 0! #4 0! 1! 0! 1! #5 0\" #7 x\" #9 1\" #10 z\" #12 0\" #14 1\"",
+    );
+    let file = file.arg();
+    let args = [
+        "delay",
+        &file,
+        "--trigger",
+        "t",
+        "--response",
+        "r",
+        "--trigger-edge",
+        "either",
+        "--response-edge",
+        "either",
+    ];
+    let (_, page) = ok(&args);
+    assert_eq!(delays(&page), json!([[2, 14, 12], [4, 14, 10]]));
+    assert_eq!(page["unmatched"], 0);
+    assert_eq!(page["delay"]["max_at"], 2);
+    // Rising edges only: neither x to 1 nor z to 0 counts.
+    let (_, page) = ok(&with(
+        &args,
+        &["--trigger-edge", "rising", "--response-edge", "rising"],
+    ));
+    assert_eq!(delays(&page), json!([[4, 14, 10]]));
+    let (_, page) = ok(&with(&args, &["--response-edge", "falling"]));
+    assert_eq!(delays(&page), json!([]));
+    assert_eq!(page["unmatched"], 2);
+}
+
+#[test]
+fn delay_keeps_large_ticks_and_durations_exact() {
+    let file = Scratch::write(
+        "large.vcd",
+        "$var wire 1 ! t $end $var wire 1 \" r $end $enddefinitions $end \
+         #0 0! 0\" #9007199254740993 1! #9007199254740995 1\" #9007199254740996 0! 0\" \
+         #9007199254741000 1! #9007199254741003 1\" #9007199254741004 0! 0\" \
+         #9007199254741010 1! #9007199254741012 1\" #9007199254741013 0! 0\" \
+         #18446744073709551615",
+    );
+    let args = ["delay", &file.arg(), "--trigger", "t", "--response", "r"];
+    let (_, page) = ok(&args);
+    assert_eq!(page["end"], 18446744073709551615u64);
+    assert_eq!(
+        delays(&page),
+        json!([
+            [9007199254740993u64, 9007199254740995u64, 2],
+            [9007199254741000u64, 9007199254741003u64, 3],
+            [9007199254741010u64, 9007199254741012u64, 2]
+        ])
+    );
+    for (field, expected) in [
+        ("min", json!(2)),
+        ("max", json!(3)),
+        ("min_at", json!(9007199254740993u64)),
+        ("max_at", json!(9007199254741000u64)),
+    ] {
+        assert_eq!(page["delay"][field], expected, "{field}");
+    }
+    close(&page["delay"]["mean"], 7.0 / 3.0);
+    // A mean keeps its fraction of a tick when it has one, and is whole
+    // ticks otherwise.
+    let (_, page) = ok(&with(&args, &["--end", "9007199254741004"]));
+    assert_eq!(page["delay"]["mean"], json!(2.5));
+    let (_, page) = ok(&with(&args, &["--end", "9007199254740996"]));
+    assert_eq!(page["delay"]["mean"], json!(2));
+    assert!(page["delay"]["mean"].is_u64());
+}
+
+/// A transient rawfile of `v(in)` and `v(out)` at times 0, 4 and 8.
+fn delayed_raw(binary: bool) -> Scratch {
+    let points: Vec<Vec<Sample>> = [[0.0, 0.0, 0.0], [4.0, 2.0, 0.0], [8.0, 2.0, 2.0]]
+        .iter()
+        .map(|point| point.iter().map(|&value| Sample::Real(value)).collect())
+        .collect();
+    Scratch::write(
+        "delayed.raw",
+        raw_file(
+            "Transient Analysis",
+            &[
+                ("time", "time"),
+                ("v(in)", "voltage"),
+                ("v(out)", "voltage"),
+            ],
+            &points,
+            binary,
+        ),
+    )
+}
+
+#[test]
+fn delay_interpolates_the_crossings_of_real_signals() {
+    let thresholds = ["--trigger-threshold", "1", "--response-threshold", "1.5"];
+    for binary in [true, false] {
+        let file = delayed_raw(binary);
+        let args = [
+            "delay",
+            &file.arg(),
+            "--trigger",
+            "v(in)",
+            "--response",
+            "v(out)",
+        ];
+        let (stdout, page) = ok(&with(&args, &thresholds));
+        assert_eq!(
+            page["trigger"],
+            json!({"index": 1, "name": "v(in)", "edge": "rising", "threshold": 1.0})
+        );
+        assert_eq!(
+            page["response"],
+            json!({"index": 2, "name": "v(out)", "edge": "rising", "threshold": 1.5})
+        );
+        assert_eq!((&page["start"], &page["end"]), (&json!(0.0), &json!(8.0)));
+        assert_eq!(delays(&page), json!([[2.0, 7.0, 5.0]]));
+        assert_eq!(
+            page["delay"],
+            json!({"count": 1, "min": 5.0, "max": 5.0, "mean": 5.0, "min_at": 2.0, "max_at": 2.0})
+        );
+        assert!(
+            stdout.contains(r#""delays":[{"trigger":2.0,"response":7.0,"delay":5.0}]"#),
+            "{stdout}"
+        );
+        // The window selects the trigger crossings; the response is read
+        // wherever it falls.
+        let (_, page) = ok(&with(&with(&args, &thresholds), &["--end", "1.5"]));
+        assert_eq!((&page["start"], &page["end"]), (&json!(0.0), &json!(1.5)));
+        assert_eq!(delays(&page), json!([]));
+        assert_eq!(page["delay"], Value::Null);
+        let (_, page) = ok(&with(&with(&args, &thresholds), &["--start", "2"]));
+        assert_eq!(delays(&page), json!([[2.0, 7.0, 5.0]]));
+        err(
+            &with(&with(&args, &thresholds), &["--start", "3", "--end", "2"]),
+            1,
+            "invalid_window",
+        );
+        // Both sides of one signal, at two levels: the 10 % and 90 % points
+        // of the ramp of `v(in)`.
+        let args = [
+            "delay",
+            &file.arg(),
+            "--trigger",
+            "v(in)",
+            "--response",
+            "v(in)",
+        ];
+        let (_, page) = ok(&with(
+            &args,
+            &["--trigger-threshold", "0.2", "--response-threshold", "1.8"],
+        ));
+        close(&page["delays"][0]["trigger"], 0.4);
+        close(&page["delays"][0]["response"], 3.6);
+        close(&page["delays"][0]["delay"], 3.2);
+    }
+}
+
+#[test]
+fn delay_pairs_a_one_bit_signal_with_a_real_one() {
+    // `in` is sampled at ticks 0, 4 and 8, `out` at 0 and 8.
+    let file = Scratch::write(
+        "mixed.vcd",
+        "$var real 64 ! in $end $var real 64 \" out $end $var wire 1 # clk $end \
+         $enddefinitions $end #0 r0 ! r0 \" 0# #4 r2 ! #5 1# #6 0# #8 r2 ! r2 \" #10 1# #12 0# \
+         #20 1# #22 0# #30",
+    );
+    let file = file.arg();
+    let thresholds = ["--trigger-threshold", "1", "--response-threshold", "1.5"];
+    let (_, page) = ok(&with(
+        &["delay", &file, "--trigger", "in", "--response", "out"],
+        &thresholds,
+    ));
+    assert_eq!(delays(&page), json!([[2.0, 6.0, 4.0]]));
+    assert_eq!((&page["start"], &page["end"]), (&json!(0.0), &json!(8.0)));
+    // The window of a real trigger is read as `crossings` reads it.
+    let (_, page) = ok(&with(
+        &["delay", &file, "--trigger", "in", "--response", "out"],
+        &with(&thresholds, &["--start", "2.5"]),
+    ));
+    assert_eq!(delays(&page), json!([]));
+
+    // A one-bit trigger keeps its tick window; the real response is a
+    // floating-point time.
+    let bit_to_real = [
+        "delay",
+        &file,
+        "--trigger",
+        "clk",
+        "--response",
+        "out",
+        "--response-threshold",
+        "1.5",
+    ];
+    // `out` crosses once, after the first clock edge and before the others.
+    let (_, page) = ok(&bit_to_real);
+    assert_eq!(page["trigger"]["threshold"], Value::Null);
+    assert_eq!((&page["start"], &page["end"]), (&json!(0), &json!(30)));
+    assert_eq!(delays(&page), json!([[5, 6.0, 1.0]]));
+    assert_eq!(page["unmatched"], 2);
+    assert_eq!(page["unmatched_triggers"], json!([10, 20]));
+    let (_, page) = ok(&with(&bit_to_real, &["--start", "10"]));
+    assert_eq!(delays(&page), json!([]));
+    err(
+        &with(&bit_to_real, &["--start", "1.5"]),
+        2,
+        "invalid_arguments",
+    );
+    // A real trigger with a one-bit response.
+    let (_, page) = ok(&with(
+        &[
+            "delay",
+            &file,
+            "--trigger",
+            "in",
+            "--response",
+            "clk",
+            "--response-edge",
+            "either",
+        ],
+        &["--trigger-threshold", "1"],
+    ));
+    assert_eq!(delays(&page), json!([[2.0, 5, 3.0]]));
+    // A one-bit signal against itself: rising edges to the next falling one.
+    let (_, page) = ok(&with(
+        &[
+            "delay",
+            &file,
+            "--trigger",
+            "clk",
+            "--response",
+            "clk",
+            "--start",
+            "10",
+        ],
+        &["--response-edge", "falling"],
+    ));
+    assert_eq!(delays(&page), json!([[10, 12, 2], [20, 22, 2]]));
+    assert_eq!(page["unmatched"], 0);
+}
+
+#[test]
+fn delay_refuses_what_it_cannot_measure() {
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let counter = scratch.arg();
+    let both = [
+        "delay",
+        &counter,
+        "--trigger",
+        "top.monitor",
+        "--response",
+        "top.monitor",
+    ];
+    assert_eq!(
+        err(&both, 2, "invalid_arguments"),
+        "`delay` needs `--trigger-threshold` for the real signal `top.monitor`"
+    );
+    assert_eq!(
+        err(
+            &with(&both, &["--trigger-threshold", "0"]),
+            2,
+            "invalid_arguments"
+        ),
+        "`delay` needs `--response-threshold` for the real signal `top.monitor`"
+    );
+    let message = err(
+        &with(
+            &[
+                "delay",
+                &counter,
+                "--trigger",
+                "top.clk",
+                "--response",
+                "top.clk",
+            ],
+            &["--response-threshold", "0"],
+        ),
+        1,
+        "unsupported",
+    );
+    assert!(
+        message.contains("`--response-threshold` applies to a real signal"),
+        "{message}"
+    );
+    let message = err(
+        &[
+            "delay",
+            &counter,
+            "--trigger",
+            "top.sink.data[0:7]",
+            "--response",
+            "top.clk",
+        ],
+        1,
+        "unsupported",
+    );
+    assert!(message.contains("is a 8-bit wire"), "{message}");
+    let levels = ["--trigger-threshold", "0", "--response-threshold", "0"];
+    err(
+        &with(&both, &with(&levels, &["--start", "9", "--end", "1"])),
+        1,
+        "invalid_window",
+    );
+    err(&with(&both, &["--start", "1.5"]), 2, "invalid_arguments");
+
+    let dc = fixture("dc_ascii.raw");
+    let ac = fixture("ac_ascii.raw");
+    let levels = ["--trigger-threshold", "0.5", "--response-threshold", "0.5"];
+    let dc = ["delay", &dc, "--trigger", "v(in)", "--response", "i(v1)"];
+    let message = err(&with(&dc, &levels), 1, "unsupported");
+    assert!(message.contains("needs a time scale"), "{message}");
+    let ac = ["delay", &ac, "--trigger", "v(out)", "--response", "v(out)"];
+    err(&with(&ac, &levels), 1, "complex_signal");
+
+    // A one-bit edge beyond 2^53 ticks has no exact floating-point time.
+    let file = Scratch::write(
+        "large.vcd",
+        "$var wire 1 ! t $end $var real 64 \" r $end $enddefinitions $end \
+         #0 0! r0 \" #9007199254740993 1! #9007199254740995 r1 \" #18446744073709551615",
+    );
+    let message = err(
+        &[
+            "delay",
+            &file.arg(),
+            "--trigger",
+            "t",
+            "--response",
+            "r",
+            "--response-threshold",
+            "0.5",
+        ],
+        1,
+        "coordinate_precision",
+    );
+    assert!(message.contains("9007199254740995"), "{message}");
+}
+
+/// `clk` rises at ticks 10 and 20; `data` changes at 7, 14, 18 and 23.
+const MARGINED: &str = "$timescale 1 ns $end $scope module top $end $var wire 1 ! clk $end \
+     $var wire 2 \" data [1:0] $end $upscope $end $enddefinitions $end \
+     $dumpvars 0! b00 \" $end \
+     #7 b01 \" #10 1! #11 0! #14 b10 \" #18 b11 \" #20 1! #23 b00 \" #25 0! #30";
+
+fn margin_args<'a>(file: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    with(
+        &[
+            "margin",
+            file,
+            "--clock",
+            "top.clk",
+            "--data",
+            "top.data[1:0]",
+        ],
+        extra,
+    )
+}
+
+/// `[at, setup, hold]` of every row.
+fn margins(document: &Value) -> Value {
+    document["rows"]
+        .as_array()
+        .expect("a row list")
+        .iter()
+        .map(|row| json!([row["at"], row["setup"], row["hold"]]))
+        .collect()
+}
+
+#[test]
+fn margin_measures_setup_and_hold_at_each_clock_edge() {
+    let file = Scratch::write("margin.vcd", MARGINED);
+    let file = file.arg();
+    let (stdout, document) = ok(&margin_args(&file, &[]));
+    let expected = format!(
+        concat!(
+            r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":1,"unit":"ns"}},"#,
+            r#""clock":{{"index":0,"name":"top.clk"}},"data":{{"index":1,"name":"top.data[1:0]"}},"#,
+            r#""edge":"rising","start":0,"end":30,"limit":1000,"edges":2,"#,
+            r#""setup":{{"count":2,"min":2,"max":3,"mean":2.5,"min_at":20,"max_at":10}},"#,
+            r#""hold":{{"count":2,"min":3,"max":4,"mean":3.5,"min_at":20,"max_at":10}},"#,
+            r#""rows":[{{"at":10,"setup":3,"hold":4}},{{"at":20,"setup":2,"hold":3}}],"truncated":false}}"#
+        ),
+        file
+    ) + "\n";
+    assert_eq!(stdout, expected);
+
+    // Both window ends are included.
+    let (_, page) = ok(&margin_args(&file, &["--start", "10", "--end", "20"]));
+    assert_eq!((&page["start"], &page["end"]), (&json!(10), &json!(20)));
+    assert_eq!(margins(&page), json!([[10, 3, 4], [20, 2, 3]]));
+    // No clock edge in the window: an empty answer.
+    let (_, page) = ok(&margin_args(&file, &["--start", "21", "--end", "24"]));
+    assert_eq!(page["edges"], 0);
+    assert_eq!(page["setup"], Value::Null);
+    assert_eq!(page["hold"], Value::Null);
+    assert_eq!(page["rows"], json!([]));
+    assert_eq!(page["truncated"], false);
+
+    // The falling edges at 11 and 25. The data changed 4 and 2 ticks before
+    // them and 3 ticks after the first; the second has no later change.
+    let (_, page) = ok(&margin_args(&file, &["--edge", "falling"]));
+    assert_eq!(page["edge"], "falling");
+    assert_eq!(margins(&page), json!([[11, 4, 3], [25, 2, null]]));
+    assert_eq!(
+        page["setup"],
+        json!({"count": 2, "min": 2, "max": 4, "mean": 3, "min_at": 25, "max_at": 11})
+    );
+    assert_eq!(
+        page["hold"],
+        json!({"count": 1, "min": 3, "max": 3, "mean": 3, "min_at": 11, "max_at": 11})
+    );
+    let (_, page) = ok(&margin_args(&file, &["--edge", "either"]));
+    assert_eq!(page["edges"], 4);
+
+    // The rows stop at the limit; the summaries cover every edge.
+    let (_, page) = ok(&margin_args(&file, &["--limit", "1"]));
+    assert_eq!(page["rows"], json!([{"at": 10, "setup": 3, "hold": 4}]));
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["edges"], 2);
+    assert_eq!(page["setup"], document["setup"]);
+    assert_eq!(page["hold"], document["hold"]);
+    for (limit, truncated) in [("2", false), ("0", true)] {
+        let (_, page) = ok(&margin_args(&file, &["--limit", limit]));
+        assert_eq!(page["truncated"], truncated, "limit {limit}");
+        assert_eq!(page["edges"], 2, "limit {limit}");
+    }
+}
+
+#[test]
+fn margin_reads_unknown_data_and_final_tick_values() {
+    // `d` is unknown until 8, known from 8 until it turns unknown at 14,
+    // known from 16 until 30, and unknown again from 30 on.
+    let file = Scratch::write(
+        "unknown.vcd",
+        "$var wire 1 ! c $end $var wire 2 \" d [1:0] $end $enddefinitions $end \
+         #0 0! bx1 \" #8 b01 \" #10 1! #11 0! #14 b1x \" #16 b00 \" #20 1! #21 0! \
+         #25 1! #26 0! b01 \" #30 bx1 \" #32 1! #33 0! #40",
+    );
+    let args = ["margin", &file.arg(), "--clock", "c", "--data", "d[1:0]"];
+    let (_, page) = ok(&args);
+    // The data is unknown at 32, so no time there is known stable time.
+    assert_eq!(
+        margins(&page),
+        json!([[10, 2, 4], [20, 4, 6], [25, 9, 1], [32, null, null]])
+    );
+    assert_eq!(
+        page["setup"],
+        json!({"count": 3, "min": 2, "max": 9, "mean": 5, "min_at": 10, "max_at": 25})
+    );
+    let hold = &page["hold"];
+    assert_eq!(
+        json!({"count": hold["count"], "min": hold["min"], "max": hold["max"], "min_at": hold["min_at"], "max_at": hold["max_at"]}),
+        json!({"count": 3, "min": 1, "max": 6, "min_at": 25, "max_at": 20})
+    );
+    close(&hold["mean"], 11.0 / 3.0);
+    assert_eq!(page["edges"], 4);
+
+    // A change at the tick of an edge is its last and its next change, so it
+    // gives a setup of 0 and a hold of 0. Writes at one tick count once, by
+    // their final value.
+    let file = Scratch::write(
+        "at.vcd",
+        "$var wire 1 ! c $end $var wire 1 \" d $end $enddefinitions $end \
+         #0 0! 1\" #10 1! 1\" 0\" 1\" #11 0! #14 0\" 1\" 0\" #15 1! #16 0! #20 1! 1\" #21 0! \
+         #22 1\" 0\" 1\" #26 0\" #30",
+    );
+    let (_, page) = ok(&["margin", &file.arg(), "--clock", "c", "--data", "d"]);
+    assert_eq!(margins(&page), json!([[10, 10, 4], [15, 1, 5], [20, 0, 0]]));
+    assert_eq!(page["setup"]["min_at"], 20);
+    assert_eq!(page["hold"]["min_at"], 20);
+    assert_eq!(page["hold"]["max_at"], 15);
+
+    // An edge before the data is first written measures nothing; an edge
+    // after its last change has a setup and no hold. The first write counts
+    // as the start of the data's first stable time.
+    let file = Scratch::write(
+        "late.vcd",
+        "$var wire 1 ! c $end $var wire 1 \" d $end $enddefinitions $end \
+         #0 0! #5 1! #6 0! #7 1\" #10 1! #11 0! #20 1! #30",
+    );
+    let (_, page) = ok(&["margin", &file.arg(), "--clock", "c", "--data", "d"]);
+    assert_eq!(
+        margins(&page),
+        json!([[5, null, null], [10, 3, null], [20, 13, null]])
+    );
+    assert_eq!(
+        page["setup"],
+        json!({"count": 2, "min": 3, "max": 13, "mean": 8, "min_at": 10, "max_at": 20})
+    );
+    assert_eq!(page["hold"], Value::Null);
+}
+
+#[test]
+fn margin_refuses_what_it_cannot_measure() {
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let counter = scratch.arg();
+    let refuse = |clock: &str, data: &str| {
+        err(
+            &["margin", &counter, "--clock", clock, "--data", data],
+            1,
+            "unsupported",
+        )
+    };
+    assert_eq!(
+        refuse("top.count[7:0]", "top.clk"),
+        "`top.count[7:0]` is 8 bits wide; a clock is a one-bit signal"
+    );
+    assert_eq!(
+        refuse("top.monitor", "top.clk"),
+        "`top.monitor` is a real signal; a clock is a one-bit signal"
+    );
+    assert_eq!(
+        refuse("top.clk", "top.monitor"),
+        format!(
+            "`top.monitor` of `{}` is a real signal; the data of `margin` is a logic signal",
+            counter
+        )
+    );
+    assert!(refuse("top.clk", "top.sink.sensed").contains("is a real signal"));
+    let message = err(
+        &[
+            "margin",
+            &fixture("tran_ascii.raw"),
+            "--clock",
+            "time",
+            "--data",
+            "v(out)",
+        ],
+        1,
+        "unsupported",
+    );
+    assert!(message.contains("reads VCD files"), "{message}");
+    err(
+        &[
+            "margin",
+            &counter,
+            "--clock",
+            "top.clk",
+            "--data",
+            "top.count[15:8]",
+        ],
+        1,
+        "unknown_signal",
+    );
+    err(
+        &[
+            "margin",
+            &counter,
+            "--clock",
+            "top.clk",
+            "--data",
+            "top.count[7:0]",
+            "--start",
+            "9",
+            "--end",
+            "1",
+        ],
+        1,
+        "invalid_window",
+    );
+}
+
+/// The trace the crate README shows for `delay` and `margin`.
+fn readme_hand_vcd() -> String {
+    let readme = include_str!("../README.md");
+    let after = readme
+        .split("save it as `hand.vcd`:")
+        .nth(1)
+        .expect("the README shows the trace");
+    let mut text = after
+        .lines()
+        .skip_while(|line| !line.starts_with("    "))
+        .take_while(|line| line.starts_with("    "))
+        .map(|line| &line[4..])
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    text
+}
+
+#[test]
+fn readme_examples_of_delay_and_margin_match() {
+    let file = Scratch::write("hand.vcd", readme_hand_vcd());
+    let file = file.arg();
+    let (stdout, _) = ok(&[
+        "delay",
+        &file,
+        "--trigger",
+        "top.req",
+        "--response",
+        "top.ack",
+    ]);
+    assert_eq!(
+        stdout,
+        concat!(
+            r#"{"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"trigger":{"index":1,"name":"top.req","edge":"rising","threshold":null},"response":{"index":2,"name":"top.ack","edge":"rising","threshold":null},"start":0,"end":40,"limit":1000,"unmatched":0,"#,
+            r#""delay":{"count":2,"min":7,"max":8,"mean":7.5,"min_at":26,"max_at":5},"delays":[{"trigger":5,"response":13,"delay":8},{"trigger":26,"response":33,"delay":7}],"unmatched_triggers":[],"truncated":false}"#
+        )
+        .replace("hand.vcd", &file)
+        + "\n"
+    );
+    let (stdout, _) = ok(&[
+        "margin",
+        &file,
+        "--clock",
+        "top.clk",
+        "--data",
+        "top.data[1:0]",
+    ]);
+    assert_eq!(
+        stdout,
+        concat!(
+            r#"{"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"clock":{"index":0,"name":"top.clk"},"data":{"index":3,"name":"top.data[1:0]"},"edge":"rising","start":0,"end":40,"limit":1000,"edges":2,"#,
+            r#""setup":{"count":2,"min":0,"max":5,"mean":2.5,"min_at":20,"max_at":10},"hold":{"count":2,"min":0,"max":10,"mean":5,"min_at":20,"max_at":10},"rows":[{"at":10,"setup":5,"hold":10},{"at":20,"setup":0,"hold":0}],"truncated":false}"#
+        )
+        .replace("hand.vcd", &file)
+        + "\n"
+    );
 }

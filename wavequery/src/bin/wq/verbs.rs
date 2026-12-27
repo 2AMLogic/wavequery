@@ -1,8 +1,8 @@
 //! The single-file verbs: what each asks of a file and how the answer is shaped.
 
-use crate::args::{Bound, Verb};
+use crate::args::{Bound, Delay, Margin, Side, Verb};
 use crate::diagnostic::{Code, Diagnostic};
-use crate::json::{sample, Context, Coordinate, Number, Sample};
+use crate::json::{sample, Context, Coordinate, Number, Quantity, Sample};
 use crate::source::{in_scope, Data, Raw, Source, Vcd, VcdSelection};
 use num_rational::BigRational;
 use serde::ser::SerializeStruct;
@@ -11,11 +11,11 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt::Display;
 use wavequery::analog::{
-    self, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
+    self, CrossingsIter, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
 };
-use wavequery::model::{BitRange, Logic, Transition, Value, VarKind};
+use wavequery::model::{BitRange, Logic, SignalId, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
-use wavequery::sample::{sample as sample_edges, Reading};
+use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
 use wavequery::spice_raw::{Plot, Signal};
 
 pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
@@ -108,6 +108,8 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
                 end: end.as_ref(),
             },
         ),
+        Verb::Delay(query) => delay(source, query),
+        Verb::Margin(query) => margin(source, query),
         Verb::Diff(_) => unreachable!("`diff` reads two files; see `compare`"),
     }
 }
@@ -127,6 +129,8 @@ enum Report<'a> {
     Measure(Measure<'a>),
     Slew(Slew<'a>),
     Period(Box<Period<'a>>),
+    Delay(DelayReport<'a>),
+    Margin(MarginReport<'a>),
 }
 
 #[derive(Serialize)]
@@ -425,6 +429,87 @@ impl From<Spread> for SpreadOut {
             mean: Number(spread.mean),
         }
     }
+}
+
+#[derive(Serialize)]
+struct DelayReport<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    trigger: SideOut,
+    response: SideOut,
+    /// The window of the trigger edges: whole ticks for a one-bit trigger,
+    /// else the sampled range unless given; `null` without samples.
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
+    limit: usize,
+    /// Every trigger edge without a response at or after it, listed or not.
+    unmatched: u64,
+    /// `null` when no trigger has a response.
+    delay: Option<Summary>,
+    /// Ordered by trigger time.
+    delays: Vec<DelayRow>,
+    /// Ordered by time.
+    unmatched_triggers: Vec<Coordinate>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SideOut {
+    index: usize,
+    name: String,
+    edge: &'static str,
+    /// `null` for a one-bit signal.
+    threshold: Option<Number>,
+}
+
+#[derive(Serialize)]
+struct DelayRow {
+    trigger: Coordinate,
+    response: Coordinate,
+    delay: Quantity,
+}
+
+#[derive(Serialize)]
+struct MarginReport<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    clock: SliceSignal,
+    data: SliceSignal,
+    edge: &'static str,
+    start: u64,
+    end: u64,
+    limit: usize,
+    /// The selected clock edges, listed or not.
+    edges: u64,
+    /// `null` when the data is unknown or not yet written at every edge.
+    setup: Option<Summary>,
+    /// `null` when no edge has known data and a later data change.
+    hold: Option<Summary>,
+    /// One per selected clock edge, in time order.
+    rows: Vec<MarginRow>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct MarginRow {
+    at: u64,
+    /// `null` when the data is unknown at the edge or was not written before it.
+    setup: Option<Quantity>,
+    /// `null` when the data is unknown at the edge or never changes after it.
+    hold: Option<Quantity>,
+}
+
+/// The count, extremes and mean of some durations, and where each extreme
+/// was measured.
+#[derive(Serialize)]
+struct Summary {
+    count: u64,
+    min: Quantity,
+    max: Quantity,
+    mean: Quantity,
+    /// The first, in time order, of the edges with the least duration.
+    min_at: Coordinate,
+    max_at: Coordinate,
 }
 
 fn info<'a>(source: &'a Source, limit: usize) -> Report<'a> {
@@ -1365,6 +1450,659 @@ fn with_starts<T>(
     }
 }
 
+/// One edge that `delay` pairs: its time on the axis, and how the document
+/// writes that time.
+#[derive(Clone, Copy)]
+struct Moment<T> {
+    at: T,
+    coordinate: Coordinate,
+}
+
+/// The durations between two events of one axis: how they add up and how
+/// the document writes them.
+trait Span: Copy + PartialOrd {
+    /// A running total of durations.
+    type Total: Copy;
+    /// The total of no durations.
+    const NOTHING: Self::Total;
+    /// This duration added to a total.
+    fn added(self, total: Self::Total) -> Self::Total;
+    /// The mean of `count` durations that total `total` and lie between
+    /// `min` and `max`.
+    fn mean(total: Self::Total, count: u64, min: Self, max: Self) -> Quantity;
+    fn written(self) -> Quantity;
+}
+
+/// Whole ticks, subtracted exactly however large, with a total that cannot
+/// overflow. A mean is whole ticks when it can be, and a number otherwise.
+impl Span for u64 {
+    type Total = u128;
+    const NOTHING: Self::Total = 0;
+    fn added(self, total: Self::Total) -> Self::Total {
+        total + u128::from(self)
+    }
+    fn mean(total: Self::Total, count: u64, _min: Self, _max: Self) -> Quantity {
+        let count = u128::from(count);
+        match (total / count, total % count) {
+            // A whole mean of tick counts is itself a tick count, at most the greatest.
+            (whole, 0) => Quantity::Ticks(whole as u64),
+            _ => Quantity::Real(total as f64 / count as f64),
+        }
+    }
+    fn written(self) -> Quantity {
+        Quantity::Ticks(self)
+    }
+}
+
+/// Floating-point time: a duration is the difference of two event times.
+impl Span for f64 {
+    type Total = f64;
+    const NOTHING: Self::Total = 0.0;
+    fn added(self, total: Self::Total) -> Self::Total {
+        total + self
+    }
+    fn mean(total: Self::Total, count: u64, min: Self, max: Self) -> Quantity {
+        // Rounding of the total must not put the mean outside the extremes.
+        Quantity::Real((total / count as f64).clamp(min, max))
+    }
+    fn written(self) -> Quantity {
+        Quantity::Real(self)
+    }
+}
+
+/// The durations measured so far: how many, their total and their extremes.
+struct Tally<S: Span> {
+    count: u64,
+    total: S::Total,
+    /// The least and the greatest duration, and where each was measured.
+    min: Option<(S, Coordinate)>,
+    max: Option<(S, Coordinate)>,
+}
+
+impl<S: Span> Tally<S> {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            total: S::NOTHING,
+            min: None,
+            max: None,
+        }
+    }
+
+    /// Adds a duration measured at `at`. Of equal extremes, the first
+    /// measured is kept.
+    fn push(&mut self, span: S, at: Coordinate) {
+        self.count += 1;
+        self.total = span.added(self.total);
+        if self.min.is_none_or(|(least, _)| span < least) {
+            self.min = Some((span, at));
+        }
+        if self.max.is_none_or(|(most, _)| span > most) {
+            self.max = Some((span, at));
+        }
+    }
+
+    /// `None` until a duration is measured.
+    fn summary(self) -> Option<Summary> {
+        let ((least, min_at), (most, max_at)) = (self.min?, self.max?);
+        Some(Summary {
+            count: self.count,
+            min: least.written(),
+            max: most.written(),
+            mean: S::mean(self.total, self.count, least, most),
+            min_at,
+            max_at,
+        })
+    }
+}
+
+/// What pairing the triggers of a `delay` query with responses found.
+struct Found<S: Span> {
+    tally: Tally<S>,
+    /// Every trigger without a response at or after it, listed or not.
+    unmatched: u64,
+    /// Whether the limit cut the delays or the unmatched triggers.
+    truncated: bool,
+}
+
+impl<S: Span> Found<S> {
+    /// This pairing as the document reports it, over every delay measured.
+    fn report(
+        self,
+        rows: Vec<DelayRow>,
+        unmatched_triggers: Vec<Coordinate>,
+        start: Option<Coordinate>,
+        end: Option<Coordinate>,
+    ) -> Paired {
+        Paired {
+            summary: self.tally.summary(),
+            unmatched: self.unmatched,
+            truncated: self.truncated,
+            rows,
+            unmatched_triggers,
+            start,
+            end,
+        }
+    }
+}
+
+/// The result of pairing on either axis, with the trigger window as reported.
+struct Paired {
+    summary: Option<Summary>,
+    unmatched: u64,
+    truncated: bool,
+    /// Ordered by trigger time, up to the limit.
+    rows: Vec<DelayRow>,
+    /// The unmatched triggers, in time order, up to the limit.
+    unmatched_triggers: Vec<Coordinate>,
+    start: Option<Coordinate>,
+    end: Option<Coordinate>,
+}
+
+/// Pairs each trigger with the first response at or after it. A response is
+/// the next one of every trigger it follows, so it pairs with each of them.
+/// Both sequences are in nondecreasing time order; `between` gives the
+/// duration from a trigger to its response.
+fn pair_delays<T, S>(
+    triggers: &mut dyn Iterator<Item = Moment<T>>,
+    responses: &mut dyn Iterator<Item = Moment<T>>,
+    between: impl Fn(T, T) -> S,
+    limit: usize,
+) -> (Found<S>, Vec<DelayRow>, Vec<Coordinate>)
+where
+    T: Copy + PartialOrd,
+    S: Span,
+{
+    let mut found = Found {
+        tally: Tally::new(),
+        unmatched: 0,
+        truncated: false,
+    };
+    let mut rows = Vec::new();
+    let mut unmatched = Vec::new();
+    let mut next = responses.next();
+    for trigger in triggers {
+        while next.is_some_and(|response| response.at < trigger.at) {
+            next = responses.next();
+        }
+        let Some(response) = next else {
+            found.unmatched += 1;
+            if unmatched.len() < limit {
+                unmatched.push(trigger.coordinate);
+            } else {
+                found.truncated = true;
+            }
+            continue;
+        };
+        let delay = between(trigger.at, response.at);
+        found.tally.push(delay, trigger.coordinate);
+        if rows.len() < limit {
+            rows.push(DelayRow {
+                trigger: trigger.coordinate,
+                response: response.coordinate,
+                delay: delay.written(),
+            });
+        } else {
+            found.truncated = true;
+        }
+    }
+    (found, rows, unmatched)
+}
+
+/// One side of a `delay` query, resolved against the file.
+enum SideSource<'a> {
+    /// A one-bit signal: its clean edges are the events.
+    Bit { name: String, signal: SignalId },
+    /// A real signal: its crossings of a threshold are the events.
+    Real {
+        name: String,
+        wave: Wave<'a>,
+        threshold: f64,
+    },
+}
+
+impl SideSource<'_> {
+    fn into_name(self) -> String {
+        match self {
+            Self::Bit { name, .. } | Self::Real { name, .. } => name,
+        }
+    }
+}
+
+/// The window of whole ticks that selects edges, defaulting to the whole file.
+fn tick_window(
+    source: &Source,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+) -> Result<(u64, u64), Diagnostic> {
+    let vcd = source.vcd("delay")?;
+    let tick = |bound: Option<&Bound>, flag| bound.map(|b| b.tick(flag)).transpose();
+    let start = tick(start, "start")?.unwrap_or(0);
+    let end = tick(end, "end")?.unwrap_or(vcd.trace.end_time);
+    window(start, end)
+}
+
+/// The clean edges of a one-bit signal in `[start, end]` as floating-point
+/// events. A tick from 2^53 up is not a whole number as `f64`, so it is
+/// refused rather than rounded.
+fn tick_events(
+    source: &Source,
+    name: &str,
+    signal: SignalId,
+    edge: Edge,
+    start: u64,
+    end: u64,
+) -> Result<Vec<Moment<f64>>, Diagnostic> {
+    clock_edges(&source.vcd("delay")?.trace, signal, edge, start, end)
+        .filter(|edge| edge.clean)
+        .map(|edge| {
+            let at = edge.time as f64;
+            if at as u128 != u128::from(edge.time) {
+                return Err(Code::CoordinatePrecision.with(format!(
+                    "`{name}` of `{}`: the edge at tick {} cannot be represented exactly for `delay`",
+                    source.file, edge.time
+                )));
+            }
+            Ok(Moment {
+                at,
+                coordinate: Coordinate::Tick(edge.time),
+            })
+        })
+        .collect()
+}
+
+/// The crossings of a real signal as floating-point events, in time order.
+/// The first whose coordinate the file cannot carry ends the sequence and
+/// leaves its diagnostic in `failure`.
+fn floating_crossings<'a>(
+    mut search: CrossingsIter<'a>,
+    vcd: bool,
+    failure: &'a mut Option<Diagnostic>,
+) -> impl Iterator<Item = Moment<f64>> + 'a {
+    std::iter::from_fn(move || {
+        if failure.is_some() {
+            return None;
+        }
+        let hit = search.next_crossing()?;
+        match event_coordinate(vcd, hit, "crossing", [None, None]) {
+            Ok(coordinate) => Some(Moment {
+                at: hit.time(),
+                coordinate,
+            }),
+            Err(error) => {
+                *failure = Some(error);
+                None
+            }
+        }
+    })
+}
+
+/// The signal of one side of a `delay` query, and what its edges are.
+fn delay_side<'a>(
+    source: &'a Source,
+    side: &Side,
+    label: &str,
+) -> Result<(usize, SideSource<'a>), Diagnostic> {
+    let (index, name, real) = match &source.data {
+        Data::Vcd(vcd) => {
+            let selection = vcd.select(&source.file, &side.signal)?;
+            (selection.index, selection.name, selection.real)
+        }
+        Data::Raw(raw) => {
+            let selection = raw.select(&source.file, &side.signal)?;
+            (selection.index, selection.name, true)
+        }
+    };
+    if real {
+        let Some(threshold) = side.threshold else {
+            return Err(Diagnostic::usage(format!(
+                "`delay` needs `--{label}-threshold` for the real signal `{name}`"
+            )));
+        };
+        let (_, wave) = waveform(source, "delay", &side.signal)?;
+        return Ok((
+            index,
+            SideSource::Real {
+                name,
+                wave,
+                threshold,
+            },
+        ));
+    }
+    let vcd = source.vcd("delay")?;
+    let declaration = &vcd.trace.declarations()[index];
+    let width = declaration.width;
+    if width != 1 || declaration.kind == VarKind::Event {
+        return Err(Code::Unsupported.with(format!(
+            "`{name}` of `{}` is a {width}-bit {}; `delay` needs a one-bit or a real signal",
+            source.file,
+            declaration.kind.name()
+        )));
+    }
+    if side.threshold.is_some() {
+        return Err(Code::Unsupported.with(format!(
+            "`--{label}-threshold` applies to a real signal; `{name}` of `{}` is one bit",
+            source.file
+        )));
+    }
+    Ok((
+        index,
+        SideSource::Bit {
+            name,
+            signal: declaration.signal,
+        },
+    ))
+}
+
+fn delay<'a>(source: &'a Source, query: &Delay) -> Result<Report<'a>, Diagnostic> {
+    let (trigger_index, trigger) = delay_side(source, &query.trigger, "trigger")?;
+    let (response_index, response) = delay_side(source, &query.response, "response")?;
+    if let Data::Raw(raw) = &source.data {
+        let kind = raw
+            .plot()
+            .variables()
+            .first()
+            .map_or("", |variable| variable.kind());
+        if !kind.eq_ignore_ascii_case("time") {
+            return Err(Code::Unsupported.with(format!(
+                "`delay` needs a time scale; the scale of `{}` plot {} is of kind `{kind}`",
+                source.file, raw.index
+            )));
+        }
+    }
+    let paired = match (&trigger, &response) {
+        (SideSource::Bit { signal: from, .. }, SideSource::Bit { signal: to, .. }) => {
+            tick_delays(source, query, *from, *to)?
+        }
+        _ => floating_delays(source, query, &trigger, &response)?,
+    };
+    let side = |index: usize, resolved: SideSource<'a>, side: &Side| SideOut {
+        index,
+        name: resolved.into_name(),
+        edge: edge_name(side.edge),
+        threshold: side.threshold.map(Number),
+    };
+    let Paired {
+        summary,
+        unmatched,
+        truncated,
+        rows,
+        unmatched_triggers,
+        start,
+        end,
+    } = paired;
+    Ok(Report::Delay(DelayReport {
+        context: source.context(),
+        trigger: side(trigger_index, trigger, &query.trigger),
+        response: side(response_index, response, &query.response),
+        start,
+        end,
+        limit: query.limit,
+        unmatched,
+        delay: summary,
+        delays: rows,
+        unmatched_triggers,
+        truncated,
+    }))
+}
+
+/// Two one-bit signals: whole ticks, subtracted exactly.
+fn tick_delays(
+    source: &Source,
+    query: &Delay,
+    from: SignalId,
+    to: SignalId,
+) -> Result<Paired, Diagnostic> {
+    let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
+    let trace = &source.vcd("delay")?.trace;
+    let edges = |signal, edge| {
+        clock_edges(trace, signal, edge, start, end)
+            .filter(|edge| edge.clean)
+            .map(|edge| Moment {
+                at: edge.time,
+                coordinate: Coordinate::Tick(edge.time),
+            })
+    };
+    let (found, rows, unmatched) = pair_delays(
+        &mut edges(from, query.trigger.edge),
+        &mut edges(to, query.response.edge),
+        |from: u64, to: u64| to - from,
+        query.limit,
+    );
+    Ok(found.report(
+        rows,
+        unmatched,
+        Some(Coordinate::Tick(start)),
+        Some(Coordinate::Tick(end)),
+    ))
+}
+
+/// At least one real signal: the times are floating-point.
+fn floating_delays(
+    source: &Source,
+    query: &Delay,
+    from: &SideSource<'_>,
+    to: &SideSource<'_>,
+) -> Result<Paired, Diagnostic> {
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let (start, end, triggers): (Option<Coordinate>, Option<Coordinate>, Vec<Moment<f64>>) =
+        match from {
+            SideSource::Bit { name, signal } => {
+                let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
+                let triggers = tick_events(source, name, *signal, query.trigger.edge, start, end)?;
+                (
+                    Some(Coordinate::Tick(start)),
+                    Some(Coordinate::Tick(end)),
+                    triggers,
+                )
+            }
+            SideSource::Real {
+                name,
+                wave,
+                threshold,
+            } => {
+                // The window is read as `crossings` reads it.
+                let (time, value) = wave.parts();
+                let waveform = Waveform::new(time, value)
+                    .map_err(|error| analog_failure(name, &source.file, error))?;
+                let (lower, upper) =
+                    analog_bounds(source, query.start.as_ref(), query.end.as_ref())?;
+                let start = lower
+                    .as_ref()
+                    .map(|b| b.real)
+                    .or_else(|| time.first().copied());
+                let end = upper
+                    .as_ref()
+                    .map(|b| b.real)
+                    .or_else(|| time.last().copied());
+                if let (Some(start), Some(end)) = (start, end) {
+                    window(start, end)?;
+                }
+                let bounds = [lower.as_ref(), upper.as_ref()];
+                let mut search = waveform
+                    .crossings(*threshold)
+                    .edge(query.trigger.edge)
+                    .iter()
+                    .map_err(|error| analog_failure(name, &source.file, error))?;
+                let triggers = hits_in_window(
+                    || search.next_crossing(),
+                    lower.as_ref(),
+                    upper.as_ref(),
+                    usize::MAX,
+                )
+                .0
+                .into_iter()
+                .map(|hit| {
+                    Ok(Moment {
+                        at: hit.time(),
+                        coordinate: event_coordinate(vcd, hit, "crossing", bounds)?,
+                    })
+                })
+                .collect::<Result<_, Diagnostic>>()?;
+                (
+                    start.map(|t| reported_bound(vcd, t, lower.as_ref())),
+                    end.map(|t| reported_bound(vcd, t, upper.as_ref())),
+                    triggers,
+                )
+            }
+        };
+    let mut triggers = triggers.into_iter();
+    let between = |from: f64, to: f64| to - from;
+    let mut pair = |responses: &mut dyn Iterator<Item = Moment<f64>>| {
+        pair_delays(&mut triggers, responses, between, query.limit)
+    };
+    // A response is the next edge of its signal, wherever it falls.
+    let mut failure = None;
+    let (found, rows, unmatched) = match to {
+        SideSource::Bit { name, signal } => {
+            let end_time = source.vcd("delay")?.trace.end_time;
+            let responses = tick_events(source, name, *signal, query.response.edge, 0, end_time)?;
+            pair(&mut responses.into_iter())
+        }
+        SideSource::Real {
+            name,
+            wave,
+            threshold,
+        } => {
+            let (time, value) = wave.parts();
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(name, &source.file, error))?;
+            let search = waveform
+                .crossings(*threshold)
+                .edge(query.response.edge)
+                .iter()
+                .map_err(|error| analog_failure(name, &source.file, error))?;
+            let mut responses = floating_crossings(search, vcd, &mut failure);
+            pair(&mut responses)
+        }
+    };
+    if let Some(diagnostic) = failure {
+        return Err(diagnostic);
+    }
+    Ok(found.report(rows, unmatched, start, end))
+}
+
+/// Whether a logic value has no `x` or `z` bit.
+fn known(value: &Value) -> bool {
+    match value {
+        Value::Scalar(logic) => matches!(logic, Logic::Zero | Logic::One),
+        Value::Vector(bits) => {
+            (0..bits.width()).all(|index| matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
+        }
+        Value::Real(_) => false,
+    }
+}
+
+fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnostic> {
+    let vcd = source.vcd("margin")?;
+    let clock = vcd.select(&source.file, &query.clock)?;
+    let width = vcd.trace.declarations()[clock.index].width;
+    if clock.real || width != 1 || clock.kind == VarKind::Event {
+        let what = if clock.real {
+            "a real signal".to_owned()
+        } else if clock.kind == VarKind::Event {
+            "an event".to_owned()
+        } else {
+            format!("{width} bits wide")
+        };
+        return Err(Code::Unsupported.with(format!(
+            "`{}` is {what}; a clock is a one-bit signal",
+            clock.name
+        )));
+    }
+    let data = vcd.select(&source.file, &query.data)?;
+    if data.real || data.kind == VarKind::Event {
+        let what = if data.real {
+            "a real signal"
+        } else {
+            "an event"
+        };
+        return Err(Code::Unsupported.with(format!(
+            "`{}` of `{}` is {what}; the data of `margin` is a logic signal",
+            data.name, source.file
+        )));
+    }
+    let (start, end) = window(
+        query.start.unwrap_or(0),
+        query.end.unwrap_or(vcd.trace.end_time),
+    )?;
+    // The ticks at which the data took the value it holds until its next
+    // one: its first write, then every change of its final value.
+    let mut held = None;
+    let mut changes = vcd
+        .trace
+        .transitions(data.signal)
+        .unwrap_or(&[])
+        .chunk_by(|a, b| a.time == b.time)
+        .filter_map(|writes| writes.last())
+        .filter_map(move |change| {
+            let changed = held.is_none_or(|value| value != &change.value);
+            held = Some(&change.value);
+            changed.then_some((change.time, &change.value))
+        });
+    let mut setup = Tally::new();
+    let mut hold = Tally::new();
+    let mut rows = Vec::new();
+    let mut edges = 0;
+    let mut truncated = false;
+    // The change whose value the data holds at the edge, and the first one after it.
+    let mut last = None;
+    let mut next = changes.next();
+    for edge in
+        clock_edges(&vcd.trace, clock.signal, query.edge, start, end).filter(|edge| edge.clean)
+    {
+        while next.is_some_and(|(tick, _)| tick <= edge.time) {
+            last = next;
+            next = changes.next();
+        }
+        edges += 1;
+        let value = last.filter(|(_, value)| known(value));
+        let setup_time = value.map(|(tick, _)| edge.time - tick);
+        let hold_time = match value {
+            // A change at the tick of the edge is also the next change.
+            Some((tick, _)) if tick == edge.time => Some(0),
+            Some(_) => next.map(|(tick, _)| tick - edge.time),
+            None => None,
+        };
+        let at = Coordinate::Tick(edge.time);
+        if let Some(setup_time) = setup_time {
+            setup.push(setup_time, at);
+        }
+        if let Some(hold_time) = hold_time {
+            hold.push(hold_time, at);
+        }
+        if rows.len() < query.limit {
+            rows.push(MarginRow {
+                at: edge.time,
+                setup: setup_time.map(Quantity::Ticks),
+                hold: hold_time.map(Quantity::Ticks),
+            });
+        } else {
+            truncated = true;
+        }
+    }
+    Ok(Report::Margin(MarginReport {
+        context: source.context(),
+        clock: SliceSignal {
+            index: clock.index,
+            name: clock.name,
+        },
+        data: SliceSignal {
+            index: data.index,
+            name: data.name,
+        },
+        edge: edge_name(query.edge),
+        start,
+        end,
+        limit: query.limit,
+        edges,
+        setup: setup.summary(),
+        hold: hold.summary(),
+        rows,
+        truncated,
+    }))
+}
+
 // At 2^52 ticks adjacent f64 values first become a whole tick apart.
 const UNIT_TICK_SPACING: f64 = (1u64 << 52) as f64;
 
@@ -1650,6 +2388,39 @@ mod tests {
             limit,
         );
         (times(&kept), truncated, requested)
+    }
+
+    #[test]
+    fn a_tally_keeps_the_first_of_equal_extremes_and_exact_tick_means() {
+        let at = |tick| Coordinate::Tick(tick);
+        assert!(Tally::<u64>::new().summary().is_none());
+        let mut tally: Tally<u64> = Tally::new();
+        for (span, tick) in [(4, 10), (2, 20), (4, 30), (2, 40)] {
+            tally.push(span, at(tick));
+        }
+        assert_eq!(
+            serde_json::to_value(tally.summary()).unwrap(),
+            serde_json::json!({"count": 4, "min": 2, "max": 4, "mean": 3, "min_at": 20, "max_at": 10})
+        );
+        // A mean that is not whole ticks keeps its fraction, exactly where
+        // floating point can, and the extremes stay whole ticks.
+        let big = 1u64 << 53;
+        let mut tally = Tally::new();
+        tally.push(big + 1, at(1));
+        tally.push(big + 2, at(2));
+        let summary = tally.summary();
+        assert_eq!(
+            summary.as_ref().map(|s| s.min),
+            Some(Quantity::Ticks(big + 1))
+        );
+        assert_eq!(
+            summary.as_ref().map(|s| s.max),
+            Some(Quantity::Ticks(big + 2))
+        );
+        assert_eq!(
+            summary.map(|s| s.mean),
+            Some(Quantity::Real(big as f64 + 1.5))
+        );
     }
 
     #[test]

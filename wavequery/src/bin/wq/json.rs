@@ -60,6 +60,24 @@ impl Serialize for Coordinate {
     }
 }
 
+/// A duration between two events of one axis, or the mean of durations: a
+/// whole number of ticks as a JSON integer, any other duration as a JSON
+/// number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Quantity {
+    Ticks(u64),
+    Real(f64),
+}
+
+impl Serialize for Quantity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Ticks(ticks) => serializer.serialize_u64(ticks),
+            Self::Real(real) => Number(real).serialize(serializer),
+        }
+    }
+}
+
 impl Sample<'_> {
     /// The real part: the whole of a real sample.
     pub fn re(self) -> f64 {

@@ -33,11 +33,13 @@ accident. `wq --help` prints the synopsis.
   `ambiguous_plot` error; select by index instead. Without `--plot` the first
   plot is used.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
-  document reports, or `null` when the file has none. `slice`, `transitions`
-  and `sample` take whole ticks, as `period` does for a one-bit signal.
-  `crossings`, `measure`, `slew` and `period` on a `real` signal take tick counts
-  as numbers, because an interpolated time falls between ticks. Both analog
-  verbs report `coordinate_precision` when a sample tick or a window bound
+  document reports, or `null` when the file has none. `slice`, `transitions`,
+  `sample` and `margin` take whole ticks, as `period` does for a one-bit
+  signal, and as the window of a one-bit `delay` trigger does.
+  `crossings`, `measure`, `slew` and `period` on a `real` signal, and `delay`
+  on a `real` trigger, take tick counts
+  as numbers, because an interpolated time falls between ticks. They report
+  `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
   bound whose conversion changes the interpolated value. Window statistics
   use the requested duration of each segment. Settling includes both decimal
@@ -105,6 +107,8 @@ Options may come before or after the verb, written `--flag value` or
 | `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
 | `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
+| `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
+| `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 
 Every document opens the same way. For a VCD:
@@ -335,6 +339,131 @@ of the reported `timescale` for a VCD and the units of the time scale
 (seconds) for a rawfile. Durations between interpolated edges are differences
 of the rounded crossing times, so an analog clock that is ideal can show
 jitter at the level of floating-point rounding.
+
+### Propagation delay
+
+`delay` measures, for each edge of a trigger, the time to the next edge of a
+response in the same file. The verbs of this section and the next read this
+hand-made trace; save it as `hand.vcd`:
+
+    $timescale 1 ns $end
+    $scope module top $end
+    $var wire 1 ! clk $end
+    $var wire 1 " req $end
+    $var wire 1 # ack $end
+    $var wire 2 $ data [1:0] $end
+    $upscope $end $enddefinitions $end
+    $dumpvars 0! 0" 0# b00 $ $end
+    #5 1" b01 $
+    #10 1!
+    #11 0!
+    #13 1#
+    #18 0"
+    #20 1! b10 $
+    #21 0!
+    #23 0#
+    #26 1"
+    #30 b11 $
+    #33 1#
+    #40
+
+    wq delay hand.vcd --trigger top.req --response top.ack
+    {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"trigger":{"index":1,"name":"top.req","edge":"rising","threshold":null},"response":{"index":2,"name":"top.ack","edge":"rising","threshold":null},"start":0,"end":40,"limit":1000,"unmatched":0,"delay":{"count":2,"min":7,"max":8,"mean":7.5,"min_at":26,"max_at":5},"delays":[{"trigger":5,"response":13,"delay":8},{"trigger":26,"response":33,"delay":7}],"unmatched_triggers":[],"truncated":false}
+
+**Edges.** Each side is a one-bit VCD or FST signal, a `real` VCD variable or a
+rawfile variable, in any pairing, and takes its own options.
+
+- A one-bit signal takes `--trigger-edge` and `--response-edge`: `rising` (the
+  default), `falling` or `either`. Its edges are those of `sample` and
+  `period`: a change from `0` to `1` or from `1` to `0` between the final
+  values of successive ticks. The first write is no edge, writes overridden at
+  the same tick do not count, and a change into or out of `x` or `z` is no
+  edge, so an unknown transition never passes for a clean one. A multi-bit
+  vector and an `event` are `unsupported`.
+- A real signal needs `--trigger-threshold` and `--response-threshold`, each
+  read as `crossings` reads `--threshold`: its edges are the interpolated
+  crossings on their segments, at the ticks of a VCD `real` variable or against
+  the plot's scale, and the edge options select their direction. A complex
+  signal is `complex_signal`, and a rawfile plot whose scale is not of kind
+  `time` is `unsupported`.
+- A threshold given for a one-bit signal is `unsupported`.
+
+**Pairing.** Each trigger edge is paired with the first response edge at or
+after it, whatever the order of the two signals' writes at a tick they share.
+A response is the next one of every trigger it follows, so one response can be
+paired with several triggers. (The `delay` check of `wavequery::assert`
+instead pairs each trigger with the first unused response.) A trigger with no
+response edge at or after it is **unmatched**: it has no delay, is counted in
+`unmatched` and listed in `unmatched_triggers`.
+
+**Window.** `--start` and `--end` select the trigger edges, both ends
+included: whole ticks for a one-bit trigger, and for a real trigger the bounds
+`crossings` takes. They default to the whole trace. A response is looked for
+from its trigger to the end of the trace, not only inside the window.
+
+| Field | Definition |
+| ----- | ---------- |
+| `trigger`, `response` | `index`, `name`, `edge` and `threshold` of each signal; `threshold` is `null` for a one-bit signal |
+| `start`, `end` | the window of the trigger edges; `null` for a real trigger without samples |
+| `unmatched` | the number of trigger edges with no response at or after them |
+| `delay` | `{count, min, max, mean, min_at, max_at}` over every paired delay; `null` when nothing is paired |
+| `delays` | `{trigger, response, delay}` per pair, in trigger order |
+| `unmatched_triggers` | the times of the triggers without a response, in time order |
+
+`min_at` and `max_at` are the trigger times of the least and the greatest
+delay; of equal extremes the first in time order is kept. Times and durations
+are **ticks** of the reported `timescale` for two one-bit signals: every
+duration is the exact difference of two ticks, written as a JSON integer
+however large, and a mean keeps its fraction of a tick when it has one (`2.5`).
+With a real signal on either side they are floating-point times in the units
+of the axis, and a one-bit edge from 2^53 ticks up, which has no exact
+floating-point time, is `coordinate_precision`. `--limit` (1000) cuts
+`delays` and `unmatched_triggers` each; `unmatched` and `delay` cover the
+whole trace, and `truncated` is `true` when either list was cut.
+
+### Setup and hold margin
+
+`margin` measures, at each edge of a one-bit clock, how long a data signal had
+held its value before the edge (**setup**) and holds it after (**hold**). It
+reads VCD and FST files.
+
+    wq margin hand.vcd --clock top.clk --data 'top.data[1:0]'
+    {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"clock":{"index":0,"name":"top.clk"},"data":{"index":3,"name":"top.data[1:0]"},"edge":"rising","start":0,"end":40,"limit":1000,"edges":2,"setup":{"count":2,"min":0,"max":5,"mean":2.5,"min_at":20,"max_at":10},"hold":{"count":2,"min":0,"max":10,"mean":5,"min_at":20,"max_at":10},"rows":[{"at":10,"setup":5,"hold":10},{"at":20,"setup":0,"hold":0}],"truncated":false}
+
+- **Clock.** `--clock` is a one-bit signal and `--edge` selects `rising` (the
+  default), `falling` or `either`, by the edge rule of `delay`. `--start` and
+  `--end` are whole ticks that select the edges, both included, and default to
+  the whole file.
+- **Data.** `--data` is a logic signal, one bit or a vector; `real` and
+  `event` are `unsupported`. A **data change** is a tick whose final value
+  opens a new interval of the data: its first write, then every tick whose
+  final value differs from the one before it. Writes overridden at the same
+  tick count by their final value only, and a repeated value is no change.
+- **Setup** runs from the last data change at or before the edge to the edge;
+  **hold** from the edge to the first data change at or after it. A change at
+  the tick of the edge is both, so it gives a setup of `0` and a hold of `0`.
+  An edge with no data change before it, or with none after it, has `null`
+  for that measurement.
+
+**Unknown data.** A value with an `x` or `z` bit is unknown. At an edge where
+the data is unknown, or not written yet, both measurements are `null`: an
+interval of unknown data is not stable time. A change into or out of an
+unknown value is a data change, so known time still ends and starts there:
+data that turns `x` 4 ticks after an edge has a hold of 4 there.
+
+| Field | Definition |
+| ----- | ---------- |
+| `clock`, `data` | the `index` and `name` of each signal |
+| `edge`, `start`, `end` | the selected clock edges and their window |
+| `edges` | the number of selected clock edges, listed or not |
+| `setup`, `hold` | `{count, min, max, mean, min_at, max_at}` over the measured values; `null` when there is none |
+| `rows` | `{at, setup, hold}` per clock edge, in time order, with `null` where nothing was measured |
+
+`min_at` and `max_at` are the clock ticks of the least and the greatest value;
+of equal extremes the first in time order is kept. Times and durations are
+whole **ticks** of the reported `timescale`. `--limit` (1000) cuts `rows`;
+`edges`, `setup` and `hold` cover every selected edge, and `truncated` is
+`true` when the rows were cut.
 
 ### Comparing two files
 

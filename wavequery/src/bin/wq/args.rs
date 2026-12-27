@@ -24,6 +24,11 @@ usage: wq [options] info <file> [--limit <n>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
        wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
                     [--edge rising|falling] [--start <t0>] [--end <t1>]
+       wq [options] delay <file> --trigger <s> --response <s> [--trigger-edge rising|falling|either]
+                    [--response-edge rising|falling|either] [--trigger-threshold <v>]
+                    [--response-threshold <v>] [--start <t0>] [--end <t1>] [--limit <n>]
+       wq [options] margin <file> --clock <s> --data <s> [--edge rising|falling|either]
+                    [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq --help
@@ -43,6 +48,17 @@ See wavequery/README.md for the JSON documents.
 `--high-fraction` (0.9) of the way from `--low` to `--high`, which are the
 values at the window ends unless given.
 
+`delay` measures, for each edge of `--trigger` in the window, the time to the
+next edge of `--response`. Each side takes its own `--trigger-edge` or
+`--response-edge` (rising unless given). A real signal also needs its
+`--trigger-threshold` or `--response-threshold`, read as `crossings` reads
+`--threshold`; a one-bit signal refuses one. `--limit` bounds the lists, not
+the summary.
+
+`margin` measures, at each edge of the one-bit `--clock` in the window, how
+long `--data` (one bit or a vector) had been stable before it and stays
+stable after it. It reads VCD and FST files.
+
 `diff` compares two VCD files, two FST files or two rawfiles; `--format` and
 `--plot` apply to both. `--time-tol` is in femtoseconds, whatever the
 timescales, and is for VCD and FST only: a disagreement that lasts no longer
@@ -61,7 +77,7 @@ differences and printed them on stdout. A failure is one JSON diagnostic on stde
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 24] = [
+const FLAGS: [&str; 31] = [
     "format",
     "plot",
     "limit",
@@ -71,6 +87,7 @@ const FLAGS: [&str; 24] = [
     "signals",
     "signal",
     "clock",
+    "data",
     "reading",
     "start",
     "end",
@@ -86,9 +103,15 @@ const FLAGS: [&str; 24] = [
     "high",
     "low-fraction",
     "high-fraction",
+    "trigger",
+    "response",
+    "trigger-edge",
+    "response-edge",
+    "trigger-threshold",
+    "response-threshold",
 ];
 
-const VERBS: [&str; 10] = [
+const VERBS: [&str; 12] = [
     "info",
     "signals",
     "slice",
@@ -98,6 +121,8 @@ const VERBS: [&str; 10] = [
     "measure",
     "period",
     "slew",
+    "delay",
+    "margin",
     "diff",
 ];
 
@@ -175,6 +200,8 @@ pub enum Verb {
     },
     /// The file of [`Cli`] is the reference.
     Diff(Diff),
+    Delay(Delay),
+    Margin(Margin),
 }
 
 #[derive(Debug)]
@@ -187,6 +214,39 @@ pub struct Diff {
     pub rel_tol: f64,
     pub start: Option<f64>,
     pub end: Option<f64>,
+    pub limit: usize,
+}
+
+/// A `delay` query: the edges that start a measurement, those that end one,
+/// and the window the starting edges lie in.
+#[derive(Debug)]
+pub struct Delay {
+    pub trigger: Side,
+    pub response: Side,
+    pub start: Option<Bound>,
+    pub end: Option<Bound>,
+    pub limit: usize,
+}
+
+/// One end of a [`Delay`].
+#[derive(Debug)]
+pub struct Side {
+    pub signal: String,
+    /// The edges that count: rising unless given.
+    pub edge: Edge,
+    /// The level a real signal crosses: one it needs and a one-bit signal refuses.
+    pub threshold: Option<f64>,
+}
+
+/// A `margin` query: the clock, the data and the window its edges lie in.
+#[derive(Debug)]
+pub struct Margin {
+    pub clock: String,
+    pub data: String,
+    /// The clock edges that count: rising unless given.
+    pub edge: Edge,
+    pub start: Option<u64>,
+    pub end: Option<u64>,
     pub limit: usize,
 }
 
@@ -243,6 +303,8 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "crossings" => crossings(&own),
         "period" => period(&own),
         "slew" => slew(&own),
+        "delay" => delay(&own),
+        "margin" => margin(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -669,6 +731,75 @@ fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         start,
         end,
     })
+}
+
+fn delay(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut trigger = None;
+    let mut response = None;
+    let mut trigger_edge = Edge::Rising;
+    let mut response_edge = Edge::Rising;
+    let mut trigger_threshold = None;
+    let mut response_threshold = None;
+    let mut start = None;
+    let mut end = None;
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "trigger" => trigger = Some(name(flag, value)?),
+            "trigger-edge" => trigger_edge = edge_value(flag, value)?,
+            "trigger-threshold" => trigger_threshold = Some(finite(flag, value)?),
+            "response" => response = Some(name(flag, value)?),
+            "response-edge" => response_edge = edge_value(flag, value)?,
+            "response-threshold" => response_threshold = Some(finite(flag, value)?),
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("delay", flag)),
+        }
+    }
+    Ok(Verb::Delay(Delay {
+        trigger: Side {
+            signal: required("delay", "trigger", trigger)?,
+            edge: trigger_edge,
+            threshold: trigger_threshold,
+        },
+        response: Side {
+            signal: required("delay", "response", response)?,
+            edge: response_edge,
+            threshold: response_threshold,
+        },
+        start,
+        end,
+        limit,
+    }))
+}
+
+fn margin(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut clock = None;
+    let mut data = None;
+    let mut edge = Edge::Rising;
+    let mut start = None;
+    let mut end = None;
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "clock" => clock = Some(name(flag, value)?),
+            "data" => data = Some(name(flag, value)?),
+            "edge" => edge = edge_value(flag, value)?,
+            "start" => start = Some(tick(flag, value)?),
+            "end" => end = Some(tick(flag, value)?),
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("margin", flag)),
+        }
+    }
+    Ok(Verb::Margin(Margin {
+        clock: required("margin", "clock", clock)?,
+        data: required("margin", "data", data)?,
+        edge,
+        start,
+        end,
+        limit,
+    }))
 }
 
 fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
