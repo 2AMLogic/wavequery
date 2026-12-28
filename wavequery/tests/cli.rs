@@ -2437,6 +2437,36 @@ fn non_finite_numbers_are_reported_not_hidden() {
         )
     );
 
+    // The second signal of a pair is validated after the first and a bad
+    // sample on it is reported against its own name.
+    let file = Scratch::write(
+        "twice_pair.vcd",
+        "$var real 64 ! a $end $var real 64 \" b $end $enddefinitions $end \
+         r1 ! r1 \" #5 r2 ! r2 \" r3 \"",
+    );
+    for args in [
+        vec!["measure", &file.arg(), "--signal", "a", "--minus", "b"],
+        vec![
+            "crossings",
+            &file.arg(),
+            "--signal",
+            "a",
+            "--minus",
+            "b",
+            "--threshold",
+            "1",
+        ],
+    ] {
+        assert_eq!(
+            err(&args, 1, "invalid_waveform"),
+            format!(
+                "`b` of `{}`: time at sample 2 does not exceed the previous one",
+                file.arg()
+            ),
+            "{args:?}"
+        );
+    }
+
     let file = Scratch::write(
         "fold.raw",
         raw_file(
