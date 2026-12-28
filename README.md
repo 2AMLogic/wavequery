@@ -4,10 +4,10 @@ An agent-first, MIT-licensed Rust CLI and library for querying digital and
 analog simulation waveforms — IEEE 1364 VCD, FST, SPICE `.raw` files, and logic
 analyzer exports — with structured JSON output and zero GUI required.
 
-**Status:** The Rust library supports indexed VCD queries, ASCII and binary
-SPICE rawfile reading, analog measurements, and declarative batch assertions
-over VCD traces and rawfile sweeps. The `wq` CLI compares traces and answers bounded JSON queries
-over all three formats ([CLI guide](wavequery/README.md)).
+**Status:** The Rust library reads VCD, FST, and ASCII and binary SPICE rawfiles.
+The `wq` CLI answers bounded JSON queries, compares traces, reports propagation
+delay and setup and hold margins, and runs declarative batch assertion manifests
+([CLI guide](wavequery/README.md)).
 
 ## Why build this
 
