@@ -719,13 +719,7 @@ fn format_vector(vec: &PackedVector) -> (String, String, bool) {
 }
 
 fn scope_kind_name(kind: ScopeKind) -> &'static str {
-    match kind {
-        ScopeKind::Module => "module",
-        ScopeKind::Task => "task",
-        ScopeKind::Function => "function",
-        ScopeKind::Begin => "begin",
-        ScopeKind::Fork => "fork",
-    }
+    kind.name()
 }
 
 fn short_name(decl: &Declaration) -> String {

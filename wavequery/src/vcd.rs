@@ -438,6 +438,8 @@ fn parse_var(
         reference,
         range,
         signal,
+        enum_table: None,
+        nine_value: false,
     });
     Ok(())
 }

@@ -116,6 +116,9 @@ pub enum Context<'a> {
         /// `vcd` or `fst`: the format of the file, which gives the trace.
         format: &'static str,
         timescale: Option<Timescale>,
+        /// Whether the file holds a nine-value digit that was mapped to four
+        /// states, which the document then says.
+        nine_value: bool,
     },
     Raw {
         file: &'a str,
@@ -150,6 +153,7 @@ impl Serialize for Context<'_> {
                 file,
                 format,
                 timescale,
+                nine_value,
             } => {
                 map.serialize_entry("format", format)?;
                 map.serialize_entry("file", file)?;
@@ -158,6 +162,9 @@ impl Serialize for Context<'_> {
                     unit: scale.unit.name(),
                 });
                 map.serialize_entry("timescale", &timescale)?;
+                if nine_value {
+                    map.serialize_entry("nine_value", &true)?;
+                }
             }
             Self::Raw { file, index, plot } => {
                 map.serialize_entry("format", "raw")?;

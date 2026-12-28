@@ -74,6 +74,8 @@ pub struct Vcd {
     pub names: Vec<String>,
     /// Whether the file was a VCD or an FST file.
     pub format: TraceFormat,
+    /// Whether any declaration holds a nine-value digit mapped to four states.
+    pub nine_value: bool,
 }
 
 pub struct Raw {
@@ -114,6 +116,7 @@ impl Source {
                 file: &self.file,
                 format: vcd.format.name(),
                 timescale: vcd.trace.timescale,
+                nine_value: vcd.nine_value,
             },
             Data::Raw(raw) => Context::Raw {
                 file: &self.file,
@@ -211,6 +214,7 @@ pub fn load(path: &Path, format: Format, plot: Option<&str>) -> Result<Source, D
                 .map(|declaration| trace.display_path(declaration))
                 .collect();
             Data::Vcd(Vcd {
+                nine_value: trace.declarations().iter().any(|d| d.nine_value),
                 trace,
                 names,
                 format,

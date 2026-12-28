@@ -15,7 +15,7 @@ use wavequery::activity::summarize;
 use wavequery::analog::{
     self, CrossingsIter, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
 };
-use wavequery::model::{BitRange, Logic, SignalId, Transition, Value, VarKind};
+use wavequery::model::{BitRange, Logic, SignalId, Trace, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
 use wavequery::spice_raw::{Plot, Signal};
@@ -216,6 +216,62 @@ struct DeclarationOut<'a> {
     width: usize,
     /// The declared bit range, `{"left":..,"right":..}` or `{"index":..}`.
     range: Option<BitRangeOut>,
+    /// The enumeration the variable takes its values from, where the file
+    /// says so: its name and, in the file's order, each value with its label.
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    enumeration: Option<EnumOut<'a>>,
+    /// Present when a nine-value digit of this signal was read as a four-state one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    nine_value: bool,
+    /// Why the signal holds no values, where the reader skipped them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct EnumOut<'a> {
+    name: &'a str,
+    labels: Vec<EnumLabelOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct EnumLabelOut<'a> {
+    value: &'a str,
+    label: &'a str,
+}
+
+impl<'a> DeclarationOut<'a> {
+    fn new(
+        index: usize,
+        name: &'a str,
+        declaration: &'a wavequery::model::Declaration,
+        trace: &'a Trace,
+    ) -> Self {
+        let enumeration = declaration.enum_table.map(|at| {
+            let table = &trace.enums[at];
+            EnumOut {
+                name: &table.name,
+                labels: table
+                    .labels
+                    .iter()
+                    .map(|label| EnumLabelOut {
+                        value: &label.value,
+                        label: &label.label,
+                    })
+                    .collect(),
+            }
+        });
+        Self {
+            index,
+            name,
+            kind: declaration.kind.name(),
+            width: declaration.width,
+            range: declaration.range.map(BitRangeOut::from),
+            enumeration,
+            nine_value: declaration.nine_value,
+            skipped: (declaration.width == 0).then_some("variable_length_string"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -691,12 +747,8 @@ fn signals<'a>(
                     scope.is_none_or(|prefix| in_scope(&vcd.trace, declaration, prefix))
                         && matching(name)
                 })
-                .map(|(index, (name, declaration))| DeclarationOut {
-                    index,
-                    name,
-                    kind: declaration.kind.name(),
-                    width: declaration.width,
-                    range: declaration.range.map(BitRangeOut::from),
+                .map(|(index, (name, declaration))| {
+                    DeclarationOut::new(index, name, declaration, &vcd.trace)
                 })
                 .take(limit.saturating_add(1))
                 .collect();

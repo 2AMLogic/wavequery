@@ -13,14 +13,22 @@
 //! blackout are kept, and the frame of initial values the first block
 //! carries is recorded where no change falls on the block's first time, so
 //! a signal nothing was written to is `x` there rather than without a
-//! value. A real signal is 64 bits wide. Metadata the model has no field
-//! for (source locations, comments, array and enumeration attributes) is
-//! skipped. A construct that changes a name or a value and has no VCD
-//! equivalent is [`ErrorKind::Unsupported`].
+//! value. A real signal is 64 bits wide.
+//!
+//! The scope and variable kinds an FST hierarchy adds for SystemVerilog and
+//! VHDL are read under their own names, and an enumeration table is kept
+//! for the variables that refer to it. The nine values of VHDL `std_logic`
+//! have no four-state spelling, so `u`, `w` and `-` read as `x`, `l` as `0`
+//! and `h` as `1` (the `to_X01Z` rule of IEEE 1164), and a declaration whose
+//! values were mapped says so. A variable-length string has no width: it is
+//! listed with the width 0 and its changes are not read. Metadata the model
+//! has no field for (source locations, comments, array and pack attributes)
+//! is skipped. A kind or block this reader does not know, and a value with
+//! no four-state form, are [`ErrorKind::Unsupported`].
 
 use crate::model::{
-    BitRange, Declaration, Logic, PackedVector, Scope, ScopeKind, SignalId, TimeUnit, Timescale,
-    Trace, Value, VarKind,
+    BitRange, Declaration, EnumLabel, EnumTable, Logic, PackedVector, Scope, ScopeKind, SignalId,
+    TimeUnit, Timescale, Trace, Value, VarKind,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -48,9 +56,13 @@ const ENTRY_UPSCOPE: u8 = 255;
 const ENTRY_ATTRIBUTE: u8 = 252;
 const ENTRY_ATTRIBUTE_END: u8 = 253;
 
-/// The value a one-bit change may take, by its three-bit code; only `x` and
-/// `z` have a four-state form.
+/// The value a one-bit change may take, by its three-bit code: `x` and `z`,
+/// then five of the nine `std_logic` values under the digit a vector
+/// spells them, then a code that is no value.
 const RCV: &[u8; 8] = b"xzhuwl-?";
+
+/// The most labels one enumeration table may hold.
+const MAX_ENUM_LABELS: usize = 1 << 16;
 
 #[derive(Debug)]
 pub struct FstError {
@@ -178,6 +190,9 @@ struct Header {
 enum Geometry {
     Bits(u32),
     Real,
+    /// A variable-length string: no width, no frame value, and a length
+    /// before the bytes of each change.
+    String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,7 +277,18 @@ fn read_chain(data: &[u8]) -> Result<Trace> {
     trace.version = (!header.version.is_empty()).then_some(header.version);
     trace.timescale = timescale(header.exponent);
     read_hierarchy(&hierarchy, &geometry, &mut trace)?;
-    let last = read_sections(&sections, data, &geometry, header.little_endian, &mut trace)?;
+    let mut mapped = vec![false; geometry.len()];
+    let last = read_sections(
+        &sections,
+        data,
+        &geometry,
+        header.little_endian,
+        &mut trace,
+        &mut mapped,
+    )?;
+    for declaration in &mut trace.declarations {
+        declaration.nine_value = mapped[declaration.signal.index()];
+    }
     trace.end_time = header.end_time.max(last).max(header.start_time);
     Ok(trace)
 }
@@ -407,12 +433,7 @@ fn read_geometry(body: &[u8], at: usize) -> Result<Vec<Geometry>> {
     for _ in 0..count {
         widths.push(match cursor.uvar32()? {
             0 => Geometry::Real,
-            u32::MAX => {
-                return Err(self::at(
-                    at,
-                    ErrorKind::Unsupported("a variable-length string signal".into()),
-                ))
-            }
+            u32::MAX => Geometry::String,
             width => Geometry::Bits(width),
         });
     }
@@ -451,23 +472,17 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
     let mut cursor = Cursor::new(plain, 0);
     let mut scope = None;
     let mut scopes: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    let mut tables: HashMap<u64, usize> = HashMap::new();
+    let mut pending_table = None;
     let mut handles = 0usize;
     while cursor.remaining() {
         let entry = cursor.u8()?;
         match entry {
             ENTRY_SCOPE => {
-                let kind = match cursor.u8()? {
-                    0 => ScopeKind::Module,
-                    1 => ScopeKind::Task,
-                    2 => ScopeKind::Function,
-                    3 => ScopeKind::Begin,
-                    4 => ScopeKind::Fork,
-                    other => {
-                        return Err(
-                            cursor.error(ErrorKind::Unsupported(format!("scope type {other}")))
-                        )
-                    }
-                };
+                let byte = cursor.u8()?;
+                let kind = scope_kind(byte).ok_or_else(|| {
+                    cursor.error(ErrorKind::Unsupported(format!("scope type {byte}")))
+                })?;
                 let name = cursor.cstr()?;
                 cursor.cstr()?;
                 let parent = scope;
@@ -481,14 +496,24 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     index
                 });
                 scope = Some(index);
+                pending_table = None;
             }
             ENTRY_UPSCOPE => {
                 let index = scope.ok_or_else(|| {
                     cursor.error(ErrorKind::Corrupt("an upscope outside every scope".into()))
                 })?;
                 scope = trace.scopes[index].parent;
+                pending_table = None;
             }
-            ENTRY_ATTRIBUTE => skip_attribute(&mut cursor)?,
+            ENTRY_ATTRIBUTE => match read_attribute(&mut cursor)? {
+                Attribute::Table(table, handle) => {
+                    let index = trace.enums.len();
+                    trace.enums.push(table);
+                    tables.insert(handle, index);
+                }
+                Attribute::Reference(handle) => pending_table = tables.get(&handle).copied(),
+                Attribute::Other => {}
+            },
             ENTRY_ATTRIBUTE_END => {}
             0..=29 => {
                 let kind = var_kind(entry).ok_or_else(|| {
@@ -497,6 +522,16 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                 cursor.u8()?;
                 let name = cursor.cstr()?;
                 let length = cursor.uvar32()?;
+                // A port's length is delimited: three characters per bit and two.
+                let expected = if kind == VarKind::Port {
+                    length.checked_sub(2).map(|rest| rest / 3).ok_or_else(|| {
+                        cursor.error(ErrorKind::Corrupt(format!(
+                            "`{name}` is a port of length {length}, which delimits no bits"
+                        )))
+                    })?
+                } else {
+                    length
+                };
                 let alias = cursor.uvar32()?;
                 let handle = if alias == 0 {
                     handles += 1;
@@ -517,7 +552,9 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                 };
                 let width = match (declared, kind.is_real()) {
                     (Geometry::Real, true) => 64,
-                    (Geometry::Bits(width), false) if *width == length => *width as usize,
+                    // A string's length is spelled as 0, or as the geometry spells it.
+                    (Geometry::String, false) if length == 0 || length == u32::MAX => 0,
+                    (Geometry::Bits(width), false) if *width == expected => *width as usize,
                     _ => {
                         return Err(cursor.error(ErrorKind::Corrupt(format!(
                         "`{name}` is declared one way in the hierarchy and another in the geometry"
@@ -537,6 +574,8 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     reference,
                     range,
                     signal,
+                    enum_table: pending_table.take(),
+                    nine_value: false,
                 });
             }
             other => {
@@ -555,14 +594,47 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
     Ok(())
 }
 
-/// The VCD variable type an FST variable type spells; `None` for the
-/// SystemVerilog and VHDL types VCD has no `$var` for.
+/// The scope type an FST hierarchy entry spells; `None` for one this reader
+/// does not know.
+fn scope_kind(kind: u8) -> Option<ScopeKind> {
+    Some(match kind {
+        0 => ScopeKind::Module,
+        1 => ScopeKind::Task,
+        2 => ScopeKind::Function,
+        3 => ScopeKind::Begin,
+        4 => ScopeKind::Fork,
+        5 => ScopeKind::Generate,
+        6 => ScopeKind::Struct,
+        7 => ScopeKind::Union,
+        8 => ScopeKind::Class,
+        9 => ScopeKind::Interface,
+        10 => ScopeKind::Package,
+        11 => ScopeKind::Program,
+        12 => ScopeKind::VhdlArchitecture,
+        13 => ScopeKind::VhdlProcedure,
+        14 => ScopeKind::VhdlFunction,
+        15 => ScopeKind::VhdlRecord,
+        16 => ScopeKind::VhdlProcess,
+        17 => ScopeKind::VhdlBlock,
+        18 => ScopeKind::VhdlForGenerate,
+        19 => ScopeKind::VhdlIfGenerate,
+        20 => ScopeKind::VhdlGenerate,
+        21 => ScopeKind::VhdlPackage,
+        22 => ScopeKind::SvArray,
+        _ => return None,
+    })
+}
+
+/// The variable kind an FST variable type spells: the VCD types, then the
+/// SystemVerilog types with no `$var`. `None` for one this reader does not
+/// know.
 fn var_kind(kind: u8) -> Option<VarKind> {
     Some(match kind {
         0 => VarKind::Event,
         1 => VarKind::Integer,
         2 => VarKind::Parameter,
         3 => VarKind::Real,
+        4 => VarKind::RealParameter,
         5 => VarKind::Reg,
         6 => VarKind::Supply0,
         7 => VarKind::Supply1,
@@ -576,15 +648,35 @@ fn var_kind(kind: u8) -> Option<VarKind> {
         15 => VarKind::Wand,
         16 => VarKind::Wire,
         17 => VarKind::Wor,
+        18 => VarKind::Port,
+        19 => VarKind::SparseArray,
         20 => VarKind::Realtime,
+        21 => VarKind::String,
+        22 => VarKind::Bit,
         23 => VarKind::Logic,
+        24 => VarKind::Int,
+        25 => VarKind::ShortInt,
+        26 => VarKind::LongInt,
+        27 => VarKind::Byte,
+        28 => VarKind::Enum,
+        29 => VarKind::ShortReal,
         _ => return None,
     })
 }
 
-/// Steps over a hierarchy attribute. Each kind has one payload layout; a
-/// kind this reader does not know cannot be stepped over.
-fn skip_attribute(cursor: &mut Cursor<'_>) -> Result<()> {
+/// What a hierarchy attribute says once read. Each kind has one payload
+/// layout; a kind this reader does not know cannot be stepped over.
+enum Attribute {
+    /// An enumeration table, and the handle a reference names it by.
+    Table(EnumTable, u64),
+    /// A reference to the enumeration table `handle`, for the variable
+    /// that follows.
+    Reference(u64),
+    /// Anything the model keeps nothing of.
+    Other,
+}
+
+fn read_attribute(cursor: &mut Cursor<'_>) -> Result<Attribute> {
     match cursor.u8()? {
         0 => match cursor.u8()? {
             4 | 5 => {
@@ -595,6 +687,14 @@ fn skip_attribute(cursor: &mut Cursor<'_>) -> Result<()> {
                     )));
                 }
                 cursor.uvar()?;
+            }
+            7 => {
+                let name = cursor.cstr()?;
+                let handle = cursor.uvar()?;
+                if name.is_empty() {
+                    return Ok(Attribute::Reference(handle));
+                }
+                return Ok(Attribute::Table(enum_table(name, cursor)?, handle));
             }
             0..=8 => {
                 cursor.cstr()?;
@@ -615,7 +715,45 @@ fn skip_attribute(cursor: &mut Cursor<'_>) -> Result<()> {
             return Err(cursor.error(ErrorKind::Unsupported(format!("attribute type {other}"))))
         }
     }
-    Ok(())
+    Ok(Attribute::Other)
+}
+
+/// An enumeration table attribute: its name, the count of labels, that many
+/// labels, then as many values, all separated by spaces.
+fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
+    let corrupt = |what: &str| {
+        cursor.error(ErrorKind::Corrupt(format!(
+            "an enumeration table attribute {what}"
+        )))
+    };
+    let parts: Vec<&str> = text.split(' ').collect();
+    if parts.len() < 2 {
+        return Err(corrupt("names no label count"));
+    }
+    let count: usize = parts[1]
+        .parse()
+        .map_err(|_| corrupt("has a label count that is not a number"))?;
+    if count > MAX_ENUM_LABELS {
+        return Err(cursor.error(ErrorKind::Limit(format!(
+            "an enumeration table declares {count} labels, over the {MAX_ENUM_LABELS} a table may hold"
+        ))));
+    }
+    let names = count * 2;
+    if parts.len() - 2 != names {
+        return Err(corrupt("does not carry the labels its count declares"));
+    }
+    let labels = parts[2..2 + count]
+        .iter()
+        .zip(&parts[2 + count..])
+        .map(|(label, value)| EnumLabel {
+            value: (*value).to_owned(),
+            label: (*label).to_owned(),
+        })
+        .collect();
+    Ok(EnumTable {
+        name: parts[0].to_owned(),
+        labels,
+    })
 }
 
 /// A hierarchy name into the reference and bit range a `$var` spells them
@@ -661,6 +799,7 @@ fn read_sections(
     geometry: &[Geometry],
     little_endian: bool,
     trace: &mut Trace,
+    mapped: &mut [bool],
 ) -> Result<u64> {
     let mut last = 0u64;
     let mut previous_end: Option<u64> = None;
@@ -691,6 +830,7 @@ fn read_sections(
                 start,
                 at,
                 trace,
+                mapped,
             )?);
         }
         for (index, location) in block.table.iter().enumerate() {
@@ -713,6 +853,11 @@ fn read_sections(
             let Location::Offset(offset, length) = location else {
                 continue;
             };
+            // A variable-length string's record holds bytes, not a value the
+            // model keeps, so it is left where it lies.
+            if matches!(geometry[index], Geometry::String) {
+                continue;
+            }
             let Some(record) = offset
                 .checked_add(length)
                 .and_then(|end| block.changes.get(offset as usize..end as usize))
@@ -733,6 +878,7 @@ fn read_sections(
                 },
                 SignalId::from_index(index),
                 trace,
+                mapped,
             )?);
         }
         if let Some(&final_time) = block.times.last() {
@@ -796,6 +942,7 @@ fn read_section<'a>(
         .map(|signal| match signal {
             Geometry::Real => 8,
             Geometry::Bits(width) => u64::from(*width),
+            Geometry::String => 0,
         })
         .sum::<u64>();
     if frame_declared != expected_frame {
@@ -866,7 +1013,8 @@ fn read_section<'a>(
     })
 }
 
-/// Records every signal's frame value at `time`.
+/// Records every signal's frame value at `time`. A variable-length string
+/// has none: the frame holds no bytes for it.
 fn decode_frame(
     frame: &[u8],
     geometry: &[Geometry],
@@ -874,10 +1022,12 @@ fn decode_frame(
     time: u64,
     at: usize,
     trace: &mut Trace,
+    mapped: &mut [bool],
 ) -> Result<u64> {
     let mut cursor = Cursor::new(frame, at);
     for (index, signal) in geometry.iter().enumerate() {
         let value = match signal {
+            Geometry::String => continue,
             Geometry::Real => {
                 let bytes: [u8; 8] = cursor
                     .take(8, "a frame value")?
@@ -891,21 +1041,23 @@ fn decode_frame(
             }
             Geometry::Bits(1) => {
                 let digit = cursor.u8()?;
-                let Some(logic) = Logic::parse(digit) else {
+                let Some((logic, nine)) = nine(digit) else {
                     return Err(cursor.error(ErrorKind::Unsupported(format!(
                         "a one-bit value `{}`",
                         char::from(digit)
                     ))));
                 };
+                mapped[index] |= nine;
                 Value::Scalar(logic)
             }
             Geometry::Bits(width) => {
                 let digits = cursor.take(*width as usize, "a frame value")?;
-                let Some(vector) = PackedVector::parse(digits, *width as usize) else {
+                let Some((vector, nine)) = vector(digits, *width as usize) else {
                     return Err(cursor.error(ErrorKind::Unsupported(
                         "a logic value with no four-state form".into(),
                     )));
                 };
+                mapped[index] |= nine;
                 Value::Vector(vector)
             }
         };
@@ -913,6 +1065,37 @@ fn decode_frame(
         trace.record(SignalId::from_index(index), value);
     }
     Ok(time)
+}
+
+/// The four-state value a digit spells, and whether a nine-value digit was
+/// mapped to get there: `u`, `w` and `-` are unknown like `x`, a weak `l`
+/// or `h` reads as the level it drives. `None` for anything else.
+fn nine(digit: u8) -> Option<(Logic, bool)> {
+    Some(match digit {
+        b'0' => (Logic::Zero, false),
+        b'1' => (Logic::One, false),
+        b'x' | b'X' => (Logic::X, false),
+        b'z' | b'Z' => (Logic::Z, false),
+        b'u' | b'U' | b'w' | b'W' | b'-' => (Logic::X, true),
+        b'l' | b'L' => (Logic::Zero, true),
+        b'h' | b'H' => (Logic::One, true),
+        _ => return None,
+    })
+}
+
+/// A vector from its digits, as [`nine`] reads each; the flag says whether
+/// any of them was mapped.
+fn vector(digits: &[u8], width: usize) -> Option<(PackedVector, bool)> {
+    let nine_value = |&digit: &u8| !matches!(digit, b'0'..=b'1' | b'x' | b'X' | b'z' | b'Z');
+    if digits.iter().any(nine_value) {
+        let mapped = digits
+            .iter()
+            .map(|&digit| Some(nine(digit)?.0.name().as_bytes()[0]))
+            .collect::<Option<Vec<u8>>>()?;
+        PackedVector::parse(&mapped, width).map(|vector| (vector, true))
+    } else {
+        PackedVector::parse(digits, width).map(|vector| (vector, false))
+    }
 }
 
 fn read_times(src: &[u8], declared: u64, count: u64, at: usize) -> Result<Vec<u64>> {
@@ -1055,6 +1238,7 @@ fn decode_record(
     context: &Context<'_>,
     signal: SignalId,
     trace: &mut Trace,
+    mapped: &mut [bool],
 ) -> Result<u64> {
     let Context {
         geometry,
@@ -1076,6 +1260,8 @@ fn decode_record(
         plain.as_slice()
     };
     let width = match geometry {
+        // A variable-length string has no value to decode; its record is skipped.
+        Geometry::String => return Ok(0),
         Geometry::Real => 0,
         Geometry::Bits(width) => *width,
     };
@@ -1104,13 +1290,14 @@ fn decode_record(
                 } else {
                     RCV[((vli >> 1) & 7) as usize]
                 };
-                let Some(digit) = Logic::parse(digit) else {
+                let Some((logic, nine)) = nine(digit) else {
                     return Err(cursor.error(ErrorKind::Unsupported(format!(
                         "a one-bit value `{}`",
                         char::from(digit)
                     ))));
                 };
-                (vli >> (2 << code), Value::Scalar(digit))
+                mapped[signal.index()] |= nine;
+                (vli >> (2 << code), Value::Scalar(logic))
             }
             width => {
                 let packed = vli & 1 == 0;
@@ -1123,15 +1310,16 @@ fn decode_record(
                     let digits: Vec<u8> = (0..width)
                         .map(|bit| b'0' | ((bytes[bit as usize / 8] >> (7 - bit % 8)) & 1))
                         .collect();
-                    PackedVector::parse(&digits, width as usize)
+                    PackedVector::parse(&digits, width as usize).map(|vector| (vector, false))
                 } else {
-                    PackedVector::parse(bytes, width as usize)
+                    vector(bytes, width as usize)
                 };
-                let Some(vector) = vector else {
+                let Some((vector, nine)) = vector else {
                     return Err(cursor.error(ErrorKind::Unsupported(
                         "a logic value with no four-state form".into(),
                     )));
                 };
+                mapped[signal.index()] |= nine;
                 (vli >> 1, Value::Vector(vector))
             }
         };

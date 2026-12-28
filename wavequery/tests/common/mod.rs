@@ -51,6 +51,24 @@ pub fn counter_trace(half_cycles: u32) -> String {
     input
 }
 
+/// `wq` run with `args`: its exit status and the one JSON document it
+/// printed, on stdout or, for a failure, on stderr.
+pub fn wq(args: &[&str]) -> (i32, serde_json::Value) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wq"))
+        .args(args)
+        .output()
+        .expect("wq runs");
+    let text = if output.stdout.is_empty() {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    (
+        output.status.code().expect("wq exits with a status"),
+        serde_json::from_str(text.trim_end()).expect("one JSON document"),
+    )
+}
+
 static SCRATCH_SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 /// A file under the system temporary directory, removed when dropped.
