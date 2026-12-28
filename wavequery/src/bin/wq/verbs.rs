@@ -338,7 +338,7 @@ struct Crossings<'a> {
     context: Context<'a>,
     signal: String,
     threshold: Number,
-    edge: &'static str,
+    edge: Edge,
     hysteresis: Number,
     /// The ends of the sampled range unless given; `null` when the signal
     /// has no samples.
@@ -380,7 +380,7 @@ struct Slew<'a> {
     low_fraction: Number,
     high_fraction: Number,
     /// This and the rest up to `average_slope` are `null` when `reason` is not.
-    direction: Option<&'static str>,
+    direction: Option<Edge>,
     from_level: Option<Number>,
     to_level: Option<Number>,
     from_time: Option<Coordinate>,
@@ -399,7 +399,7 @@ struct Period<'a> {
     /// `null` for a one-bit signal, as `hysteresis` is.
     threshold: Option<Number>,
     hysteresis: Option<Number>,
-    edge: &'static str,
+    edge: Edge,
     start: Option<Coordinate>,
     end: Option<Coordinate>,
     periods: u64,
@@ -461,7 +461,7 @@ struct DelayReport<'a> {
 struct SideOut {
     index: usize,
     name: String,
-    edge: &'static str,
+    edge: Edge,
     /// `null` for a one-bit signal.
     threshold: Option<Number>,
 }
@@ -479,7 +479,7 @@ struct MarginReport<'a> {
     context: Context<'a>,
     clock: SliceSignal,
     data: SliceSignal,
-    edge: &'static str,
+    edge: Edge,
     start: u64,
     end: u64,
     limit: usize,
@@ -1014,7 +1014,7 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         context: source.context(),
         signal,
         threshold: Number(threshold),
-        edge: edge_name(edge),
+        edge,
         hysteresis: Number(hysteresis),
         start: start.map(|t| reported_bound(vcd, t, lower.as_ref())),
         end: end.map(|t| reported_bound(vcd, t, upper.as_ref())),
@@ -1168,7 +1168,7 @@ fn slew<'a>(
         high_level: Number(found.high_level),
         low_fraction: Number(spec.fractions.0),
         high_fraction: Number(spec.fractions.1),
-        direction: edge.map(|e| edge_name(e.direction)),
+        direction: edge.map(|e| e.direction),
         from_level: edge.map(|e| Number(e.from_level)),
         to_level: edge.map(|e| Number(e.to_level)),
         from_time: edge.map(|e| at(e.from)).transpose()?,
@@ -1237,7 +1237,7 @@ fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>,
         signal: measured.signal,
         threshold: measured.threshold.map(Number),
         hysteresis: measured.hysteresis.map(Number),
-        edge: edge_name(query.edge),
+        edge: query.edge,
         start: measured.start,
         end: measured.end,
         periods: statistics.periods,
@@ -1823,7 +1823,7 @@ fn delay<'a>(source: &'a Source, query: &Delay) -> Result<Report<'a>, Diagnostic
     let side = |index: usize, resolved: SideSource<'a>, side: &Side| SideOut {
         index,
         name: resolved.into_name(),
-        edge: edge_name(side.edge),
+        edge: side.edge,
         threshold: side.threshold.map(Number),
     };
     let Paired {
@@ -2097,7 +2097,7 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
             index: data.index,
             name: data.name,
         },
-        edge: edge_name(query.edge),
+        edge: query.edge,
         start,
         end,
         limit: query.limit,
@@ -2337,14 +2337,6 @@ fn analog_failure(signal: &str, file: &str, error: analog::Error) -> Diagnostic 
         | analog::Error::NonFiniteLevel(_)
         | analog::Error::LevelOrder { .. }
         | analog::Error::Fractions { .. } => Code::InvalidMeasurement.with(at),
-    }
-}
-
-fn edge_name(edge: Edge) -> &'static str {
-    match edge {
-        Edge::Rising => "rising",
-        Edge::Falling => "falling",
-        Edge::Either => "either",
     }
 }
 
