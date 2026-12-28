@@ -37,6 +37,9 @@ Also on `main`:
   [`analog.rs`](wavequery/src/analog.rs).
 - Rise and fall transition time (#49): `Waveform::transition` in
   [`analog.rs`](wavequery/src/analog.rs) and `wq slew`.
+- Overshoot and undershoot (#89): `Waveform::overshoot` in
+  [`analog.rs`](wavequery/src/analog.rs) and `wq measure --overshoot`, which
+  share the exact excursion the `overshoot` assertion check is decided on.
 - The verbs that followed the CLI: `wq sample` (#47), `wq period` (#48),
   `wq slew` (#49), `wq diff` (#46) and `wq assert` (#82), which runs an
   assertion manifest with paths taken from the manifest's own directory and
@@ -65,9 +68,10 @@ from the command line.
 
 What follows from the CLI and the runner being on `main`.
 
-- Propagation delay and setup and hold margin as `wq` measurements (#81,
-  filed). Until it lands, #26 bounds propagation delay and overshoot only as
-  assertion checks.
+- Nothing approved is waiting. Overshoot and undershoot (#89) joined
+  propagation delay and setup and hold margin (#81, closed by #85) on `main`.
+  `wq measure --overshoot` and `wq delay` report a number beside the matching
+  assertion check; `wq margin` is a CLI measurement with no assertion check.
 
 ## Later
 
@@ -119,11 +123,8 @@ Only what the repository already rules out.
    after the measurements listed under Where it stands?
 2. The README's opening sentence lists logic analyzer exports as an input, but
    §The plan has no item for them. Are they in scope, and which export formats?
-3. Of the measurements the README promises but nothing tracks (propagation
-   delay, setup/hold margin, frequency/duty/jitter, overshoot),
-   which come first, and do they come before or after the FST reader?
-4. The crate is at `0.0.0`. What has to be on `main` for a first tagged
+3. The crate is at `0.0.0`. What has to be on `main` for a first tagged
    release, and is it to be published to crates.io?
-5. "Siblings first" asks for trace schemas aligned with `iapyx`, `capsaicin`
+4. "Siblings first" asks for trace schemas aligned with `iapyx`, `capsaicin`
    and `saleae-tools`. Is there a concrete first consumer that should drive the
    JSON schema, or does `wq` define it and the siblings adopt it?
