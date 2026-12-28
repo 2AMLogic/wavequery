@@ -719,12 +719,12 @@ fn read_attribute(cursor: &mut Cursor<'_>) -> Result<Attribute> {
                 cursor.uvar()?;
             }
             7 => {
-                let name = cursor.cstr()?;
+                let table = cursor.cstr_bytes()?;
                 let handle = cursor.uvar()?;
-                if name.is_empty() {
+                if table.is_empty() {
                     return Ok(Attribute::Reference(handle));
                 }
-                return Ok(Attribute::Table(enum_table(name, cursor)?, handle));
+                return Ok(Attribute::Table(enum_table(table, cursor)?, handle));
             }
             0..=8 => {
                 cursor.cstr()?;
@@ -751,14 +751,16 @@ fn read_attribute(cursor: &mut Cursor<'_>) -> Result<Attribute> {
 /// An enumeration table attribute: its name, the count of labels, that many
 /// labels, then as many values, all separated by spaces. A label is escaped
 /// so that it holds no space; the name is not.
-fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
+fn enum_table(text: &[u8], cursor: &Cursor<'_>) -> Result<EnumTable> {
     let corrupt = |what: &str| {
         cursor.error(ErrorKind::Corrupt(format!(
             "an enumeration table attribute {what}"
         )))
     };
-    let (name, rest) = enum_name(text);
-    let mut parts = rest.into_iter().flat_map(|rest| rest.split(' '));
+    let (name, rest) = enum_name(text).ok_or_else(|| corrupt("names no label count"))?;
+    let fields = std::str::from_utf8(rest)
+        .map_err(|_| corrupt("contains invalid UTF-8 after the table name"))?;
+    let mut parts = fields.split(' ');
     let count: usize = parts
         .next()
         .ok_or_else(|| corrupt("names no label count"))?
@@ -786,7 +788,7 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
         ));
     }
     Ok(EnumTable {
-        name: name.to_owned(),
+        name: enum_text(name.to_vec()),
         labels,
     })
 }
@@ -794,18 +796,17 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
 /// The name an enumeration table attribute starts with, and what follows it.
 /// A VHDL extended identifier (`\state name\`) may hold spaces, so it ends at
 /// its closing backslash; a backslash inside it is doubled.
-fn enum_name(text: &str) -> (&str, Option<&str>) {
-    let bytes = text.as_bytes();
+fn enum_name(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut at = 1;
     while bytes.first() == Some(&b'\\') && at < bytes.len() {
         match (bytes[at], bytes.get(at + 1)) {
             (b'\\', Some(b'\\')) => at += 2,
-            (b'\\', Some(b' ')) => return (&text[..=at], Some(&text[at + 2..])),
+            (b'\\', Some(b' ')) => return Some((&bytes[..=at], &bytes[at + 2..])),
             _ => at += 1,
         }
     }
-    text.split_once(' ')
-        .map_or((text, None), |(name, rest)| (name, Some(rest)))
+    let end = bytes.iter().position(|&b| b == b' ')?;
+    Some((&bytes[..end], &bytes[end + 1..]))
 }
 
 /// An enumeration label from its escaped spelling: C escapes, with a space
@@ -845,6 +846,11 @@ fn unescape(label: &str) -> String {
         bytes.push(byte);
         rest = tail;
     }
+    enum_text(bytes)
+}
+
+/// Enum names and unescaped labels can contain either UTF-8 or Latin-1 text.
+fn enum_text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect())
 }
@@ -1526,7 +1532,7 @@ impl<'a> Cursor<'a> {
         Err(self.error(ErrorKind::Corrupt("an integer overflows 64 bits".into())))
     }
 
-    fn cstr(&mut self) -> Result<&'a str> {
+    fn cstr_bytes(&mut self) -> Result<&'a [u8]> {
         let rest = &self.data[self.pos..];
         let end = rest.iter().position(|&b| b == 0).ok_or_else(|| {
             self.error(ErrorKind::Corrupt(
@@ -1535,7 +1541,11 @@ impl<'a> Cursor<'a> {
         })?;
         let bytes = &rest[..end];
         self.pos += end + 1;
-        std::str::from_utf8(bytes)
+        Ok(bytes)
+    }
+
+    fn cstr(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.cstr_bytes()?)
             .map_err(|_| self.error(ErrorKind::Corrupt("a hierarchy name is not UTF-8".into())))
     }
 }

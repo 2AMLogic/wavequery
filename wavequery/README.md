@@ -171,7 +171,9 @@ that was cut carries `"truncated":true`, and so does the document.
 whose nine-value digits were read as four. `skipped` says why a signal
 holds no values: `variable_length_string` for a string, which is listed at
 the width 0 so the rest of the file loads, and `port_strength` for a port
-whose values are states and strengths.
+whose values are states and strengths. If a skipped signal supplies the clock
+for `sample`, the signal for `period`, or either edge for `delay`, the query
+returns `unsupported` with that reason.
 
     wq signals counter.vcd --scope top.sink
     {"format":"vcd",...,"limit":1000,"signals":[{"index":6,"name":"top.sink.clk_in","kind":"wire","width":1,"range":null},{"index":7,"name":"top.sink.data[0:7]","kind":"wire","width":8,"range":{"left":0,"right":7}},{"index":8,"name":"top.sink.sensed","kind":"real","width":64,"range":null}],"truncated":false}

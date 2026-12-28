@@ -89,7 +89,7 @@ reads them.
 | --------- | ------- | ----- | ---------- |
 | `fst/sv/` | `design.sv`, `tb.sv`, `tb_main.cpp` | `verilator_sv.vcd`, `verilator_sv.fst` | Verilator 5.050, built once with `--trace` and once with `--trace-fst`, both with `--trace-structs` |
 | | | `icarus_sv.vcd`, `icarus_sv.fst` | Icarus Verilog 13.0 (`-g2012`), one `sim.vvp` run as `vvp sim.vvp` and as `vvp sim.vvp -fst` |
-| `fst/vhdl/` | `nine.vhd` | `nine.fst`, `nine.vcd` | GHDL 6.0.0 from its Docker image, `--fst` and `--vcd` |
+| `fst/vhdl/` | `nine.vhd`, `ext.vhd`, `latin.vhd` | `nine.fst`, `nine.vcd`, `ext.fst`, `latin.fst` | GHDL 6.0.0 with `--fst` for all three designs and `--vcd` for `nine`. The generator converts `latin.vhd` to Latin-1 before analysis. |
 
 `design.sv` has a package with an enumeration and a packed struct, an
 interface, a generate block, a submodule, the two-state integer types `int`,

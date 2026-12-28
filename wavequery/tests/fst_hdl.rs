@@ -1000,6 +1000,7 @@ fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
         "sv/icarus_sv.fst",
         "vhdl/nine.fst",
         "vhdl/ext.fst",
+        "vhdl/latin.fst",
         "port/port.fst",
     ] {
         let bytes = read(name);
@@ -1064,6 +1065,48 @@ fn a_port_vcd2fst_wrote_is_listed_and_its_changes_skipped() {
 }
 
 #[test]
+fn edge_measurements_reject_a_port_with_skipped_values() {
+    let file = fixture("port/port.fst");
+    for args in [
+        &["sample", &file, "--clock", "top.clk", "--signals", "top.w"][..],
+        &["period", &file, "--signal", "top.clk"],
+        &[
+            "delay",
+            &file,
+            "--trigger",
+            "top.clk",
+            "--response",
+            "top.w",
+        ],
+        &[
+            "delay",
+            &file,
+            "--trigger",
+            "top.w",
+            "--response",
+            "top.clk",
+        ],
+    ] {
+        let (status, page) = wq(args);
+        assert_eq!(status, 1, "{args:?}: {page}");
+        assert_eq!(page["error"]["code"], "unsupported");
+        let message = page["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("top.clk") && message.contains("port_strength"),
+            "{message}"
+        );
+    }
+
+    // The adjacent wire still supplies a rising edge at tick 1.
+    let (status, page) = wq(&["sample", &file, "--clock", "top.w", "--signals", "top.w"]);
+    assert_eq!(status, 0, "{page}");
+    assert_eq!(
+        page["rows"],
+        json!([{"at": 1, "edge": "rising", "clean": true, "values": ["0"]}])
+    );
+}
+
+#[test]
 fn extended_vhdl_identifiers_name_and_label_their_enum_tables() {
     let page = signals(&fixture("vhdl/ext.fst"));
     let spaced = table_of(&page, "ext.a");
@@ -1082,4 +1125,28 @@ fn extended_vhdl_identifiers_name_and_label_their_enum_tables() {
         .collect();
     // The labels as ext.vhd spells them.
     assert_eq!(labels, ["idle", r"\no ack\", r"\a\\b\", r#"\q"uote\"#]);
+}
+
+#[test]
+fn a_latin1_enum_name_preserves_discovery_and_wire_transitions() {
+    let file = fixture("vhdl/latin.fst");
+    assert_eq!(
+        table_of(&signals(&file), "latin.state"),
+        json!({
+            "name": "état",
+            "labels": [
+                {"value": "00000000", "label": "idle"},
+                {"value": "00000001", "label": "ready"}
+            ]
+        })
+    );
+    // GHDL uses femtosecond ticks. The wire changes at 1 and 2 ns.
+    assert_eq!(
+        transitions(&file, "latin.wire")["events"],
+        json!([
+            {"at": 0, "value": "0"},
+            {"at": 1_000_000, "value": "1"},
+            {"at": 2_000_000, "value": "0"}
+        ])
+    );
 }

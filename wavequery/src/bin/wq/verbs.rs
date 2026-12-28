@@ -967,7 +967,7 @@ struct Sampling<'q> {
 
 fn sample_vcd<'a>(source: &'a Source, query: &Sampling<'_>) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("sample")?;
-    let clock = vcd.select(&source.file, query.clock)?;
+    let clock = vcd.select_readable(&source.file, query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 {
         let what = if clock.real {
@@ -1700,7 +1700,7 @@ struct Measured {
 fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>, Diagnostic> {
     let digital = match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select(&source.file, query.signal)?;
+            let selection = vcd.select_readable(&source.file, query.signal)?;
             (!selection.real).then_some((vcd, selection))
         }
         Data::Raw(_) => None,
@@ -2236,7 +2236,7 @@ fn delay_side<'a>(
 ) -> Result<(usize, SideSource<'a>), Diagnostic> {
     let (index, name, real) = match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select(&source.file, &side.signal)?;
+            let selection = vcd.select_readable(&source.file, &side.signal)?;
             (selection.index, selection.name, selection.real)
         }
         Data::Raw(raw) => {
