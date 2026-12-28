@@ -59,7 +59,9 @@
 //!   every decision is made on the exact combination of the two stored
 //!   samples. A `delay` check takes `from_with` and `to_with` the same way,
 //!   each with its own `from_combine` or `to_combine`. A failure record
-//!   repeats `with` and `combine`, and its samples list both variables.
+//!   repeats `with` and `combine`, and its samples list both variables. A
+//!   `delay` record with a pair on either side also names the response in
+//!   `to_signal`, `to_with` and `to_combine`.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -1031,6 +1033,20 @@ pub enum Record {
     Errored(Fault),
 }
 
+/// The response signal of a `delay` counterexample, written as `to_signal`,
+/// `to_with` and `to_combine`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Response {
+    /// The response signal.
+    pub to_signal: String,
+    /// The second signal of the response pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_with: Option<String>,
+    /// How the response pair was combined; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_combine: Option<Combine>,
+}
+
 /// One counterexample: the coordinate where an assertion did not hold, what it
 /// expected and what it measured, and a slice of the signal around it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1051,6 +1067,11 @@ pub struct Failure {
     /// signal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub combine: Option<Combine>,
+    /// The response of a `delay` check that measures a pair on either side;
+    /// absent otherwise. `signal`, `with` and `combine` are then those of the
+    /// trigger.
+    #[serde(flatten)]
+    pub response: Option<Box<Response>>,
     /// What did not hold.
     pub reason: Violation,
     /// The coordinate of the counterexample.
@@ -1753,6 +1774,7 @@ impl Frame<'_> {
             signal: Some(signal.to_owned()),
             with: None,
             combine: None,
+            response: None,
             reason,
             at: None,
             expected: None,
@@ -2329,6 +2351,16 @@ impl Wave<'_> {
         }
     }
 
+    /// The exact mean and mean square of a pair over a validated window.
+    fn moments(&self, (start, end): Span) -> Option<(BigRational, BigRational)> {
+        match self {
+            Self::One(_) => None,
+            Self::Pair(wave) => {
+                Some(wave.exact_moments(TimeBound::Binary(start), TimeBound::Binary(end)))
+            }
+        }
+    }
+
     fn settling_time(
         &self,
         start: f64,
@@ -2342,23 +2374,36 @@ impl Wave<'_> {
         }
     }
 
-    fn crossings(&self, search: &Search, hysteresis: f64) -> Result<Vec<f64>, analog::Error> {
-        let Search { threshold, edge } = *search;
-        let found = match self {
-            Self::One(wave) => wave
+    /// The crossings inside the closed window, decided on the exact
+    /// segment. With `exact` each also carries its unrounded time.
+    fn crossings(
+        &self,
+        search: &Search,
+        hysteresis: f64,
+        span: Span,
+        exact: bool,
+    ) -> Result<Vec<Instant>, analog::Error> {
+        fn inside<S: analog::Sample>(
+            wave: &Waveform<'_, S>,
+            Search { threshold, edge }: Search,
+            hysteresis: f64,
+            (start, end): Span,
+            exact: bool,
+        ) -> Result<Vec<Instant>, analog::Error> {
+            let mut found = wave
                 .crossings(threshold)
                 .edge(edge)
                 .hysteresis(hysteresis)
-                .iter()?
-                .collect(),
-            Self::Pair(wave) => wave
-                .crossings(threshold)
-                .edge(edge)
-                .hysteresis(hysteresis)
-                .iter()?
-                .collect(),
-        };
-        Ok(found)
+                .iter()?;
+            Ok(std::iter::from_fn(move || found.next_crossing())
+                .filter(|hit| !hit.compare_time(start).is_lt() && !hit.compare_time(end).is_gt())
+                .map(|hit| (hit.time(), exact.then(|| hit.exact_time())))
+                .collect())
+        }
+        match self {
+            Self::One(wave) => inside(wave, *search, hysteresis, span, exact),
+            Self::Pair(wave) => inside(wave, *search, hysteresis, span, exact),
+        }
     }
 
     fn value_at(&self, at: f64) -> Option<f64> {
@@ -2551,6 +2596,10 @@ fn nearest(value: &BigRational) -> f64 {
 /// A closed window on the scale of a plot.
 type Span = (f64, f64);
 
+/// The time of a crossing: rounded, and exact where rounding could reorder
+/// two of them. Instants order by the first, then the second.
+type Instant = (f64, Option<BigRational>);
+
 fn measurement_fault(frame: &Frame, name: &str, err: analog::Error) -> Fault {
     let reason = match err {
         analog::Error::Window { .. } | analog::Error::NoOverlap { .. } => Problem::InvalidWindow,
@@ -2661,7 +2710,7 @@ impl<'a, 'f> Analog<'a, 'f> {
     fn point_evidence(&self, failure: &mut Failure, real: &Real<'_>, span: Span, at: f64) {
         let window = real.around(at, span);
         // This window holds at most one sample on each side of the event.
-        let (mut samples, _) = real.slice(
+        let (mut samples, context_cut) = real.slice(
             (window.start.real(), window.end.real()),
             self.frame.limits.events,
         );
@@ -2671,7 +2720,7 @@ impl<'a, 'f> Analog<'a, 'f> {
         events.truncate(self.frame.limits.events);
         samples.retain(|sample| sample.at != Time::Real(at));
         let context_limit = self.frame.limits.events.saturating_sub(events.len());
-        failure.truncated = events_cut || samples.len() > context_limit;
+        failure.truncated = events_cut || context_cut || samples.len() > context_limit;
         samples.truncate(context_limit);
         samples.extend(events);
         samples.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
@@ -2694,6 +2743,13 @@ impl<'a, 'f> Analog<'a, 'f> {
                 wave.exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1))
             })
         };
+        // A pair is compared before rounding: its mean, and for the RMS its
+        // mean square against the square of the bound.
+        let moments = match statistic {
+            Statistic::Bounds => None,
+            _ if span.0 == span.1 => None,
+            _ => real.measured(|wave| wave.moments(span)),
+        };
         let (low, high) = match statistic {
             Statistic::Bounds => {
                 let extrema = extrema();
@@ -2710,7 +2766,10 @@ impl<'a, 'f> Analog<'a, 'f> {
                         point
                     }
                 } else if statistic == Statistic::Mean {
-                    exact(stats.mean)
+                    match &moments {
+                        Some((mean, _)) => mean.clone(),
+                        None => exact(stats.mean),
+                    }
                 } else {
                     exact(stats.rms)
                 };
@@ -2722,7 +2781,17 @@ impl<'a, 'f> Analog<'a, 'f> {
             (Violation::BelowMin, min, low, Ordering::Less),
             (Violation::AboveMax, max, high, Ordering::Greater),
         ] {
-            if let Some(bound) = bound.filter(|&bound| measure.cmp(&exact(bound)) == side) {
+            let compare = |bound: f64| match &moments {
+                Some((_, square)) if statistic == Statistic::Rms => {
+                    if bound < 0.0 {
+                        Ordering::Greater
+                    } else {
+                        square.cmp(&(exact(bound) * exact(bound)))
+                    }
+                }
+                _ => measure.cmp(&exact(bound)),
+            };
+            if let Some(bound) = bound.filter(|&bound| compare(bound) == side) {
                 violations.push((at, reason, bound, nearest(&measure)));
             }
         }
@@ -2810,13 +2879,10 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(fault) => return Outcome::Errored(fault),
         };
         let hits = match real
-            .measured(|wave| wave.crossings(&search, hysteresis))
+            .measured(|wave| wave.crossings(&search, hysteresis, span, false))
             .map_err(|err| measurement_fault(self.frame, real.name(), err))
         {
-            Ok(found) => found
-                .into_iter()
-                .filter(|&t| span.0 <= t && t <= span.1)
-                .collect::<Vec<_>>(),
+            Ok(found) => found,
             Err(fault) => return Outcome::Errored(fault),
         };
         let count = hits.len();
@@ -2843,7 +2909,7 @@ impl<'a, 'f> Analog<'a, 'f> {
         }
         if let Some(max) = max_count.filter(|&max| count > max) {
             // The first crossing beyond the bound.
-            failures.record(|| counted(Violation::TooManyCrossings, max, Some(hits[max])));
+            failures.record(|| counted(Violation::TooManyCrossings, max, Some(hits[max].0)));
         }
         failures.finish()
     }
@@ -2868,43 +2934,66 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(span) => span,
             Err(fault) => return Outcome::Errored(fault),
         };
+        // With a pair on either side, events are matched and timed unrounded.
+        let paired = trigger.combine.is_some() || response.combine.is_some();
         let found = |real: &Real<'_>, search: &Search| {
-            real.measured(|wave| wave.crossings(search, 0.0))
+            real.measured(|wave| wave.crossings(search, 0.0, span, paired))
                 .map_err(|err| measurement_fault(self.frame, real.name(), err))
         };
         let triggers = match found(&trigger, &from) {
-            Ok(found) => Vec::from_iter(found.into_iter().filter(|&t| span.0 <= t && t <= span.1)),
+            Ok(found) => found,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let responses: Vec<f64> = match found(&response, &to_search) {
-            Ok(found) => found
-                .into_iter()
-                .filter(|&t| span.0 <= t && t <= span.1)
-                .collect(),
+        let responses = match found(&response, &to_search) {
+            Ok(found) => found,
             Err(fault) => return Outcome::Errored(fault),
+        };
+        // A record of a pair names the response as well as the trigger.
+        let delayed = |reason: Violation| {
+            let mut failure = self.failure(&trigger, reason);
+            if paired {
+                failure.response = Some(Box::new(Response {
+                    to_signal: response.name().to_owned(),
+                    to_with: response.operands.get(1).map(|(with, _)| with.clone()),
+                    to_combine: response.combine,
+                }));
+            }
+            failure
         };
         let mut failures = self.frame.failures();
         let mut responses = responses.into_iter();
-        for &start in &triggers {
+        for trigger_at in &triggers {
+            let start = trigger_at.0;
             // Take the first unused response at or after this trigger.
             // Even an unsuccessful search consumes expired responses,
             // which cannot match any later trigger.
-            let Some(end) = responses.find(|&t| t >= start) else {
+            let Some(response_at) = responses.find(|t| t >= trigger_at) else {
                 failures.record(|| {
-                    let mut failure = self.failure(&trigger, Violation::NoResponse);
+                    let mut failure = delayed(Violation::NoResponse);
                     self.point_evidence(&mut failure, &trigger, span, start);
                     failure
                 });
                 continue;
             };
-            let measured = end - start;
+            let end = response_at.0;
+            let unrounded = trigger_at
+                .1
+                .as_ref()
+                .zip(response_at.1.as_ref())
+                .map(|(from, to)| to - from);
+            let measured = unrounded.as_ref().map_or(end - start, nearest);
             let violated = |bound: Option<f64>, low: bool| {
                 bound.filter(|&bound| {
-                    if low {
-                        measured < bound
+                    let side = if low {
+                        Ordering::Less
                     } else {
-                        measured > bound
-                    }
+                        Ordering::Greater
+                    };
+                    let order = match &unrounded {
+                        Some(delay) => Some(delay.cmp(&exact(bound))),
+                        None => measured.partial_cmp(&bound),
+                    };
+                    order == Some(side)
                 })
             };
             for (bound, reason) in [
@@ -2915,7 +3004,7 @@ impl<'a, 'f> Analog<'a, 'f> {
                     continue;
                 };
                 failures.record(|| {
-                    let mut failure = self.failure(&trigger, reason);
+                    let mut failure = delayed(reason);
                     failure.at = Some(Time::Real(start));
                     failure.expected = Some(Sample::Real(bound));
                     failure.actual = Some(Sample::Real(measured));

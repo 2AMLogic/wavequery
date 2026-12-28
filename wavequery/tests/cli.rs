@@ -5180,8 +5180,18 @@ fn a_pair_measures_the_difference_and_the_mean_of_two_signals() {
             (json!("v(outn)"), json!(stored.1), json!(0.0), json!(6.0)),
             "{text}"
         );
-        for key in ["min", "max", "peak_to_peak", "mean", "rms", "settling_time"] {
+        for key in ["min", "max", "peak_to_peak", "settling_time"] {
             assert_eq!(pair[key], inline[key], "{key}: {text}");
+        }
+        // A pair's mean and RMS are rounded once from exact values; those of
+        // a stored variable are accumulated in floating point.
+        for key in ["mean", "rms"] {
+            let (exact, float) = (pair[key].as_f64(), inline[key].as_f64());
+            let (exact, float) = (exact.unwrap(), float.unwrap());
+            assert!(
+                (exact - float).abs() <= 1e-15 * float.abs(),
+                "{key}: {text}"
+            );
         }
     }
     let (_, difference) = ok(&[
@@ -5705,4 +5715,123 @@ fn delay_names_its_own_flags_when_a_side_is_given_both_combinations() {
             format!("`delay` takes `{minus}` or `{mean}`, not both")
         );
     }
+}
+
+/// `2^-55`, which `1 ± u` rounds away.
+const TINY: f64 = 1.0 / (1u64 << 55) as f64;
+
+/// `v(a)` and `v(b)` at the times 0 and 1.
+fn two_point_raw(a: [f64; 2], b: [f64; 2]) -> Scratch {
+    let points: Vec<Vec<Sample>> = (0..2)
+        .map(|i| {
+            vec![
+                Sample::Real(i as f64),
+                Sample::Real(a[i]),
+                Sample::Real(b[i]),
+            ]
+        })
+        .collect();
+    let variables = [("time", "time"), ("v(a)", "voltage"), ("v(b)", "voltage")];
+    Scratch::write(
+        "two.raw",
+        raw_file("Transient Analysis", &variables, &points, true),
+    )
+}
+
+#[test]
+fn delay_orders_a_pair_event_by_its_unrounded_time() {
+    // The pair crosses 0.5 at `0.5 + 2^-55`, after `v(a)` does at 0.5.
+    let file = two_point_raw([0.0, 1.0], [TINY, TINY]);
+    let (text, delay) = ok(&[
+        "delay",
+        &file.arg(),
+        "--trigger",
+        "v(a)",
+        "--trigger-minus",
+        "v(b)",
+        "--trigger-threshold",
+        "0.5",
+        "--response",
+        "v(a)",
+        "--response-threshold",
+        "0.5",
+    ]);
+    assert_eq!(delay["unmatched"], json!(1), "{text}");
+    assert_eq!(delay["delays"], json!([]), "{text}");
+}
+
+#[test]
+fn a_pair_derives_its_statistics_levels_and_band_exactly() {
+    let measure = |a, b, extra: &[&str]| {
+        let file = two_point_raw(a, b);
+        ok(&with(
+            &[
+                "measure",
+                &file.arg(),
+                "--signal",
+                "v(a)",
+                "--minus",
+                "v(b)",
+            ],
+            extra,
+        ))
+        .1
+    };
+    let mean = measure([1.0, -1.0], [-TINY, -TINY], &[]);
+    assert_eq!(mean["mean"], json!(TINY));
+    let peak = measure([1.0, 1.0], [TINY, -5.0 * TINY], &[]);
+    assert_eq!(peak["peak_to_peak"], json!(6.0 * TINY));
+    let tolerance = (2.0 * TINY).to_string();
+    let settled = measure(
+        [1.0, 1.0],
+        [-TINY, -TINY],
+        &["--settling-target", "1", "--settling-tol", &tolerance],
+    );
+    assert_eq!(settled["settling_time"], json!(0.0));
+
+    let file = two_point_raw([1.0, 1.0], [TINY, -5.0 * TINY]);
+    let (text, slew) = ok(&["slew", &file.arg(), "--signal", "v(a)", "--minus", "v(b)"]);
+    assert_eq!(slew["direction"], json!("rising"), "{text}");
+    assert_eq!(slew["transition_time"], json!(0.8), "{text}");
+}
+
+#[test]
+fn an_event_window_of_a_pair_stays_inside_its_overlap() {
+    let file = Scratch::write(
+        "overlap.vcd",
+        "$timescale 1 ns $end\n$scope module top $end\n\
+         $var real 64 $ a $end\n$var real 64 % b $end\n$upscope $end\n$enddefinitions $end\n\
+         $dumpvars\nr0 $\nr1 %\n$end\n#1 r1 %\n#2 r4 $\n#3 r1 %\n#4 r4 $\n#5 r3 %\n#6 r0 $\n",
+    );
+    let path = file.arg();
+    for args in [
+        vec!["crossings", &path, "--signal", "top.a", "--minus", "top.b"],
+        vec!["period", &path, "--signal", "top.a", "--minus", "top.b"],
+    ] {
+        err(
+            &with(&args, &["--threshold", "0", "--end", "6"]),
+            1,
+            "invalid_window",
+        );
+    }
+    err(
+        &[
+            "delay",
+            &path,
+            "--trigger",
+            "top.a",
+            "--trigger-minus",
+            "top.b",
+            "--trigger-threshold",
+            "0",
+            "--response",
+            "top.a",
+            "--response-threshold",
+            "1",
+            "--end",
+            "6",
+        ],
+        1,
+        "invalid_window",
+    );
 }

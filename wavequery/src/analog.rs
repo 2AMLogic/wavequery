@@ -23,6 +23,10 @@ use std::fmt;
 
 /// A sample of a [`Waveform`]: a stored number, or a value kept exact.
 pub trait Sample: Copy + fmt::Debug {
+    /// Whether values derived from the samples (statistics, levels taken from
+    /// the signal and settling bands) stay exact until they are compared or
+    /// reported.
+    const EXACT: bool;
     /// The exact value of the sample.
     fn exact(&self) -> BigRational;
     /// The value rounded to floating point.
@@ -46,6 +50,8 @@ pub trait Sample: Copy + fmt::Debug {
 }
 
 impl Sample for f64 {
+    const EXACT: bool = false;
+
     fn exact(&self) -> BigRational {
         rational(*self)
     }
@@ -80,6 +86,8 @@ impl Sample for f64 {
 pub struct Exact<'a>(&'a BigRational);
 
 impl Sample for Exact<'_> {
+    const EXACT: bool = true;
+
     fn exact(&self) -> BigRational {
         self.0.clone()
     }
@@ -253,6 +261,9 @@ impl<'a, S: Sample> Waveform<'a, S> {
     /// Statistics over a window whose bounds can retain exact decimal coordinates.
     pub fn stats_in(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Result<Stats, Error> {
         self.check_window(start, end)?;
+        if S::EXACT {
+            return Ok(self.exact_stats(start, end));
+        }
         let mut corners = self.indexed_corners(start, end);
         let first = corners.next().expect("validated window has a corner").value;
         let (min, max) = corners.clone().fold((first, first), |(min, max), corner| {
@@ -307,6 +318,54 @@ impl<'a, S: Sample> Waveform<'a, S> {
         })
     }
 
+    /// The statistics of exact samples, each rounded once.
+    fn exact_stats(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Stats {
+        let extrema = self.exact_extrema(start, end);
+        let (min, max) = (extrema.min.1, extrema.max.1);
+        let (mean, mean_square) = self.exact_moments(start, end);
+        let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
+        Stats {
+            min: nearest(&min),
+            max: nearest(&max),
+            peak_to_peak: nearest(&(&max - &min)),
+            mean: nearest(&mean),
+            rms: square_root(&mean_square),
+        }
+    }
+
+    /// The exact mean and mean square over a validated window.
+    pub(crate) fn exact_moments(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+    ) -> (BigRational, BigRational) {
+        let mut corners = self.indexed_corners(start, end).map(|corner| {
+            let value = self.exact_at(corner.time).expect("corner in the window");
+            (corner.time.rational().into_owned(), value)
+        });
+        let (mut t0, mut a) = corners.next().expect("validated window has a corner");
+        let (mut areas, mut squares) = (Vec::new(), Vec::new());
+        for (t, b) in corners {
+            let width = &t - &t0;
+            areas.push(&width * (&a + &b));
+            squares.push(&width * (&a * &a + &a * &b + &b * &b));
+            (t0, a) = (t, b);
+        }
+        if areas.is_empty() {
+            let square = &a * &a;
+            return (a, square);
+        }
+        let duration = start.duration_to(end);
+        let whole = |parts: i32| &duration * BigRational::from_integer(parts.into());
+        (total(areas) / whole(2), total(squares) / whole(3))
+    }
+
+    /// Each sample less `level`, exactly: the signal reaches `level` where
+    /// these reach zero.
+    fn less(&self, level: &BigRational) -> Vec<BigRational> {
+        self.value.iter().map(|v| v.exact() - level).collect()
+    }
+
     /// The earliest time in the closed window `[start, end]` from which the
     /// signal stays within `tolerance` of `target` until `end`.
     ///
@@ -348,7 +407,36 @@ impl<'a, S: Sample> Waveform<'a, S> {
         if !tolerance.is_finite() || tolerance < 0.0 {
             return Err(Error::NegativeWidth(tolerance));
         }
-        let (low, high) = (target - tolerance, target + tolerance);
+        if S::EXACT {
+            // `target ± tolerance` need not be an `f64`, so move the signal
+            // instead of the band.
+            let moved = self.less(&rational(target));
+            let samples: Vec<Exact<'_>> = moved.iter().map(Exact).collect();
+            let moved = Waveform {
+                time: self.time,
+                value: &samples,
+            };
+            return Ok(
+                match moved.settled_within(start, end, -tolerance, tolerance) {
+                    None => None,
+                    Some(SettlingEntry::WindowStart) => Some(SettlingEntry::WindowStart),
+                    Some(SettlingEntry::BandEntry(event)) => {
+                        Some(SettlingEntry::BandEntry(event.detach()))
+                    }
+                },
+            );
+        }
+        Ok(self.settled_within(start, end, target - tolerance, target + tolerance))
+    }
+
+    /// The last entry into `[low, high]` of a validated window.
+    fn settled_within(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        low: f64,
+        high: f64,
+    ) -> Option<SettlingEntry<S>> {
         let (mut settled, mut previous) = (None, None);
         for corner in self.indexed_corners(start, end) {
             if self.in_band(corner, low, high) {
@@ -365,7 +453,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
             }
             previous = Some(corner.time.rounded());
         }
-        Ok(settled)
+        settled
     }
 
     /// The first transition between two levels in the closed window
@@ -437,6 +525,9 @@ impl<'a, S: Sample> Waveform<'a, S> {
         }
         self.check_window(start, end)?;
 
+        if S::EXACT && spec.levels.is_none() {
+            return self.exact_transition(start, end, spec.fractions);
+        }
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
             None => {
@@ -456,13 +547,63 @@ impl<'a, S: Sample> Waveform<'a, S> {
             Some(reason) => Err(reason),
             None => {
                 let at = |fraction| linear_at(fraction, 0.0, 1.0, low, high);
-                let thresholds = (at(low_fraction), at(high_fraction));
-                self.first_edge(start, end, thresholds, directions)?
+                let (low, high) = (at(low_fraction), at(high_fraction));
+                self.first_edge((self, low), (self, high), start, end, directions)?
+                    .map(|found| found.edge(low, high, (high - low).abs(), |event| event))
             }
         };
         Ok(Transition {
             low_level: low,
             high_level: high,
+            edge,
+        })
+    }
+
+    /// [`Self::transition_in`] between the values at the window ends, with
+    /// the levels and thresholds kept exact.
+    fn exact_transition(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        (low_fraction, high_fraction): (f64, f64),
+    ) -> Result<Transition<S>, Error> {
+        let extrema = self.exact_extrema(start, end);
+        let unusable = extrema.no_step();
+        let (first, last) = (extrema.initial, extrema.final_value);
+        let direction = if last > first {
+            Edge::Rising
+        } else {
+            Edge::Falling
+        };
+        let (low, high) = if last > first {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
+        let edge = match unusable {
+            Some(reason) => Err(reason),
+            None => {
+                let at = |fraction| &low + rational(fraction) * (&high - &low);
+                let (from, to) = (at(low_fraction), at(high_fraction));
+                let (moved_from, moved_to) = (self.less(&from), self.less(&to));
+                let from_samples: Vec<Exact<'_>> = moved_from.iter().map(Exact).collect();
+                let to_samples: Vec<Exact<'_>> = moved_to.iter().map(Exact).collect();
+                let moved = |value| Waveform {
+                    time: self.time,
+                    value,
+                };
+                let (below, above) = (moved(&from_samples), moved(&to_samples));
+                self.first_edge((&below, 0.0), (&above, 0.0), start, end, &[direction])?
+                    .map(|found| {
+                        let height = nearest(&(&to - &from));
+                        found.edge(nearest(&from), nearest(&to), height, EventTime::detach)
+                    })
+            }
+        };
+        Ok(Transition {
+            low_level: nearest(&low),
+            high_level: nearest(&high),
             edge,
         })
     }
@@ -576,30 +717,25 @@ impl<'a, S: Sample> Waveform<'a, S> {
     }
 
     /// The edge in one of `directions` that completes first in the window.
-    fn first_edge(
+    /// The low and high threshold each come with the waveform to search for
+    /// it.
+    fn first_edge<T: Sample>(
         &self,
+        low: (&Waveform<'_, T>, f64),
+        high: (&Waveform<'_, T>, f64),
         start: TimeBound<'_>,
         end: TimeBound<'_>,
-        (low, high): (f64, f64),
         directions: &[Edge],
-    ) -> Result<Result<TransitionEdge<S>, NoTransition>, Error> {
-        let mut best: Option<(BigRational, TransitionEdge<S>)> = None;
+    ) -> Result<Result<FoundEdge<T>, NoTransition>, Error> {
+        let mut best: Option<(BigRational, FoundEdge<T>)> = None;
         let (mut low_crossed, mut high_crossed) = (false, false);
         for &direction in directions {
-            let (from_level, to_level) = match direction {
-                Edge::Falling => (high, low),
-                _ => (low, high),
-            };
-            let search = |level| -> Result<_, Error> {
-                let mut crossings = self.crossings(level).edge(direction).iter()?;
-                Ok(std::iter::from_fn(move || crossings.next_crossing())
-                    .skip_while(move |event| event.compare_bound(start).is_lt())
-                    .take_while(move |event| !event.compare_bound(end).is_gt()))
-            };
-            let mut departures = search(from_level)?.peekable();
-            let mut departure: Option<EventTime<S>> = None;
+            let falling = direction == Edge::Falling;
+            let (from, to) = if falling { (high, low) } else { (low, high) };
+            let mut departures = edges_in(from, direction, start, end)?.peekable();
+            let mut departure: Option<EventTime<T>> = None;
             let mut arrived = false;
-            for arrival in search(to_level)? {
+            for arrival in edges_in(to, direction, start, end)? {
                 arrived = true;
                 let arrival_time = arrival.exact_time();
                 while let Some(event) = departures.next_if(|d| d.exact_time() <= arrival_time) {
@@ -612,23 +748,19 @@ impl<'a, S: Sample> Waveform<'a, S> {
                     let transition_time = (&arrival_time - departure.exact_time())
                         .to_f64()
                         .expect("duration converts to floating point");
-                    let edge = TransitionEdge {
+                    let found = FoundEdge {
                         direction,
-                        from_level,
-                        to_level,
                         from: departure,
                         to: arrival,
                         transition_time,
-                        average_slope: (to_level - from_level) / transition_time,
                     };
-                    best = Some((arrival_time, edge));
+                    best = Some((arrival_time, found));
                 }
                 break;
             }
             let departed = departure.is_some() || departures.next().is_some();
-            let (from_is_low, to_is_low) = (from_level == low, to_level == low);
-            low_crossed |= (from_is_low && departed) || (to_is_low && arrived);
-            high_crossed |= (!from_is_low && departed) || (!to_is_low && arrived);
+            low_crossed |= if falling { arrived } else { departed };
+            high_crossed |= if falling { departed } else { arrived };
         }
         Ok(match best {
             Some((_, edge)) => Ok(edge),
@@ -742,6 +874,52 @@ impl<'a, S: Sample> Waveform<'a, S> {
         let tail = (start < end && TimeBound::Binary(self.time[last - 1]) != end)
             .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
+    }
+}
+
+/// The crossings of a level in one direction inside the closed window.
+fn edges_in<'a, 'w: 'a, T: Sample + 'a>(
+    (wave, level): (&Waveform<'w, T>, f64),
+    direction: Edge,
+    start: TimeBound<'a>,
+    end: TimeBound<'a>,
+) -> Result<impl Iterator<Item = EventTime<T>> + 'a, Error> {
+    let mut crossings = wave.crossings(level).edge(direction).iter()?;
+    Ok(std::iter::from_fn(move || crossings.next_crossing())
+        .skip_while(move |event| event.compare_bound(start).is_lt())
+        .take_while(move |event| !event.compare_bound(end).is_gt()))
+}
+
+/// An edge as [`Waveform::first_edge`] found it, on the waveforms it searched.
+struct FoundEdge<T: Sample> {
+    direction: Edge,
+    from: EventTime<T>,
+    to: EventTime<T>,
+    transition_time: f64,
+}
+
+impl<T: Sample> FoundEdge<T> {
+    /// The edge between the thresholds `low` and `high`, `height` apart.
+    fn edge<S: Sample>(
+        self,
+        low: f64,
+        high: f64,
+        height: f64,
+        event: impl Fn(EventTime<T>) -> EventTime<S>,
+    ) -> TransitionEdge<S> {
+        let (from_level, to_level, rise) = match self.direction {
+            Edge::Falling => (high, low, -height),
+            _ => (low, high, height),
+        };
+        TransitionEdge {
+            direction: self.direction,
+            from_level,
+            to_level,
+            from: event(self.from),
+            to: event(self.to),
+            transition_time: self.transition_time,
+            average_slope: rise / self.transition_time,
+        }
     }
 }
 
@@ -965,6 +1143,43 @@ fn root_fraction(weight: BigRational) -> f64 {
     // root into range. Undo the scale after taking the root.
     let scaled = BigRational::new_raw(weight.numer() << 2044, weight.denom().clone());
     scaled.to_f64().expect("scaled fraction").sqrt() * f64::MIN_POSITIVE
+}
+
+/// Sum in pairs, which keeps the denominators of the partial sums small.
+fn total(mut parts: Vec<BigRational>) -> BigRational {
+    while parts.len() > 1 {
+        let mut pairs = parts.into_iter();
+        parts = std::iter::from_fn(|| {
+            let first = pairs.next()?;
+            Some(match pairs.next() {
+                Some(second) => first + second,
+                None => first,
+            })
+        })
+        .collect();
+    }
+    parts.pop().unwrap_or_else(|| rational(0.0))
+}
+
+/// The square root of a nonnegative exact value whose own `f64` may overflow
+/// or underflow.
+fn square_root(value: &BigRational) -> f64 {
+    if !value.is_positive() {
+        return 0.0;
+    }
+    // Take out an even power of two, and put half of it back on the root.
+    let exponent = (value.numer().bits() as i64 - value.denom().bits() as i64) / 2;
+    let shift = (2 * exponent.unsigned_abs()) as usize;
+    let (mut numer, mut denom) = (value.numer().clone(), value.denom().clone());
+    if exponent >= 0 {
+        denom <<= shift;
+    } else {
+        numer <<= shift;
+    }
+    let scaled = BigRational::new_raw(numer, denom);
+    let root = scaled.to_f64().expect("scaled value").sqrt();
+    let half = (exponent / 2) as i32;
+    root * 2.0_f64.powi(half) * 2.0_f64.powi(exponent as i32 - half)
 }
 
 /// Exact rational value of a finite binary sample or coordinate.
@@ -1202,6 +1417,8 @@ pub enum SettlingEntry<S: Sample = f64> {
 pub struct EventTime<S: Sample = f64> {
     rounded: f64,
     segment: Option<LevelCrossing<S>>,
+    /// Without a segment, where the exact time lies against `rounded`.
+    residue: Ordering,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1221,6 +1438,7 @@ impl<S: Sample> EventTime<S> {
         let rounded = crossing_time(level, (v0, v1, t0, t1));
         Self {
             rounded,
+            residue: Ordering::Equal,
             segment: Some(LevelCrossing {
                 t0,
                 t1,
@@ -1236,8 +1454,20 @@ impl<S: Sample> EventTime<S> {
         self.rounded
     }
 
+    /// The same event without its segment, which may borrow samples that do
+    /// not outlive the search. It still orders exactly against every `f64`.
+    fn detach<T: Sample>(self) -> EventTime<T> {
+        EventTime {
+            rounded: self.rounded,
+            segment: None,
+            residue: self.exact_time().cmp(&rational(self.rounded)),
+        }
+    }
+
     /// The position of the event on its original segment, without rounding.
-    fn exact_time(self) -> BigRational {
+    /// An edge of a pair measured between levels taken from the signal holds
+    /// no segment and gives the rounded time.
+    pub fn exact_time(self) -> BigRational {
         match self.segment {
             Some(LevelCrossing {
                 t0,
@@ -1281,7 +1511,7 @@ impl<S: Sample> EventTime<S> {
             level,
         }) = self.segment
         else {
-            return rational(self.rounded).cmp(at);
+            return rational(self.rounded).cmp(at).then(self.residue);
         };
         if at < &rational(t0) {
             return Ordering::Greater;

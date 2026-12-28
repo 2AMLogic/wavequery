@@ -465,7 +465,7 @@ window and answer is in its units, and the document names both signals with
 present for one signal.
 
     wq measure tran.raw --signal 'v(out)' --minus 'v(in)' --start 2e-6 --end 3e-6
-    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","start":2e-6,"end":3e-6,"min":-0.9985011678130131,"max":-0.9975031657281586,"peak_to_peak":0.0009980020848545657,"mean":-0.9980020837767337,"rms":0.9980021253601525}
+    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","start":2e-6,"end":3e-6,"min":-0.9985011678130131,"max":-0.9975031657281586,"peak_to_peak":0.0009980020848545702,"mean":-0.9980020837767337,"rms":0.9980021253601524}
 
     wq crossings tran.raw --signal 'v(out)' --minus 'v(in)' --threshold -0.999 --edge rising
     {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","threshold":-0.999,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555816e-6],"truncated":false}
@@ -482,8 +482,10 @@ are each rounded to an `f64` and the rounded levels are not exactly 1 apart.
   its segment, which sample is the extreme, and whether a window holds a
   step. A result is rounded once, when it is reported, so a difference
   smaller than one `f64` step still crosses a threshold it passes through,
-  at the right time. The time-weighted `mean` and `rms` integrate the
-  rounded samples, as they do for one signal. The library form is
+  at the right time. So are the time-weighted `mean` and `rms`,
+  `peak_to_peak`, the levels `slew` takes from the window ends, a settling
+  band, and the order of two `delay` events whose times round to the same
+  `f64`. The library form is
   [`Waveform::pair`](src/analog.rs), whose samples are kept exact.
 - **Range and change times.** A signal has no value outside its samples, so
   the pair is defined on the overlap of the two sampled ranges and changes
@@ -497,7 +499,9 @@ are each rounded to an `f64` and the rounded levels are not exactly 1 apart.
   plot: a one-bit signal, including in `period` and on either side of
   `delay`, is `not_a_real_signal`; a complex plot is `complex_signal`; a
   name no other plot or signal has is `unknown_signal`. `--minus` and `--mean`
-  go alone: giving both is `invalid_arguments`.
+  go alone: giving both is `invalid_arguments`. In an `assert` record, a
+  `delay` with a pair on either side names the response in `to_signal`,
+  `to_with` and `to_combine`.
 
 ### Setup and hold margin
 

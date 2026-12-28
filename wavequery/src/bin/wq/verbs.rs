@@ -1185,6 +1185,29 @@ fn paired(
     })
 }
 
+/// A pair is defined on the overlap of its signals only, so a window of one,
+/// which the event verbs do not otherwise hold to the samples, must lie in it.
+fn pair_window(
+    source: &Source,
+    subject: &Subject,
+    time: &[f64],
+    (start, end): (Option<f64>, Option<f64>),
+    (lower, upper): (&Option<AnalogBound>, &Option<AnalogBound>),
+) -> Result<(), Diagnostic> {
+    let (Some(&first), Some(&last), Some(start), Some(end)) =
+        (time.first(), time.last(), start, end)
+    else {
+        return Ok(());
+    };
+    if TimeBound::Binary(first) <= measurement_bound(start, lower.as_ref())
+        && measurement_bound(end, upper.as_ref()) <= TimeBound::Binary(last)
+    {
+        return Ok(());
+    }
+    let error = analog::Error::Window { start, end };
+    Err(analog_failure(&subject.signal, &source.file, error))
+}
+
 /// What `crossings` searches for: the signal, the level and its band.
 struct Crossing<'a> {
     signal: &'a str,
@@ -1244,6 +1267,9 @@ fn crossings_on<'a, S: analog::Sample>(
         .or_else(|| time.last().copied());
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
+    }
+    if subject.with.is_some() {
+        pair_window(source, subject, time, (start, end), (&lower, &upper))?;
     }
     let mut search = waveform
         .crossings(threshold)
@@ -1754,6 +1780,9 @@ fn analog_period_on<S: analog::Sample>(
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
+    if subject.with.is_some() {
+        pair_window(source, &subject, time, (start, end), (&lower, &upper))?;
+    }
     let mut search = waveform
         .crossings(threshold)
         .hysteresis(hysteresis)
@@ -1832,6 +1861,14 @@ fn with_starts<T>(
 struct Moment<T> {
     at: T,
     coordinate: Coordinate,
+}
+
+/// A floating-point event time, with its unrounded value when a side of the
+/// query is a pair. Instants order by the first, then the second.
+type Instant = (f64, Option<BigRational>);
+
+fn instant<S: analog::Sample>(hit: EventTime<S>, exact: bool) -> Instant {
+    (hit.time(), exact.then(|| hit.exact_time()))
 }
 
 /// The durations between two events of one axis: how they add up and how
@@ -1982,11 +2019,11 @@ struct Paired {
 fn pair_delays<T, S>(
     triggers: &mut dyn Iterator<Item = Moment<T>>,
     responses: &mut dyn Iterator<Item = Moment<T>>,
-    between: impl Fn(T, T) -> S,
+    between: impl Fn(&T, &T) -> S,
     limit: usize,
 ) -> (Found<S>, Vec<DelayRow>, Vec<Coordinate>)
 where
-    T: Copy + PartialOrd,
+    T: PartialOrd,
     S: Span,
 {
     let mut found = Found {
@@ -1998,10 +2035,13 @@ where
     let mut unmatched = Vec::new();
     let mut next = responses.next();
     for trigger in triggers {
-        while next.is_some_and(|response| response.at < trigger.at) {
+        while next
+            .as_ref()
+            .is_some_and(|response| response.at < trigger.at)
+        {
             next = responses.next();
         }
-        let Some(response) = next else {
+        let Some(response) = &next else {
             found.unmatched += 1;
             if unmatched.len() < limit {
                 unmatched.push(trigger.coordinate);
@@ -2010,7 +2050,7 @@ where
             }
             continue;
         };
-        let delay = between(trigger.at, response.at);
+        let delay = between(&trigger.at, &response.at);
         found.tally.push(delay, trigger.coordinate);
         if rows.len() < limit {
             rows.push(DelayRow {
@@ -2069,7 +2109,8 @@ fn tick_events(
     edge: Edge,
     start: u64,
     end: u64,
-) -> Result<Vec<Moment<f64>>, Diagnostic> {
+    exact: bool,
+) -> Result<Vec<Moment<Instant>>, Diagnostic> {
     clock_edges(&source.vcd("delay")?.trace, signal, edge, start, end)
         .filter(|edge| edge.clean)
         .map(|edge| {
@@ -2081,7 +2122,7 @@ fn tick_events(
                 )));
             }
             Ok(Moment {
-                at,
+                at: (at, exact.then(|| BigRational::from_integer(edge.time.into()))),
                 coordinate: Coordinate::Tick(edge.time),
             })
         })
@@ -2095,7 +2136,8 @@ fn floating_crossings<'a, S: analog::Sample>(
     mut search: CrossingsIter<'a, S>,
     vcd: bool,
     failure: &'a mut Option<Diagnostic>,
-) -> impl Iterator<Item = Moment<f64>> + 'a {
+    exact: bool,
+) -> impl Iterator<Item = Moment<Instant>> + 'a {
     std::iter::from_fn(move || {
         if failure.is_some() {
             return None;
@@ -2103,7 +2145,7 @@ fn floating_crossings<'a, S: analog::Sample>(
         let hit = search.next_crossing()?;
         match event_coordinate(vcd, hit, "crossing", [None, None]) {
             Ok(coordinate) => Some(Moment {
-                at: hit.time(),
+                at: instant(hit, exact),
                 coordinate,
             }),
             Err(error) => {
@@ -2278,7 +2320,7 @@ fn tick_delays(
     let (found, rows, unmatched) = pair_delays(
         &mut edges(from, query.trigger.edge, start, end),
         &mut edges(to, query.response.edge, 0, trace.end_time),
-        |from: u64, to: u64| to - from,
+        |from: &u64, to: &u64| to - from,
         query.limit,
     );
     Ok(found.report(
@@ -2297,52 +2339,58 @@ fn floating_delays(
     to: &SideSource<'_>,
 ) -> Result<Paired, Diagnostic> {
     let vcd = matches!(source.data, Data::Vcd(_));
-    let (start, end, triggers): (Option<Coordinate>, Option<Coordinate>, Vec<Moment<f64>>) =
-        match from {
-            SideSource::Bit { subject, signal } => {
-                let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
-                let triggers = tick_events(
-                    source,
-                    &subject.signal,
-                    *signal,
-                    query.trigger.edge,
-                    start,
-                    end,
-                )?;
-                (
-                    Some(Coordinate::Tick(start)),
-                    Some(Coordinate::Tick(end)),
-                    triggers,
-                )
+    let exact = query.trigger.pair.is_some() || query.response.pair.is_some();
+    let (start, end, triggers): Triggers = match from {
+        SideSource::Bit { subject, signal } => {
+            let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
+            let triggers = tick_events(
+                source,
+                &subject.signal,
+                *signal,
+                query.trigger.edge,
+                start,
+                end,
+                exact,
+            )?;
+            (
+                Some(Coordinate::Tick(start)),
+                Some(Coordinate::Tick(end)),
+                triggers,
+            )
+        }
+        SideSource::Real {
+            subject,
+            waves,
+            threshold,
+        } => match waves {
+            Waves::One(wave) => {
+                let (time, value) = wave.parts();
+                let waveform = Waveform::new(time, value)
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let (start, end, triggers) =
+                    trigger_moments(source, subject, &waveform, query, *threshold)?;
+                (start, end, triggers)
             }
-            SideSource::Real {
-                subject,
-                waves,
-                threshold,
-            } => match waves {
-                Waves::One(wave) => {
-                    let (time, value) = wave.parts();
-                    let waveform = Waveform::new(time, value)
-                        .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
-                    let (start, end, triggers) =
-                        trigger_moments(source, subject, &waveform, query, *threshold)?;
-                    (start, end, triggers)
-                }
-                Waves::Pair { first, second, .. } => {
-                    let pair = paired(source, subject, first, second)?;
-                    let samples = pair.samples();
-                    let waveform = pair
-                        .waveform(&samples)
-                        .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
-                    let (start, end, triggers) =
-                        trigger_moments(source, subject, &waveform, query, *threshold)?;
-                    (start, end, triggers)
-                }
-            },
-        };
+            Waves::Pair { first, second, .. } => {
+                let pair = paired(source, subject, first, second)?;
+                let samples = pair.samples();
+                let waveform = pair
+                    .waveform(&samples)
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let (start, end, triggers) =
+                    trigger_moments(source, subject, &waveform, query, *threshold)?;
+                (start, end, triggers)
+            }
+        },
+    };
     let mut triggers = triggers.into_iter();
-    let between = |from: f64, to: f64| to - from;
-    let mut pair = |responses: &mut dyn Iterator<Item = Moment<f64>>| {
+    let between = |from: &Instant, to: &Instant| match (&from.1, &to.1) {
+        (Some(from), Some(to)) => {
+            num_traits::ToPrimitive::to_f64(&(to - from)).expect("finite delay")
+        }
+        _ => to.0 - from.0,
+    };
+    let mut pair = |responses: &mut dyn Iterator<Item = Moment<Instant>>| {
         pair_delays(&mut triggers, responses, between, query.limit)
     };
     // A response is the next edge of its signal, wherever it falls.
@@ -2357,6 +2405,7 @@ fn floating_delays(
                 query.response.edge,
                 0,
                 end_time,
+                exact,
             )?;
             pair(&mut responses.into_iter())
         }
@@ -2371,7 +2420,7 @@ fn floating_delays(
                     .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
                 let search =
                     side_crossings(source, subject, &waveform, *threshold, query.response.edge)?;
-                let mut responses = floating_crossings(search, vcd, &mut failure);
+                let mut responses = floating_crossings(search, vcd, &mut failure, exact);
                 pair(&mut responses)
             }
             Waves::Pair { first, second, .. } => {
@@ -2382,7 +2431,7 @@ fn floating_delays(
                     .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
                 let search =
                     side_crossings(source, subject, &waveform, *threshold, query.response.edge)?;
-                let mut responses = floating_crossings(search, vcd, &mut failure);
+                let mut responses = floating_crossings(search, vcd, &mut failure, exact);
                 pair(&mut responses)
             }
         },
@@ -2395,7 +2444,7 @@ fn floating_delays(
 
 /// The triggers of a `delay` query: its window as the document reports it,
 /// and the trigger moments inside it.
-type Triggers = (Option<Coordinate>, Option<Coordinate>, Vec<Moment<f64>>);
+type Triggers = (Option<Coordinate>, Option<Coordinate>, Vec<Moment<Instant>>);
 
 /// The trigger crossings of a real side in the window, read as `crossings`
 /// reads it, with the window as the document reports it.
@@ -2420,6 +2469,10 @@ fn trigger_moments<S: analog::Sample>(
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
+    if subject.with.is_some() {
+        pair_window(source, subject, time, (start, end), (&lower, &upper))?;
+    }
+    let exact = query.trigger.pair.is_some() || query.response.pair.is_some();
     let bounds = [lower.as_ref(), upper.as_ref()];
     let mut search = side_crossings(source, subject, waveform, threshold, query.trigger.edge)?;
     let triggers = hits_in_window(
@@ -2432,7 +2485,7 @@ fn trigger_moments<S: analog::Sample>(
     .into_iter()
     .map(|hit| {
         Ok(Moment {
-            at: hit.time(),
+            at: instant(hit, exact),
             coordinate: event_coordinate(vcd, hit, "crossing", bounds)?,
         })
     })

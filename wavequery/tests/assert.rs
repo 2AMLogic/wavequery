@@ -3408,7 +3408,8 @@ fn every_analog_check_measures_a_pair_and_names_both_signals_on_failure() {
 fn a_pair_reports_what_it_cannot_measure() {
     let dir = TempDir::new();
     let raw = pair_raw(&dir);
-    let ac = format!("{}/tests/fixtures/ac_ascii.raw", env!("CARGO_MANIFEST_DIR"));
+    // Beside the generated file, under a name that sorts before it.
+    let ac = dir.write("ac.raw", include_str!("fixtures/ac_ascii.raw"));
     let report = run(&json!({
         "targets": files(&[&raw, &ac]),
         "assertions": [
@@ -3418,8 +3419,8 @@ fn a_pair_reports_what_it_cannot_measure() {
             { "id": "fine", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "max": 3.0 }
         ]
     }));
-    // Records come in trace path order: the fixture before the temporary
-    // directory. Every check on the complex plot is refused, pair or not; on
+    // Records come in trace path order: the complex plot first. Every check
+    // on it is refused, pair or not; on
     // the real plot `v(out)` is simply unknown.
     assert_eq!(
         (
@@ -3511,5 +3512,97 @@ fn max_events_bounds_the_samples_of_a_pair_at_a_counterexample() {
         assert!(found[0].at.is_some());
         assert_eq!(found[0].samples.len(), max_events);
         assert!(found[0].truncated, "{max_events}");
+    }
+}
+
+/// `v(a)` and `v(b)` at the times 0, 1, and so on.
+fn columns_raw(dir: &TempDir, a: &[f64], b: &[f64]) -> String {
+    let mut text = format!(
+        "Title: two signals\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 3\nNo. Points: {}\nVariables:\n0 time time\n1 v(a) voltage\n2 v(b) voltage\nValues:\n",
+        a.len()
+    );
+    for (index, (a, b)) in a.iter().zip(b).enumerate() {
+        text.push_str(&format!("{index}\t{index}\n\t{a}\n\t{b}\n"));
+    }
+    dir.write("columns.raw", text)
+}
+
+/// `2^-55`, which `1 ± u` rounds away.
+const TINY: f64 = 1.0 / (1u64 << 55) as f64;
+
+#[test]
+fn a_pair_delay_is_unrounded_and_names_its_response() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[0.0, 1.0], &[TINY, TINY]);
+    for max_events in [1, 10] {
+        let report = run(&json!({
+            "max_events": max_events,
+            "targets": files(&[&raw]),
+            "assertions": [
+                { "id": "late", "kind": "delay", "from": "v(a)", "from_with": "v(b)", "from_threshold": 0.5, "to": "v(a)", "to_threshold": 0.5, "max": 0.0 },
+                { "id": "response", "kind": "delay", "from": "v(a)", "from_threshold": 0.25, "to": "v(a)", "to_with": "v(b)", "to_combine": "mean", "to_threshold": 0.4, "max": 0.0 }
+            ]
+        }));
+        let found = failures(&report);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].reason, Violation::NoResponse);
+        let [first, second] = [0, 1].map(|i| found[i].response.as_deref().expect("named"));
+        assert_eq!((first.to_signal.as_str(), &first.to_with), ("v(a)", &None));
+        assert_eq!(second.to_with.as_deref(), Some("v(b)"));
+        assert_eq!(second.to_combine, Some(Combine::Mean));
+        let text = serde_json::to_string(found[1]).unwrap();
+        assert!(
+            text.contains(r#""to_with":"v(b)","to_combine":"mean""#),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_pair_crossing_outside_a_point_window_is_not_counted() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[0.0, 3.0], &[0.0, 0.0]);
+    // The crossing is at exactly 1/3, just after this `f64`.
+    let third = 1.0 / 3.0;
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "none", "kind": "crossings", "signal": "v(a)", "with": "v(b)", "threshold": 1.0, "start": third, "end": third, "max_count": 0 }
+        ]
+    }));
+    assert_eq!(report.passed, 1, "{report:?}");
+}
+
+#[test]
+fn a_pair_mean_and_rms_are_compared_unrounded() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[1.0, -1.0], &[-TINY, -TINY]);
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "mean", "kind": "mean", "signal": "v(a)", "with": "v(b)", "min": TINY / 2.0 },
+            { "id": "rms", "kind": "rms", "signal": "v(a)", "with": "v(b)", "min": 0.5, "max": 0.6 }
+        ]
+    }));
+    assert_eq!(report.passed, 2, "{report:?}");
+}
+
+#[test]
+fn a_dropped_neighbour_marks_a_counterexample_truncated() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[2.0, 1.0, 0.0], &[0.0, 0.0, 0.0]);
+    for (pair, max_events) in [(false, 1), (true, 2)] {
+        let mut assertion = json!({ "id": "high", "kind": "bounds", "signal": "v(a)", "max": 1.0 });
+        if pair {
+            assertion["with"] = json!("v(b)");
+        }
+        let report = run(&json!({
+            "max_events": max_events,
+            "targets": files(&[&raw]),
+            "assertions": [assertion]
+        }));
+        let found = failures(&report);
+        assert_eq!(found[0].samples.len(), max_events);
+        assert!(found[0].truncated, "pair: {pair}");
     }
 }
