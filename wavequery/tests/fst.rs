@@ -3,8 +3,8 @@
 mod common;
 
 use common::fst_writer as w;
-use common::{dump_blocks_vcd, one_change_per_line, vcd_corpus, Scratch};
-use serde_json::Value as Json;
+use common::{close, dump_blocks_vcd, one_change_per_line, vcd_corpus, Scratch};
+use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -469,6 +469,163 @@ fn wq_answers_the_same_on_the_fst_as_on_the_vcd() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// `wq activity` on a VCD and on an FST with the same timescale and the same
+/// decoded timeline: the reports agree once the file and the format go.
+fn activities_agree(vcd: &Scratch, fst: &Scratch, args: &[&str], name: &str) -> Json {
+    let run = |file: &Scratch| {
+        let path = file.arg();
+        let mut own = vec!["activity", path.as_str()];
+        own.extend(args.iter().copied());
+        wq(&own)
+    };
+    let (vcd_status, mut left) = run(vcd);
+    let (fst_status, mut right) = run(fst);
+    assert_eq!((vcd_status, fst_status), (0, 0), "{name}: {left} / {right}");
+    strip(&mut left, &["file", "format"]);
+    strip(&mut right, &["file", "format"]);
+    assert_eq!(left, right, "{name}");
+    assert!(
+        left["seconds"].is_number(),
+        "{name}: the window has a timescale"
+    );
+    left
+}
+
+#[test]
+fn activity_agrees_between_a_vcd_and_its_fst() {
+    // The committed conversions whose timelines equal their VCD's, in scopes
+    // that cover them, with the timescale both files declare.
+    for (name, scope) in [
+        ("counter", "top"),
+        ("timescales", ""),
+        ("timescale_100fs", ""),
+    ] {
+        let (_, vcd, fst) = converted()
+            .into_iter()
+            .find(|(converted, _, _)| converted == name)
+            .expect("a conversion of the corpus");
+        let vcd_file = Scratch::write(&format!("{name}.vcd"), vcd);
+        let fst_file = Scratch::write(&format!("{name}.fst"), fst);
+        activities_agree(&vcd_file, &fst_file, &["--scope", scope], name);
+    }
+
+    // An FST laid out by hand, as a converter writes a `$dumpvars` block at
+    // the first tick: the frame holds the values in force at tick 0 and the
+    // records start at 5. One repeats the frame's value, one the value a
+    // write at 5 left in force, and the bus takes three values at 5.
+    const WIRE: u8 = 16;
+    const REG: u8 = 5;
+    let vcd = "$timescale 1 ns $end $scope module top $end $var wire 1 ! clk $end \
+         $var reg 2 \" data [1:0] $end $var wire 1 # en $end $upscope $end $enddefinitions $end \
+         $dumpvars 0! b00 \" 1# $end \
+         #5 1! b01 \" b00 \" b10 \" 1# #7 bxz \" #10 1! b11 \" 0# #12 0! #20";
+    let widths = [1u32, 2, 1];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, WIRE, "clk", 1, 0);
+    w::var(&mut hier, REG, "data [1:0]", 2, 0);
+    w::var(&mut hier, WIRE, "en", 1, 0);
+    w::upscope(&mut hier);
+    let records: Vec<(usize, Vec<u8>)> = vec![
+        (
+            0,
+            [
+                w::one_bit(0, b'1'),
+                w::one_bit(2, b'1'),
+                w::one_bit(1, b'0'),
+            ]
+            .concat(),
+        ),
+        (
+            1,
+            [
+                w::vector(0, b"01"),
+                w::vector(0, b"00"),
+                w::vector(0, b"10"),
+                w::vector(1, b"xz"),
+                w::vector(1, b"11"),
+            ]
+            .concat(),
+        ),
+        (2, [w::one_bit(0, b'1'), w::one_bit(2, b'0')].concat()),
+    ];
+    let frame: &[u8] = b"0001";
+    let data = w::section(0, 12, &widths, &[5, 7, 10, 12], Some(frame), &records);
+    let mut file = w::header(20, -9, "writer", "");
+    file.extend(data);
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    let vcd_file = Scratch::write("switching.vcd", vcd);
+    let fst_file = Scratch::write("switching.fst", w::finish(file));
+
+    // The whole trace, then the window the README's counting rules describe.
+    let report = activities_agree(&vcd_file, &fst_file, &["--scope", "top"], "switching");
+    assert_eq!(report["skipped"], 0);
+    let bus = &report["signals"][1];
+    assert_eq!(bus["name"], "top.data[1:0]");
+    let report = activities_agree(
+        &vcd_file,
+        &fst_file,
+        &[
+            "--signals",
+            "top.clk,top.en,top.data[1:0]",
+            "--start",
+            "2",
+            "--end",
+            "10",
+        ],
+        "switching, [2, 10]",
+    );
+    let signals = report["signals"].as_array().unwrap();
+    let (clk, en, bus) = (&signals[0], &signals[1], &signals[2]);
+    // Five changes of which two have zero width, five distinct values and
+    // three known toggles; the dwell of the high bit is 3, 2, 3, 0.
+    for (field, value) in [
+        ("changes", json!(5)),
+        ("zero_width", json!(2)),
+        ("first_change", json!(5)),
+        ("last_change", json!(10)),
+        ("known_toggles", json!(3)),
+        ("distinct_values", json!(5)),
+    ] {
+        assert_eq!(bus[field], value, "{field}");
+    }
+    assert_eq!(
+        bus["bits"][1]["dwell_ticks"],
+        json!({"0": 3, "1": 2, "x": 3, "z": 0})
+    );
+    assert_eq!(
+        bus["bits"][0]["dwell_ticks"],
+        json!({"0": 5, "1": 0, "x": 0, "z": 3})
+    );
+    // Eight ticks of 1 ns.
+    close(&report["seconds"], 8e-9);
+    close(&bus["changes_per_second"], 6.25e8);
+    // The repeated writes, at 5 and at 10, are inert: one change each.
+    for (signal, changes, first, last) in [(clk, 1, 5, 5), (en, 1, 10, 10)] {
+        assert_eq!(signal["changes"], changes, "{}", signal["name"]);
+        assert_eq!(signal["first_change"], first, "{}", signal["name"]);
+        assert_eq!(signal["last_change"], last, "{}", signal["name"]);
+        assert_eq!(signal["distinct_values"], 2, "{}", signal["name"]);
+    }
+    // A VCD without a timescale has no rates, so no FST conversion of one
+    // can agree with it on rates: an FST file always carries a timescale.
+    let plain = Scratch::write(
+        "plain.vcd",
+        "$var wire 1 ! a $end $enddefinitions $end 0! #3 1! #5 1!",
+    );
+    let (status, plain) = wq(&["activity", &plain.arg(), "--signals", "a"]);
+    assert_eq!(status, 0);
+    assert_eq!(plain["timescale"], Json::Null);
+    assert_eq!(plain["seconds"], Json::Null);
+    assert_eq!(plain["signals"][0]["changes_per_second"], Json::Null);
+    assert_eq!(
+        plain["signals"][0]["bits"][0]["rising_per_second"],
+        Json::Null
+    );
+    assert_eq!(plain["signals"][0]["changes"], 1);
 }
 
 #[test]

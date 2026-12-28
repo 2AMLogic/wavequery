@@ -5,6 +5,7 @@ use crate::source::Format;
 use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use wavequery::activity::DEFAULT_MAX_DISTINCT;
 use wavequery::analog::{Edge, TransitionSpec};
 use wavequery::sample::Reading;
 
@@ -29,6 +30,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--response-threshold <v>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] margin <file> --clock <s> --data <s> [--edge rising|falling|either]
                     [--start <t0>] [--end <t1>] [--limit <n>]
+       wq [options] activity <file> (--signals <s1,s2,...> | --scope <prefix>) [--start <t0>] [--end <t1>]
+                    [--limit <n>] [--max-distinct <n>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq assert <manifest> [--limit <n>] [--max-events <n>]
@@ -59,6 +62,16 @@ the summary.
 `margin` measures, at each edge of the one-bit `--clock` in the window, how
 long `--data` (one bit or a vector) had been stable before it and stays
 stable after it. It reads VCD and FST files.
+
+`activity` summarises the switching of logic signals over the closed tick
+window `[--start, --end]`, 0 to the end of the trace unless given: per
+signal its value changes with the first and last of them, per bit the
+rising and falling edges and the ticks spent at 0, 1, x and z, with rates
+per second when the window has a duration and the file a timescale. Select
+the signals by name (`--signals`) or by scope (`--scope`). `--limit` (1000)
+bounds the bits the report describes; signals are summarised whole while it
+lasts. `--max-distinct` (1024) bounds the distinct values counted for one
+signal. It reads VCD and FST files.
 
 `diff` compares two VCD files, two FST files or two rawfiles; `--format` and
 `--plot` apply to both. `--time-tol` is in femtoseconds, whatever the
@@ -91,11 +104,12 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 31] = [
+const FLAGS: [&str; 32] = [
     "format",
     "plot",
     "limit",
     "max-events",
+    "max-distinct",
     "scope",
     "filter",
     "signals",
@@ -125,7 +139,7 @@ const FLAGS: [&str; 31] = [
     "response-threshold",
 ];
 
-const VERBS: [&str; 13] = [
+const VERBS: [&str; 14] = [
     "info",
     "signals",
     "slice",
@@ -137,6 +151,7 @@ const VERBS: [&str; 13] = [
     "slew",
     "delay",
     "margin",
+    "activity",
     "diff",
     "assert",
 ];
@@ -213,12 +228,30 @@ pub enum Verb {
         start: Option<Bound>,
         end: Option<Bound>,
     },
+    Activity {
+        selection: Selection,
+        start: Option<u64>,
+        end: Option<u64>,
+        /// The most bits the report describes.
+        limit: usize,
+        /// The most distinct values counted for one signal.
+        max_distinct: usize,
+    },
     /// The file of [`Cli`] is the reference.
     Diff(Diff),
     Delay(Delay),
     Margin(Margin),
     /// The file of [`Cli`] is the manifest.
     Assert(Assert),
+}
+
+/// The signals an `activity` query summarises.
+#[derive(Debug)]
+pub enum Selection {
+    /// The named ones, in the order given.
+    Signals(Vec<String>),
+    /// Every one in the scope `prefix` or inside it, in file order.
+    Scope(String),
 }
 
 #[derive(Debug)]
@@ -338,6 +371,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "slew" => slew(&own),
         "delay" => delay(&own),
         "margin" => margin(&own),
+        "activity" => activity(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -833,6 +867,47 @@ fn margin(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         end,
         limit,
     }))
+}
+
+fn activity(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signals = None;
+    let mut scope = None;
+    let mut start = None;
+    let mut end = None;
+    let mut limit = DEFAULT_LIMIT;
+    let mut max_distinct = DEFAULT_MAX_DISTINCT;
+    for &(flag, value) in own {
+        match flag {
+            "signals" => signals = Some(list(flag, value)?),
+            "scope" => scope = Some(value.to_owned()),
+            "start" => start = Some(tick(flag, value)?),
+            "end" => end = Some(tick(flag, value)?),
+            "limit" => limit = whole(flag, value)?,
+            "max-distinct" => max_distinct = whole(flag, value)?,
+            _ => return Err(unexpected("activity", flag)),
+        }
+    }
+    let selection = match (signals, scope) {
+        (Some(signals), None) => Selection::Signals(signals),
+        (None, Some(prefix)) => Selection::Scope(prefix),
+        (Some(_), Some(_)) => {
+            return Err(Diagnostic::usage(
+                "`activity` takes `--signals` or `--scope`, not both",
+            ))
+        }
+        (None, None) => {
+            return Err(Diagnostic::usage(
+                "`activity` needs `--signals` or `--scope`",
+            ))
+        }
+    };
+    Ok(Verb::Activity {
+        selection,
+        start,
+        end,
+        limit,
+        max_distinct,
+    })
 }
 
 fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
