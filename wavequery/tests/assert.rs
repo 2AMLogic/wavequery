@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wavequery::assert::{
-    Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report, Sample,
-    Target, Time, Violation, Window,
+    Check, Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report,
+    Sample, Target, Time, Violation, Window,
 };
 
 /// One tick is one nanosecond. `clk` rises at 5, 15, 25 and 35 and falls at
@@ -2469,6 +2469,26 @@ fn every_edge_name_deserializes_and_an_unknown_one_is_rejected() {
 }
 
 #[test]
+fn both_loop_gain_conventions_deserialize_and_the_default_is_inverted() {
+    use wavequery::ac::LoopGain;
+    for (text, expected) in [
+        ("\"inverted\"", LoopGain::Inverted),
+        ("\"direct\"", LoopGain::Direct),
+    ] {
+        assert_eq!(serde_json::from_str::<LoopGain>(text).unwrap(), expected);
+        assert_eq!(serde_json::to_string(&expected).unwrap(), text);
+    }
+    assert_eq!(LoopGain::default(), LoopGain::Inverted);
+    let manifest: Manifest = r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "phase_margin", "signal": "s", "min": 45.0}]}"#
+        .parse()
+        .unwrap();
+    let Check::PhaseMargin { loop_gain, .. } = &manifest.assertions[0].check else {
+        panic!("a phase_margin check")
+    };
+    assert_eq!(*loop_gain, None);
+}
+
+#[test]
 fn malformed_manifests_are_rejected_with_a_diagnostic() {
     let cases: &[(&str, &str)] = &[
         ("{", "EOF while parsing"),
@@ -2624,6 +2644,38 @@ fn malformed_manifests_are_rejected_with_a_diagnostic() {
         (
             r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "diff", "reference": "r", "start": 0}]}"#,
             "unknown field `start`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain", "signal": "s"}]}"#,
+            "at least one of `min` and `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain", "signal": "s", "at": 0, "max": 1.0}]}"#,
+            "`at` must be above zero",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain", "signal": "s", "at": -1.0, "max": 1.0}]}"#,
+            "`at` must be above zero",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain", "signal": "s", "start": 1.0, "max": 1.0}]}"#,
+            "unknown field `start`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "bandwidth", "signal": "s", "min": 3.0, "max": 2.0}]}"#,
+            "is above `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "bandwidth", "signal": "s"}]}"#,
+            "at least one of `min` and `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "phase_margin", "signal": "s", "loop_gain": "sideways", "min": 45.0}]}"#,
+            "unknown variant `sideways`, expected `inverted` or `direct`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "phase_margin", "signal": "s", "min": "45"}]}"#,
+            "invalid type",
         ),
     ];
     for (text, expected) in cases {
@@ -3210,4 +3262,335 @@ fn a_point_window_between_samples_is_decided_exactly() {
             "{name}"
         );
     }
+}
+
+/// One sample of an AC plot: the frequency, `v(out)` and `v(in)`.
+type AcPoint = (f64, (f64, f64), (f64, f64));
+
+/// An AC plot of `v(out)` and `v(in)`, one line per point.
+fn ac_text(points: &[AcPoint]) -> String {
+    let mut text = format!(
+        "Title: synthetic ac\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: 3\nNo. Points: {}\nVariables:\n0 frequency frequency\n1 v(out) voltage\n2 v(in) voltage\nValues:\n",
+        points.len()
+    );
+    for (index, (at, out, input)) in points.iter().enumerate() {
+        text.push_str(&format!(
+            "{index} {at},0\n\t{},{}\n\t{},{}\n",
+            out.0, out.1, input.0, input.1
+        ));
+    }
+    text
+}
+
+/// `per_decade` samples per decade from `low` to `high` Hz of `response`,
+/// with `v(in)` unity throughout.
+fn unity_input(
+    low: f64,
+    high: f64,
+    per_decade: usize,
+    response: impl Fn(f64) -> (f64, f64),
+) -> Vec<AcPoint> {
+    let count = ((high / low).log10() * per_decade as f64).round() as usize;
+    (0..=count)
+        .map(|i| {
+            let at = low * (high / low).powf(i as f64 / count as f64);
+            (at, response(at), (1.0, 0.0))
+        })
+        .collect()
+}
+
+/// A loop gain measured around a break: `-1000 / ((1 + jf/1k)(1 + jf/10M))`.
+fn measured_loop(f: f64) -> (f64, f64) {
+    let (a, b) = (f / 1e3, f / 1e7);
+    let denominator = (1.0 - a * b).powi(2) + (a + b).powi(2);
+    (
+        -1000.0 * (1.0 - a * b) / denominator,
+        1000.0 * (a + b) / denominator,
+    )
+}
+
+/// A band-pass with unity peak at 10 kHz and Q = 10.
+fn resonant(f: f64) -> (f64, f64) {
+    let (u, q) = (f / 1e4, 10.0);
+    let denominator = (1.0 - u * u).powi(2) + (u / q).powi(2);
+    (
+        (u / q).powi(2) / denominator,
+        (u / q) * (1.0 - u * u) / denominator,
+    )
+}
+
+fn values(failure: &Failure) -> (f64, f64, f64) {
+    (
+        at(failure),
+        real(failure.expected.clone()),
+        real(failure.actual.clone()),
+    )
+}
+
+#[test]
+fn frequency_checks_pass_fail_and_report_what_the_sweep_lacks() {
+    let dir = TempDir::new();
+    let points = unity_input(1e5, 1e8, 100, measured_loop);
+    let raw = dir.write("loop.raw", ac_text(&points));
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "dc", "kind": "gain", "signal": "v(out)", "min": 19.9, "max": 20.1 },
+            { "id": "unity", "kind": "gain", "signal": "v(out)", "at": 1e6, "min": -0.1, "max": 0.0 },
+            { "id": "quiet", "kind": "gain", "signal": "v(out)", "at": 1e6, "max": -0.1 },
+            { "id": "room", "kind": "phase_margin", "signal": "v(out)", "min": 80.0 },
+            { "id": "tight", "kind": "phase_margin", "signal": "v(out)", "min": 89.0 },
+            { "id": "textbook", "kind": "phase_margin", "signal": "v(out)", "loop_gain": "direct", "min": 45.0 },
+            { "id": "band", "kind": "bandwidth", "signal": "v(out)", "min": 1.0 }
+        ]
+    }));
+    assert_eq!(
+        (
+            report.total_traces,
+            report.total_assertions,
+            report.passed,
+            report.failed,
+            report.errored,
+            report.total_records
+        ),
+        (1, 7, 3, 3, 1, 4)
+    );
+    assert!(!report.pass && report.unchecked());
+    let failures = failures(&report);
+    let names: Vec<(&str, Violation)> = failures
+        .iter()
+        .map(|f| (f.assertion.as_str(), f.reason))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("quiet", Violation::AboveMax),
+            ("tight", Violation::BelowMin),
+            ("textbook", Violation::BelowMin)
+        ]
+    );
+
+    // The measures are those of `wavequery::ac` on the same samples.
+    let frequency: Vec<f64> = points.iter().map(|p| p.0).collect();
+    let signal: Vec<wavequery::spice_raw::Complex> = points
+        .iter()
+        .map(|p| wavequery::spice_raw::Complex::new(p.1 .0, p.1 .1))
+        .collect();
+    let response = wavequery::ac::Response::new(&frequency, &signal, None).unwrap();
+    let unity = response.gain(Some(1e6)).unwrap();
+    assert_eq!(values(failures[0]), (1e6, -0.1, unity.db));
+    assert!(failures[0].window.is_some());
+    let margin = response
+        .phase_margin(wavequery::ac::LoopGain::Inverted)
+        .unwrap();
+    assert_eq!(
+        values(failures[1]),
+        (
+            response
+                .unity_frequency(wavequery::ac::LoopGain::Inverted)
+                .unwrap(),
+            89.0,
+            margin
+        )
+    );
+    // Within `h²/8·183/π` of the closed form at 100 points per decade.
+    assert!((margin - 84.374_630_824_961_46).abs() < 1e-3, "{margin}");
+    assert_eq!(
+        values(failures[2]).2,
+        response
+            .phase_margin(wavequery::ac::LoopGain::Direct)
+            .unwrap()
+    );
+    // The counterexample shows the samples on both sides of the crossing,
+    // as the complex samples they are.
+    let (window, samples) = (failures[1].window.unwrap(), slice(failures[1]));
+    let (Time::Real(low), Time::Real(high)) = (window.start, window.end) else {
+        panic!("a rawfile window")
+    };
+    let unity_at = values(failures[1]).0;
+    assert!(
+        low < unity_at && unity_at <= high,
+        "{low} {unity_at} {high}"
+    );
+    assert_eq!(samples.len(), 2);
+    assert!(matches!(samples[0].2, Sample::Complex(..)));
+    assert_eq!(samples[0].1, "v(out)");
+    assert_eq!(failures[1].signal.as_deref(), Some("v(out)"));
+
+    // What the sweep does not hold is an error with a typed reason.
+    let faults = faults(&report);
+    assert_eq!(
+        (
+            faults.len(),
+            faults[0].assertion.as_deref(),
+            faults[0].reason,
+            faults[0].signal.as_deref()
+        ),
+        (1, Some("band"), Problem::Unavailable, Some("v(out)"))
+    );
+    assert!(
+        faults[0].message.contains("half-power edge below the peak"),
+        "{}",
+        faults[0].message
+    );
+}
+
+#[test]
+fn frequency_checks_divide_by_the_reference() {
+    let dir = TempDir::new();
+    // `v(out)` is a resonant response behind an RC reference that is half
+    // a unit at 30 degrees: alone its peak is not at 10 kHz, divided by
+    // `v(in)` it is the resonance.
+    let reference = |f: f64| {
+        let (re, im) = (
+            0.5 * 30f64.to_radians().cos(),
+            0.5 * 30f64.to_radians().sin(),
+        );
+        let (d, i) = (1.0, f / 1e3);
+        let denominator = d * d + i * i;
+        (
+            (re * d + im * i) / denominator,
+            (im * d - re * i) / denominator,
+        )
+    };
+    let product = |f: f64| {
+        let (h, r) = (resonant(f), reference(f));
+        (h.0 * r.0 - h.1 * r.1, h.0 * r.1 + h.1 * r.0)
+    };
+    let count = 400;
+    let points: Vec<_> = (0..=count)
+        .map(|i| {
+            let at = 1e3 * 100f64.powf(i as f64 / count as f64);
+            (at, product(at), reference(at))
+        })
+        .collect();
+    let raw = dir.write("resonant.raw", ac_text(&points));
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "band", "kind": "bandwidth", "signal": "v(out)", "reference": "v(in)", "min": 990.0, "max": 1002.0 },
+            { "id": "peak", "kind": "gain", "signal": "v(out)", "reference": "v(in)", "at": 1e4, "min": -0.01, "max": 0.01 },
+            // Alone, the reference's fall widens the band past 1002 Hz.
+            { "id": "alone", "kind": "bandwidth", "signal": "v(out)", "min": 990.0, "max": 1002.0 }
+        ]
+    }));
+    assert_eq!(
+        (report.passed, report.failed, report.errored),
+        (2, 1, 0),
+        "{:?}",
+        report.records
+    );
+    let failures = failures(&report);
+    assert_eq!(
+        (
+            failures[0].assertion.as_str(),
+            failures[0].reason,
+            failures[0].signal.as_deref()
+        ),
+        ("alone", Violation::AboveMax, Some("v(out)"))
+    );
+    let alone = real(failures[0].actual.clone());
+    assert!((alone - 1004.81).abs() < 0.1, "{alone}");
+}
+
+#[test]
+fn frequency_checks_report_what_they_cannot_measure() {
+    let dir = TempDir::new();
+    let points = unity_input(1e5, 1e8, 20, measured_loop);
+    let mut zeroed = points.clone();
+    zeroed[1].2 = (0.0, 0.0);
+    let loop_raw = dir.write("loop.raw", ac_text(&points));
+    let zero = dir.write("zero.raw", ac_text(&zeroed));
+    let empty = dir.write("empty.raw", ac_text(&[]));
+    let short = dir.write("ac_ascii.raw", include_str!("fixtures/ac_ascii.raw"));
+    let transient = dir.write("step.raw", text(&STEP));
+    let vcd = dir.write("ok.vcd", VCD);
+    let report = run(&json!({
+        "targets": files(&[&loop_raw, &zero, &empty, &short, &transient, &vcd]),
+        "assertions": [
+            { "id": "far", "kind": "gain", "signal": "v(out)", "at": 2e8, "max": 0.0 },
+            { "id": "zero", "kind": "gain", "signal": "v(out)", "reference": "v(in)", "max": 0.0 },
+            { "id": "missing", "kind": "gain", "signal": "v(fb)", "max": 0.0 },
+            { "id": "edge", "kind": "bandwidth", "signal": "v(out)", "min": 0.0 },
+            { "id": "pm", "kind": "phase_margin", "signal": "v(out)", "min": 0.0 }
+        ]
+    }));
+    let found = faults(&report);
+    let seen: Vec<(&str, &str, Problem, &str)> = found
+        .iter()
+        .map(|f| {
+            (
+                file(f.trace_path.as_deref()),
+                f.assertion.as_deref().unwrap_or(""),
+                f.reason,
+                f.message.as_str(),
+            )
+        })
+        .collect();
+    for (trace, id, reason, needle) in [
+        (
+            "loop.raw",
+            "far",
+            Problem::Unavailable,
+            "at 200000000 Hz is outside",
+        ),
+        (
+            "loop.raw",
+            "edge",
+            Problem::Unavailable,
+            "starts above the level",
+        ),
+        (
+            "zero.raw",
+            "zero",
+            Problem::InvalidWaveform,
+            "the reference at sample 1 is zero",
+        ),
+        ("empty.raw", "far", Problem::NoSamples, "has no samples"),
+        (
+            "ac_ascii.raw",
+            "edge",
+            Problem::Unavailable,
+            "starts above the level",
+        ),
+        (
+            "ac_ascii.raw",
+            "pm",
+            Problem::Unavailable,
+            "crossing of 0 dB",
+        ),
+        ("step.raw", "far", Problem::Unsupported, "scales by `time`"),
+        ("ok.vcd", "far", Problem::Unsupported, "is a VCD trace"),
+    ] {
+        assert!(
+            seen.iter()
+                .any(|(t, i, r, m)| *t == trace && *i == id && *r == reason && m.contains(needle)),
+            "{trace} {id} {reason:?} {needle:?} in {seen:?}"
+        );
+    }
+    let unknown: Vec<_> = found
+        .iter()
+        .filter(|f| f.reason == Problem::UnknownSignal)
+        .collect();
+    // On the transient plot and the VCD the check is unsupported before any
+    // lookup, so only the four AC plots name the missing variable.
+    assert_eq!(
+        (
+            unknown.len(),
+            unknown[0].assertion.as_deref(),
+            unknown[0].signal.as_deref()
+        ),
+        (4, Some("missing"), Some("v(fb)"))
+    );
+    assert!(report.unchecked());
+    // A plot selector applies as to every check.
+    let report = run(&json!({
+        "targets": files(&[&loop_raw]),
+        "assertions": [
+            { "id": "here", "kind": "gain", "signal": "v(out)", "plot": 0, "min": 19.0 },
+            { "id": "there", "kind": "gain", "signal": "v(out)", "plot": 1, "min": 19.0 }
+        ]
+    }));
+    assert_eq!((report.passed, report.errored), (1, 1));
+    assert_eq!(faults(&report)[0].reason, Problem::UnknownPlot);
 }

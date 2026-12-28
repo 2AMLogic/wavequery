@@ -111,6 +111,7 @@ Options may come before or after the verb, written `--flag value` or
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
 | `activity (--signals a,b \| --scope p) [--start t0] [--end t1] [--limit n] [--max-distinct n]` | how much did each signal switch? | yes | no (`unsupported`) |
+| `ac --signal s [--reference r] [--at f] [--loop-gain inverted\|direct] [--limit n]` | what are the gain, bandwidth and margins of a frequency response? | no (`unsupported`) | AC plots |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 | `assert <manifest> [--limit n] [--max-events n]` | do the assertions hold on every trace? | the traces the manifest names | the plots the manifest names |
 
@@ -563,6 +564,116 @@ one of its three distinct values, because a write at `t0` replaced it.
 | `bits[j]` | one per bit, least significant first: `bit`, `rising`, `falling` and `dwell_ticks` as `{"0":..,"1":..,"x":..,"z":..}` |
 | `*_per_second` | `changes`, `zero_width`, `known_toggles`, `rising` and `falling` per second, or `null` |
 
+### Gain, bandwidth and stability margins
+
+`ac` measures a frequency response: a signal of an AC plot, divided by a
+reference of the same plot when one is named, against the plot's frequency
+scale. It reads a rawfile plot whose first variable is of kind
+`frequency`; the imaginary part of that scale is ignored, as ngspice never
+sets it. The library form is [`wavequery::ac`](src/ac.rs).
+
+    wq ac tests/fixtures/ac_corner_ascii.raw --signal 'v(out)'
+    {"format":"raw","file":"tests/fixtures/ac_corner_ascii.raw","plot":{"index":0,"plotname":"AC Analysis"},"scale":{"name":"frequency","kind":"frequency"},"signal":"v(out)","reference":null,"loop_gain":"inverted","limit":1000,"points":151,"start":1.0,"end":1000.000000000011,"gain":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"peak":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"bandwidth":{"level_db":-3.010471405844762,"lower":{"at":null,"edge":null,"reason":"below_sweep"},"upper":{"at":159.1474109161303,"edge":"falling","reason":null},"hz":null,"reason":"below_sweep"},"phase_margin":{"unity_hz":null,"deg":null,"reason":"no_unity_crossing"},"gain_margin":{"phase_crossover_hz":null,"db":null,"reason":"no_phase_crossover"},"unwrap":{"max_step_deg":1.3189336439649537,"half_turns":0},"edges":[{"at":159.1474109161303,"edge":"falling"}],"unity_crossings":[],"truncated":false}
+
+The fixture is an RC low-pass with its corner at `1 / (2πRC)` = 159.155 Hz,
+sampled at 50 points per decade. `wq ac` finds the corner at 159.147 Hz,
+within the interpolation bound of the grid (below), as the upper half-power
+edge; the sweep starts in the passband, so there is no lower edge to
+measure and no bandwidth, and the response never reaches 0 dB, so there is
+no phase margin. Each missing measurement says why.
+
+**Units and quantities.** Frequencies are in Hz, gains in dB
+(`20·log10|T|`), phases in degrees. The phase is that of the response
+`T = signal / reference`, or of the signal alone, unwrapped across the
+sweep from the first sample, as `atan2` gives it: a measured loop gain
+starts near ±180°, a textbook one near 0°.
+
+**Interpolation.** Between adjacent samples the gain in dB and the
+unwrapped phase in degrees are linear in `ln f`: a level crossing, and the
+other curve there, are interpolated on the same segment. A request at a
+sample returns that sample. Nothing is extrapolated past the first or the
+last sample: `gain` at a frequency outside `[start, end]` is `null` with
+reason `outside_sweep`. With samples `h` apart in `ln f`, a curve is
+interpolated within `h²/8` of its second derivative, and a crossing moves by
+that over the slope there: for a one-pole corner, whose dB curve has both
+equal to `10/ln 10`, within `h²/8` in `ln f`, which is 0.04 Hz here. Near a
+sharp resonance the phase moves fast, and the phase at an interpolated
+crossing is only as good as that bound.
+
+**Ties and exact hits.** The peak is the sample with the greatest gain, the
+first of equal ones in sweep order. A sample exactly at a level counts as
+above it, as in `crossings`: a sweep that starts at 0 dB and falls has a
+unity crossing at its first sample, and one that ends exactly at 0 dB has
+none there. An unwrapped phase step of exactly half a turn has two equally
+valid unwraps; it is taken as `+180°` and counted in `unwrap.half_turns`.
+
+**Unwrapping.** The phase is unwrapped assuming the true phase changes by
+less than half a turn between adjacent samples; `unwrap.max_step_deg` is
+the largest step the samples show, so a value near 180° means the unwrap
+rests on samples too far apart to be trusted. Samples alone cannot show a
+full turn hidden between two of them: a sweep with fewer than about three
+samples per turn of phase can unwrap onto the wrong branch, and nothing in
+the data says so.
+
+**Half-power edges and bandwidth.** The half-power level is the peak less
+`10·log10 2` dB, 3.0103 dB. `edges` lists every crossing of it in frequency
+order, `rising` or `falling`. The **passband** is the stretch around the
+peak above the level: `bandwidth.lower` is the last edge below the peak and
+`bandwidth.upper` the first edge above it. `bandwidth.hz` is
+`upper.at − lower.at`; when an edge is outside the sweep, because the sweep
+starts or ends above the level, that edge is `null` with reason
+`below_sweep` or `above_sweep`, and `hz` is `null` naming the first missing
+edge in frequency order. A low-pass swept from its passband therefore has
+an upper edge and no bandwidth: read `upper.at` for its corner.
+
+**Margins.** `unity_crossings` lists every crossing of 0 dB with the
+unwrapped phase and the phase margin there; the first in frequency order
+gives the scalar `phase_margin`, so `phase_margin.deg` equals
+`unity_crossings[0].phase_margin_deg`. The **phase margin** is the
+unwrapped phase at that crossing less the nearest multiple of 360° of the
+critical phase, so it lies in `[-180°, 180°)`: positive while the loop is
+stable, negative once the phase has passed the critical axis. The
+**phase crossover** is the first frequency at which the phase reaches the
+critical axis, and the **gain margin** there is the negative of the gain in
+dB: positive while stable. Without a crossing the measurement is `null`
+with reason `no_unity_crossing` or `no_phase_crossover`, and every other
+measurement stands.
+
+**Loop-gain sign convention.** `--loop-gain` names where the loop is
+critical, which the samples cannot tell:
+
+- `inverted` (the default): the response was measured around a break in a
+  negative-feedback loop and comes back inverted. Its phase starts near
+  ±180° and the loop is critical where it reaches 0°, modulo 360°: the
+  phase margin is the phase at unity gain.
+- `direct`: the response is the loop gain with the inversion removed, as a
+  textbook loop gain or a Tian or Middlebrook probe gives it. Its phase
+  starts near 0° and the loop is critical where it reaches −180°, modulo
+  360°: the phase margin is 180° plus the phase at unity gain.
+
+The wrong convention is loud: a textbook loop gain read as `inverted` has
+a phase margin near −180° and a gain margin at its first sample.
+
+**Limit.** `--limit` (1000) cuts `edges` and `unity_crossings` each;
+`truncated` is `true` when either was cut. Every scalar, from `gain` to
+`gain_margin`, covers the whole sweep whatever the cap.
+
+| Field | Definition |
+| ----- | ---------- |
+| `signal`, `reference` | the response is `signal` divided by `reference`; `reference` is `null` when the signal is taken alone |
+| `loop_gain` | the convention in force |
+| `points`, `start`, `end` | the number of samples and the sampled frequency range in Hz |
+| `gain` | `{at, db, phase_deg}` at `--at` Hz or the lowest sampled frequency; `db` and `phase_deg` are `null` with `reason` `outside_sweep` for a frequency the sweep does not hold |
+| `peak` | `{at, db, phase_deg}` of the sample with the greatest gain |
+| `bandwidth.level_db` | the half-power level: the peak less 3.0103 dB |
+| `bandwidth.lower`, `bandwidth.upper` | `{at, edge}` of the bounding edges, or `null` fields with `reason` |
+| `bandwidth.hz` | the width between the edges, or `null` with `reason` |
+| `phase_margin` | `{unity_hz, deg}` at the first unity crossing, or `null` with `reason` |
+| `gain_margin` | `{phase_crossover_hz, db}` at the first phase crossover, or `null` with `reason` |
+| `unwrap` | `max_step_deg`, the largest phase step between adjacent samples, and `half_turns`, the adjacent pairs exactly half a turn apart |
+| `edges[i]` | `{at, edge}` of a half-power crossing, in frequency order |
+| `unity_crossings[i]` | `{at, edge, phase_deg, phase_margin_deg}` of a 0 dB crossing, in frequency order |
+
 ### Comparing two files
 
     wq diff <reference> <candidate> [--signals a,b] [--abs-tol v] [--rel-tol r]
@@ -643,10 +754,10 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_fst`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal; `ac` on a VCD or an FST file, or on a plot whose scale is not of kind `frequency` |
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, or `diff` has no range to compare |
-| 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, or `ac` reads a plot without samples |
+| 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows |
 | 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order |
 | 2 | `cannot_write_output` | stdout cannot take the document |
@@ -673,9 +784,11 @@ manifest, the checks and the report are those of the library's
 - **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
   signals as `wq signals` spells them. **Analog checks** (`bounds`,
   `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
-  real rawfile plot. **`diff`** compares with a reference file, whose
-  `reference` path resolves like a target path. An unknown key, an unknown
-  check kind or a value that makes no sense makes the manifest invalid.
+  real rawfile plot. **Frequency-response checks** (`gain`, `bandwidth`,
+  `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
+  **`diff`** compares with a reference file, whose `reference` path
+  resolves like a target path. An unknown key, an unknown check kind or a
+  value that makes no sense makes the manifest invalid.
 - **The report** counts the checks, then lists one record per failed check
   and per error, in trace path, plot and manifest order. A failure carries
   the counterexample: `at`, `expected`, `actual` and the `window` it was
@@ -700,6 +813,37 @@ output from 3 µs on:
 The input is high by then, but with a 1 ms time constant the output has
 reached only 2.5 mV: `vout_follows` fails at the first sample of its window,
 and the record shows that sample and the next one.
+
+**Frequency-response checks** read a plot whose scale is of kind
+`frequency`, as `wq ac` does: `signal` divided by `reference` when one is
+named, interpolated in the logarithm of frequency, with the phase
+unwrapped. Each names at least one of `min` and `max`, and the measured
+value outside them is a failure whose record carries the frequency it was
+taken at and the complex samples either side of it:
+
+- `gain` is the gain in dB at `at` Hz, the lowest sampled frequency when
+  `at` is absent. `at` must be above zero.
+- `bandwidth` is the width in Hz between the half-power edges around the
+  peak of the sweep, `upper.at − lower.at` as `wq ac` reports them. A sweep
+  that starts or ends above the half-power level holds only one of its
+  edges, and the width cannot be evaluated from it: the check **errors**
+  with reason `unavailable` rather than passing on a partial band. A
+  low-pass swept from its passband is such a sweep; check its corner with
+  `gain` at a known frequency instead.
+- `phase_margin` is the phase margin in degrees at the first crossing of
+  0 dB, under `loop_gain`: `inverted` (the default) for a response
+  measured around a loop break, `direct` for one with the inversion
+  removed, as [`wq ac` names them](#gain-bandwidth-and-stability-margins).
+
+A measurement the sweep does not hold is an **error** with reason
+`unavailable` and exit status 1: a `gain` frequency outside the sweep, a
+`bandwidth` without both edges, or a `phase_margin` without a unity-gain
+crossing. A plot whose scale is not a frequency makes them `unsupported`,
+and a zero reference sample or a non-positive frequency `invalid_waveform`.
+
+    { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 }
+    { "id": "band", "kind": "bandwidth", "signal": "v(out)", "reference": "v(in)", "min": 9e4, "max": 1.1e5 }
+    { "id": "stable", "kind": "phase_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 45 }
 
 - **Limits.** The manifest bounds the report with `max_records` (1000),
   `max_counterexamples` per failing check on a trace (16) and `max_events`
