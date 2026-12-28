@@ -29,6 +29,7 @@
 //!     { "id": "one_rise", "kind": "crossings", "signal": "v(out)", "threshold": 0.5, "edge": "rising", "max_count": 1 },
 //!     { "id": "clk_to_ack", "kind": "delay", "from": "v(in)", "from_threshold": 0.5, "to": "v(out)", "to_threshold": 0.5, "max": 1e-6 },
 //!     { "id": "quiet", "kind": "rms", "signal": "v(out)", "max": 0.6 },
+//!     { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 },
 //!     { "id": "golden", "kind": "diff", "reference": "golden/tran.raw", "signals": ["v(out)"], "abs_tol": 1e-3 }
 //!   ]
 //! }
@@ -62,6 +63,15 @@
 //!   repeats `with` and `combine`, and its samples list both variables. A
 //!   `delay` record with a pair on either side also names the response in
 //!   `to_signal`, `to_with` and `to_combine`.
+//! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`) need
+//!   a rawfile plot with a frequency scale, an AC sweep, and measure the
+//!   signal divided by `reference` with [`crate::ac`]: `gain` is in dB at `at`
+//!   Hz, the lowest sampled frequency by default; `bandwidth` is the width in
+//!   Hz between the half-power edges around the peak of the sweep;
+//!   `phase_margin` is in degrees at the first unity-gain crossing, under the
+//!   `loop_gain` convention. A measurement the sweep does not hold is an
+//!   error, `unavailable`: a frequency outside the sweep, an edge outside it,
+//!   or no crossing.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -107,6 +117,7 @@
 //! # Ok::<(), wavequery::assert::ManifestError>(())
 //! ```
 
+use crate::ac::{self, LoopGain, Reason};
 use crate::analog::{self, Exact, TimeBound, Waveform};
 pub use crate::analog::{Combine, Edge};
 use crate::diff::{
@@ -116,7 +127,7 @@ use crate::diff::{
 use crate::fst::parse_fst;
 use crate::model::{self, Declaration, Logic, Number, SignalId, Value};
 use crate::sample::{clock_edges, effective_changes};
-use crate::spice_raw::{Plot, RawFile, Signal, SignalLookupError};
+use crate::spice_raw::{Complex, Plot, RawFile, Signal, SignalLookupError};
 use crate::vcd::parse_vcd;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
@@ -448,6 +459,62 @@ pub enum Check {
         #[serde(default)]
         end: Option<f64>,
     },
+    /// The gain of a frequency response in dB at `at` Hz, the lowest
+    /// sampled frequency when absent, lies between `min` and `max`. At least
+    /// one bound is named.
+    Gain {
+        /// The rawfile variable, for example `v(out)`.
+        signal: String,
+        /// The rawfile variable the signal is divided by; the signal is
+        /// taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The frequency of the gain in Hz.
+        #[serde(default)]
+        at: Option<f64>,
+        /// The least allowed gain in dB.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed gain in dB.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// The bandwidth of a frequency response, the width in Hz between the
+    /// half-power edges around the peak of the sweep, lies between `min` and
+    /// `max`. At least one bound is named.
+    Bandwidth {
+        /// The rawfile variable.
+        signal: String,
+        /// The rawfile variable the signal is divided by; the signal is
+        /// taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The least allowed bandwidth in Hz.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed bandwidth in Hz.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// The phase margin of a loop gain in degrees, at its first unity-gain
+    /// crossing, lies between `min` and `max`. At least one bound is named.
+    PhaseMargin {
+        /// The rawfile variable, the response of the loop.
+        signal: String,
+        /// The rawfile variable the signal is divided by, the stimulus of
+        /// the loop; the signal is taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The sign convention of the loop gain. `inverted` when absent.
+        #[serde(default)]
+        loop_gain: Option<LoopGain>,
+        /// The least allowed phase margin in degrees.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed phase margin in degrees.
+        #[serde(default)]
+        max: Option<f64>,
+    },
     /// The time-weighted root mean square of a signal over the window lies
     /// between `min` and `max`. At least one bound is named.
     Rms {
@@ -510,8 +577,19 @@ impl Check {
             Self::Delay { .. } => "delay",
             Self::Mean { .. } => "mean",
             Self::Rms { .. } => "rms",
+            Self::Gain { .. } => "gain",
+            Self::Bandwidth { .. } => "bandwidth",
+            Self::PhaseMargin { .. } => "phase_margin",
             Self::Diff { .. } => "diff",
         }
+    }
+
+    /// Whether the check measures a frequency response.
+    fn is_frequency(&self) -> bool {
+        matches!(
+            self,
+            Self::Gain { .. } | Self::Bandwidth { .. } | Self::PhaseMargin { .. }
+        )
     }
 
     /// The signal an analog check measures, its pair, and its window.
@@ -573,7 +651,12 @@ impl Check {
                 end,
                 ..
             } => (Subject::new(signal, with, combine), start, end),
-            Self::Equals { .. } | Self::NoXz { .. } | Self::Diff { .. } => return None,
+            Self::Equals { .. }
+            | Self::NoXz { .. }
+            | Self::Gain { .. }
+            | Self::Bandwidth { .. }
+            | Self::PhaseMargin { .. }
+            | Self::Diff { .. } => return None,
         };
         Some((subject, *start, *end))
     }
@@ -602,7 +685,10 @@ impl Check {
             | Self::Settling { signal, .. }
             | Self::Crossings { signal, .. }
             | Self::Mean { signal, .. }
-            | Self::Rms { signal, .. } => Some(signal),
+            | Self::Rms { signal, .. }
+            | Self::Gain { signal, .. }
+            | Self::Bandwidth { signal, .. }
+            | Self::PhaseMargin { signal, .. } => Some(signal),
             Self::Delay { from, .. } => Some(from),
             Self::Diff { .. } => None,
         }
@@ -899,6 +985,20 @@ impl Manifest {
                 value_bounds(id, *min, *max)?;
                 analog_window(id, *start, *end)
             }
+            Check::Gain { at, min, max, .. } => {
+                if let Some(at) = *at {
+                    finite(id, "at", at)?;
+                    if at <= 0.0 {
+                        return Err(invalid(format!(
+                            "assertion `{id}`: `at` must be above zero, not {at}"
+                        )));
+                    }
+                }
+                value_bounds(id, *min, *max)
+            }
+            Check::Bandwidth { min, max, .. } | Check::PhaseMargin { min, max, .. } => {
+                value_bounds(id, *min, *max)
+            }
             Check::Diff {
                 signals,
                 abs_tol,
@@ -1153,6 +1253,9 @@ pub enum Problem {
     AmbiguousSignal,
     /// The check does not apply to this signal or trace.
     Unsupported,
+    /// A measurement the check needs is not in the sweep: a frequency
+    /// outside it, a half-power edge outside it, or no crossing of a level.
+    Unavailable,
     /// A measurement needs a real plot, and this plot is complex.
     ComplexSignal,
     /// A rawfile has no such plot.
@@ -1866,6 +1969,15 @@ fn evaluate(
             match check {
                 Check::Diff { .. } => reference_diff(&frame, check, unit, references),
                 Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
+                _ if check.is_frequency() => Outcome::Errored(frame.fault(
+                    check.signal(),
+                    Problem::Unsupported,
+                    format!(
+                        "`{}` needs a rawfile plot with a frequency scale; `{}` is a VCD trace",
+                        check.name(),
+                        frame.path
+                    ),
+                )),
                 _ => Outcome::Errored(frame.fault(
                     check.signal(),
                     Problem::Unsupported,
@@ -1879,6 +1991,7 @@ fn evaluate(
         }
         Unit::Raw { plot, .. } => match check {
             Check::Diff { .. } => reference_diff(&frame, check, unit, references),
+            _ if check.is_frequency() => frequency(&frame, plot, check),
             _ if four_state => Outcome::Errored(frame.fault(
                 check.signal(),
                 Problem::Unsupported,
@@ -3176,6 +3289,267 @@ fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
         ),
         _ => misrouted(frame),
     }
+}
+
+/// The frequency scale and the samples of two variables of an AC plot: the
+/// signal and, when named, the reference it is divided by.
+type Swept = (Vec<f64>, Vec<Complex>, Option<Vec<Complex>>);
+
+/// The frequency scale and the samples of two variables of an AC plot: the
+/// signal and, when named, the reference it is divided by. The imaginary
+/// part of the scale is ignored.
+fn swept(
+    frame: &Frame,
+    plot: &Plot,
+    signal: &str,
+    reference: Option<&str>,
+) -> Result<Swept, Fault> {
+    let lookup = |name: &str| {
+        plot.unique_signal(name).map_err(|err| match err {
+            SignalLookupError::Unknown => frame.fault(
+                Some(name),
+                Problem::UnknownSignal,
+                format!("no variable named `{name}` in {}", frame.place()),
+            ),
+            SignalLookupError::Ambiguous => frame.fault(
+                Some(name),
+                Problem::AmbiguousSignal,
+                format!("several variables are named `{name}` in {}", frame.place()),
+            ),
+        })
+    };
+    let output = lookup(signal)?;
+    let by = match reference {
+        Some(name) => Some(lookup(name)?),
+        None => None,
+    };
+    let count = plot.num_points();
+    if count == 0 {
+        return Err(frame.fault(
+            Some(signal),
+            Problem::NoSamples,
+            format!("`{signal}` has no samples in {}", frame.place()),
+        ));
+    }
+    let samples = |signal: Signal<'_>| -> Vec<Complex> {
+        (0..count)
+            .map(|index| {
+                signal
+                    .get(index)
+                    .unwrap_or_else(|| Complex::new(f64::NAN, f64::NAN))
+            })
+            .collect()
+    };
+    let frequency: Vec<f64> = (0..count)
+        .map(|index| plot.scale().get(index).map_or(f64::NAN, |sample| sample.re))
+        .collect();
+    Ok((frequency, samples(output), by.map(samples)))
+}
+
+/// The segment of a sweep of at least one sample that holds `at`: the lower
+/// of the two samples around it. Of the two segments that meet on a sample,
+/// the lower one.
+fn segment_of(frequency: &[f64], at: f64) -> usize {
+    frequency
+        .partition_point(|&f| f < at)
+        .min(frequency.len() - 1)
+        .saturating_sub(1)
+}
+
+/// The samples of the response and its reference at the two ends of
+/// `segment`, with the window they span; cut at `max_events`. A sweep of one
+/// sample gives that sample alone.
+fn around(
+    frequency: &[f64],
+    output: &[Complex],
+    by: Option<(&str, &[Complex])>,
+    signal: &str,
+    segment: usize,
+    max_events: usize,
+) -> (Window, Vec<Event>, bool) {
+    let (low, high) = (segment, (segment + 1).min(frequency.len() - 1));
+    let mut events = Vec::new();
+    for index in low..=high {
+        for (name, samples) in once(signal, output).chain(by) {
+            let sample = samples[index];
+            events.push(Event {
+                at: Time::Real(frequency[index]),
+                signal: name.to_owned(),
+                value: Sample::Complex(sample.re, sample.im),
+            });
+        }
+    }
+    events.sort_by(|a, b| {
+        a.at.real()
+            .total_cmp(&b.at.real())
+            .then_with(|| (a.signal != signal).cmp(&(b.signal != signal)))
+    });
+    let truncated = events.len() > max_events;
+    events.truncate(max_events);
+    (
+        Window {
+            start: Time::Real(frequency[low]),
+            end: Time::Real(frequency[high]),
+        },
+        events,
+        truncated,
+    )
+}
+
+/// The one pair `name` and `samples` name, as a list of at most one.
+fn once<'a>(
+    name: &'a str,
+    samples: &'a [Complex],
+) -> impl Iterator<Item = (&'a str, &'a [Complex])> {
+    Some((name, samples)).into_iter()
+}
+
+/// Why a frequency-response check could not measure what it needs.
+fn unavailable(
+    name: &str,
+    reason: Reason,
+    signal: &str,
+    at: Option<f64>,
+    response: &ac::Response<'_>,
+) -> String {
+    let (first, last) = (
+        response.frequency()[0],
+        response.frequency()[response.len() - 1],
+    );
+    let sweep = format!("the sweep of `{signal}`, [{first}, {last}] Hz");
+    match (name, reason) {
+        ("gain", Reason::OutsideSweep) => format!("`gain` at {} Hz is outside {sweep}", at.unwrap_or(first)),
+        ("bandwidth", Reason::BelowSweep) => format!("`bandwidth` needs a half-power edge below the peak of `{signal}`, but {sweep} starts above the level"),
+        ("bandwidth", Reason::AboveSweep) => format!("`bandwidth` needs a half-power edge above the peak of `{signal}`, but {sweep} ends above the level"),
+        ("phase_margin", Reason::NoUnityCrossing) => format!("`phase_margin` needs a crossing of 0 dB, but `{signal}` has none in {sweep}"),
+        (_, reason) => format!("`{name}` cannot measure `{signal}`: {}", reason.name()),
+    }
+}
+
+/// A frequency-response check on one AC plot.
+fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
+    let (signal, reference, requested, min, max) = match check {
+        Check::Gain {
+            signal,
+            reference,
+            at,
+            min,
+            max,
+            ..
+        } => (signal, reference.as_deref(), *at, *min, *max),
+        Check::Bandwidth {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        }
+        | Check::PhaseMargin {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        } => (signal, reference.as_deref(), None, *min, *max),
+        _ => return misrouted(frame),
+    };
+    let name = check.name();
+    let scale = plot.variables().first();
+    if scale.is_none_or(|scale| scale.kind() != "frequency") {
+        return Outcome::Errored(frame.fault(
+            Some(signal),
+            Problem::Unsupported,
+            format!(
+                "`{name}` needs a plot with a frequency scale; {} scales by `{}`",
+                frame.place(),
+                scale.map_or("", |scale| scale.name())
+            ),
+        ));
+    }
+    let (frequency, output, by) = match swept(frame, plot, signal, reference) {
+        Ok(swept) => swept,
+        Err(fault) => return Outcome::Errored(fault),
+    };
+    let response = match ac::Response::new(&frequency, &output, by.as_deref()) {
+        Ok(response) => response,
+        Err(error) => {
+            return Outcome::Errored(frame.fault(
+                Some(signal),
+                Problem::InvalidWaveform,
+                format!("`{signal}` in {}: {error}", frame.place()),
+            ));
+        }
+    };
+    let first = response.frequency()[0];
+    // The value, where it was measured and the segment that shows it. A
+    // crossing keeps its own segment: on a sample, two segments meet.
+    let measured = match check {
+        Check::Gain { at, .. } => {
+            let at = at.unwrap_or(first);
+            response
+                .gain(Some(at))
+                .map(|point| (point.db, at, segment_of(&frequency, at)))
+        }
+        Check::Bandwidth { .. } => {
+            let band = response.bandwidth();
+            band.hz
+                .and_then(|hz| band.upper.map(|edge| (hz, edge.at, edge.segment)))
+        }
+        Check::PhaseMargin { loop_gain, .. } => response
+            .unity_crossings(loop_gain.unwrap_or_default())
+            .next()
+            .map(|crossing| (crossing.phase_margin_deg, crossing.at, crossing.segment))
+            .ok_or(Reason::NoUnityCrossing),
+        _ => unreachable!("a frequency check"),
+    };
+    let (value, at, segment) = match measured {
+        Ok(measured) => measured,
+        Err(reason) => {
+            return Outcome::Errored(frame.fault(
+                Some(signal),
+                Problem::Unavailable,
+                unavailable(name, reason, signal, requested, &response),
+            ));
+        }
+    };
+    // A NaN compares false with both bounds and would pass them.
+    if !value.is_finite() {
+        return Outcome::Errored(frame.fault(
+            Some(signal),
+            Problem::InvalidWaveform,
+            format!("`{name}` of `{signal}` in {} is not finite", frame.place()),
+        ));
+    }
+    let mut failures = frame.failures();
+    for (reason, bound, low) in [
+        (Violation::BelowMin, min, true),
+        (Violation::AboveMax, max, false),
+    ] {
+        let violated = bound.filter(|&bound| if low { value < bound } else { value > bound });
+        let Some(bound) = violated else {
+            continue;
+        };
+        failures.record(|| {
+            let mut failure = frame.failure(signal, reason);
+            failure.at = Some(Time::Real(at));
+            failure.expected = Some(Sample::Real(bound));
+            failure.actual = Some(Sample::Real(value));
+            let (window, samples, truncated) = around(
+                &frequency,
+                &output,
+                by.as_deref()
+                    .map(|samples| (reference.unwrap_or_default(), samples)),
+                signal,
+                segment,
+                frame.limits.events,
+            );
+            failure.window = Some(window);
+            failure.samples = samples;
+            failure.truncated = truncated;
+            failure
+        });
+    }
+    failures.finish()
 }
 
 /// A reference file and the tolerances a trace is held to.

@@ -11,6 +11,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::fmt::Display;
+use wavequery::ac::{self, LoopGain, Reason};
 use wavequery::activity::summarize;
 use wavequery::analog::{
     self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
@@ -19,7 +20,7 @@ use wavequery::analog::{
 use wavequery::model::{BitRange, Logic, SignalId, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
-use wavequery::spice_raw::{Plot, Signal};
+use wavequery::spice_raw::{Complex, Plot, Signal};
 
 pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
     match verb {
@@ -135,6 +136,20 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Delay(query) => delay(source, query),
         Verb::Margin(query) => margin(source, query),
+        Verb::Ac {
+            signal,
+            reference,
+            at,
+            loop_gain,
+            limit,
+        } => ac(
+            source,
+            signal,
+            reference.as_deref(),
+            *at,
+            *loop_gain,
+            *limit,
+        ),
         Verb::Activity {
             selection,
             start,
@@ -168,6 +183,7 @@ enum Report<'a> {
     Delay(DelayReport<'a>),
     Margin(MarginReport<'a>),
     Activity(Activity<'a>),
+    Ac(Box<Ac<'a>>),
 }
 
 #[derive(Serialize)]
@@ -1543,6 +1559,161 @@ fn slew_on<'a, S: analog::Sample>(
     }))
 }
 
+fn ac<'a>(
+    source: &'a Source,
+    name: &str,
+    reference: Option<&str>,
+    at: Option<f64>,
+    loop_gain: LoopGain,
+    limit: usize,
+) -> Result<Report<'a>, Diagnostic> {
+    let Data::Raw(raw) = &source.data else {
+        let kind = match &source.data {
+            Data::Vcd(vcd) if vcd.format.name() == "fst" => "an FST file",
+            _ => "a VCD file",
+        };
+        return Err(Code::Unsupported.with(format!(
+            "`ac` reads a SPICE rawfile plot with a frequency scale; `{}` is {kind}",
+            source.file
+        )));
+    };
+    let plot = raw.plot();
+    let scale = plot.variables().first();
+    if scale.is_none_or(|scale| scale.kind() != "frequency") {
+        return Err(Code::Unsupported.with(format!(
+            "`ac` needs a plot with a frequency scale; plot {} of `{}` scales by `{}`",
+            raw.index,
+            source.file,
+            scale.map_or("", |scale| scale.name())
+        )));
+    }
+    let selection = raw.select(&source.file, name)?;
+    let reference = match reference {
+        Some(name) => Some(raw.select(&source.file, name)?),
+        None => None,
+    };
+    if plot.num_points() == 0 {
+        return Err(Code::InvalidWindow.with(format!(
+            "`{}` of `{}` holds no samples to measure",
+            selection.name, source.file
+        )));
+    }
+    let count = plot.num_points();
+    let frequency: Vec<f64> = (0..count)
+        .map(|index| plot.scale().get(index).map_or(f64::NAN, |sample| sample.re))
+        .collect();
+    let samples = |index: usize| -> Vec<Complex> {
+        let signal = plot.signal_at(index);
+        (0..count)
+            .map(|index| {
+                signal
+                    .and_then(|signal| signal.get(index))
+                    .unwrap_or_else(|| Complex::new(f64::NAN, f64::NAN))
+            })
+            .collect()
+    };
+    let output = samples(selection.index);
+    let by = reference.as_ref().map(|selection| samples(selection.index));
+    let response = ac::Response::new(&frequency, &output, by.as_deref()).map_err(|error| {
+        Code::InvalidWaveform.with(format!(
+            "`{}` of `{}` plot {}: {error}",
+            selection.name, source.file, raw.index
+        ))
+    })?;
+    let first = response.frequency()[0];
+    let last = response.frequency()[response.len() - 1];
+    let gain = match response.gain(at) {
+        Ok(point) => PointOut {
+            at: Number(point.at),
+            db: Some(Number(point.db)),
+            phase_deg: Some(Number(point.phase_deg)),
+            reason: None,
+        },
+        Err(reason) => PointOut {
+            at: Number(at.unwrap_or(first)),
+            db: None,
+            phase_deg: None,
+            reason: Some(reason.name()),
+        },
+    };
+    let peak = response.peak();
+    let crossing = |found: Result<ac::Crossing, Reason>| CrossingOut {
+        at: found.ok().map(|crossing| Number(crossing.at)),
+        edge: found.ok().map(|crossing| crossing.edge),
+        reason: found.err().map(Reason::name),
+    };
+    let band = response.bandwidth();
+    let bandwidth = BandwidthOut {
+        level_db: Number(band.level_db),
+        lower: crossing(band.lower),
+        upper: crossing(band.upper),
+        hz: band.hz.ok().map(Number),
+        reason: band.hz.err().map(Reason::name),
+    };
+    let unity = response.unity_crossings(loop_gain).next();
+    let crossover = response.phase_crossover(loop_gain);
+    let (mut edges, mut unity_crossings, mut truncated) = (Vec::new(), Vec::new(), false);
+    for edge in response.edges() {
+        if edges.len() == limit {
+            truncated = true;
+            break;
+        }
+        edges.push(EdgeOut {
+            at: Number(edge.at),
+            edge: edge.edge,
+        });
+    }
+    for crossing in response.unity_crossings(loop_gain) {
+        if unity_crossings.len() == limit {
+            truncated = true;
+            break;
+        }
+        unity_crossings.push(UnityOut {
+            at: Number(crossing.at),
+            edge: crossing.edge,
+            phase_deg: Number(crossing.phase_deg),
+            phase_margin_deg: Number(crossing.phase_margin_deg),
+        });
+    }
+    Ok(Report::Ac(Box::new(Ac {
+        context: source.context(),
+        signal: selection.name,
+        reference: reference.map(|selection| selection.name),
+        loop_gain,
+        limit,
+        points: response.len(),
+        start: Number(first),
+        end: Number(last),
+        gain,
+        peak: PointOut {
+            at: Number(peak.at),
+            db: Some(Number(peak.db)),
+            phase_deg: Some(Number(peak.phase_deg)),
+            reason: None,
+        },
+        bandwidth,
+        phase_margin: PhaseMarginOut {
+            unity_hz: unity.map(|crossing| Number(crossing.at)),
+            deg: unity.map(|crossing| Number(crossing.phase_margin_deg)),
+            reason: unity.is_none().then(|| Reason::NoUnityCrossing.name()),
+        },
+        gain_margin: GainMarginOut {
+            phase_crossover_hz: crossover.ok().map(|crossover| Number(crossover.at)),
+            db: crossover
+                .ok()
+                .map(|crossover| Number(crossover.gain_margin_db)),
+            reason: crossover.err().map(Reason::name),
+        },
+        unwrap: UnwrapOut {
+            max_step_deg: Number(response.max_phase_step_deg()),
+            half_turns: response.half_turns(),
+        },
+        edges,
+        unity_crossings,
+        truncated,
+    })))
+}
+
 fn reason_name(reason: NoTransition) -> &'static str {
     match reason {
         NoTransition::NoStep => "no_step",
@@ -1551,6 +1722,105 @@ fn reason_name(reason: NoTransition) -> &'static str {
         NoTransition::LowThresholdNotCrossed => "low_threshold_not_crossed",
         NoTransition::HighThresholdNotCrossed => "high_threshold_not_crossed",
     }
+}
+
+/// The frequency response `ac` measured, with its gain, peak, band and margins.
+#[derive(Serialize)]
+struct Ac<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    /// The signal `signal` was divided by; `null` when it was taken alone.
+    reference: Option<String>,
+    loop_gain: LoopGain,
+    /// The most edges and unity-gain crossings listed.
+    limit: usize,
+    points: usize,
+    /// The lowest and the highest sampled frequency, in Hz.
+    start: Number,
+    end: Number,
+    gain: PointOut,
+    peak: PointOut,
+    bandwidth: BandwidthOut,
+    phase_margin: PhaseMarginOut,
+    gain_margin: GainMarginOut,
+    unwrap: UnwrapOut,
+    /// Every half-power edge around the sweep, in frequency order.
+    edges: Vec<EdgeOut>,
+    /// Every crossing of 0 dB, in frequency order; the first gives the phase margin.
+    unity_crossings: Vec<UnityOut>,
+    truncated: bool,
+}
+
+/// A gain in dB and an unwrapped phase in degrees at a frequency in Hz, or
+/// why neither is available.
+#[derive(Serialize)]
+struct PointOut {
+    at: Number,
+    /// This and `phase_deg` are `null` when `reason` is not.
+    db: Option<Number>,
+    phase_deg: Option<Number>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct EdgeOut {
+    at: Number,
+    /// `rising` or `falling`.
+    edge: Edge,
+}
+
+/// A half-power edge, or why the sweep does not hold it.
+#[derive(Serialize)]
+struct CrossingOut {
+    /// This and `edge` are `null` when `reason` is not.
+    at: Option<Number>,
+    edge: Option<Edge>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct BandwidthOut {
+    /// The level of the edges: the peak less 10·log10(2) dB.
+    level_db: Number,
+    lower: CrossingOut,
+    upper: CrossingOut,
+    /// `upper.at - lower.at`; `null` when `reason` is not.
+    hz: Option<Number>,
+    reason: Option<&'static str>,
+}
+
+/// The margin at the first crossing of 0 dB, or why the sweep holds none.
+#[derive(Serialize)]
+struct PhaseMarginOut {
+    unity_hz: Option<Number>,
+    deg: Option<Number>,
+    reason: Option<&'static str>,
+}
+
+/// The margin at the first phase crossover, or why the sweep holds none.
+#[derive(Serialize)]
+struct GainMarginOut {
+    phase_crossover_hz: Option<Number>,
+    db: Option<Number>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct UnityOut {
+    at: Number,
+    edge: Edge,
+    phase_deg: Number,
+    phase_margin_deg: Number,
+}
+
+/// How the phase was unwrapped across the sweep.
+#[derive(Serialize)]
+struct UnwrapOut {
+    /// The largest phase change between adjacent samples.
+    max_step_deg: Number,
+    /// The adjacent pairs exactly half a turn apart, with two valid unwraps.
+    half_turns: usize,
 }
 
 /// What `period` was asked.

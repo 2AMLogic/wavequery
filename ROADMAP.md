@@ -47,6 +47,10 @@ Also on `main`:
 - Switching activity per signal and bit (#88): `wq activity`, over
   [`activity.rs`](wavequery/src/activity.rs), a summary that holds a fixed
   amount of state whatever the number of changes.
+- Gain, bandwidth and stability margins of a frequency response (#96):
+  `wq ac` over [`ac.rs`](wavequery/src/ac.rs), with the `gain`, `bandwidth`
+  and `phase_margin` checks of `wq assert`, and a corner-spanning RC
+  fixture.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 
