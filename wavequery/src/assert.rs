@@ -98,7 +98,7 @@
 //! ```
 
 pub use crate::analog::Edge;
-use crate::analog::{self, Waveform};
+use crate::analog::{self, TimeBound, Waveform};
 use crate::diff::{
     self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
     VcdMismatchKind,
@@ -2364,16 +2364,20 @@ impl<'a, 'f> Analog<'a, 'f> {
         // exact value the bound is compared with. A bounds check and a point
         // window read the signal itself, so they are not decided on a value
         // already rounded onto the bound.
-        let extremum = |side, rounded| real.wave.exact_extremum(span.0, span.1, side, rounded);
+        let extrema = || {
+            real.wave
+                .exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1))
+        };
         let (low, high) = match statistic {
             Statistic::Bounds => {
-                let (low_at, low) = extremum(Ordering::Less, stats.min);
-                let (high_at, high) = extremum(Ordering::Greater, stats.max);
+                let extrema = extrema();
+                let (low_at, low) = extrema.min;
+                let (high_at, high) = extrema.max;
                 ((Some(low_at), low), (Some(high_at), high))
             }
             Statistic::Mean | Statistic::Rms => {
                 let value = if span.0 == span.1 {
-                    let (_, point) = extremum(Ordering::Greater, stats.max);
+                    let (_, point) = extrema().max;
                     if statistic == Statistic::Rms && point < exact(0.0) {
                         -point
                     } else {
@@ -2408,24 +2412,16 @@ impl<'a, 'f> Analog<'a, 'f> {
     }
 
     fn overshoot(&self, target: f64, tolerance: f64, max: f64) -> Outcome {
-        let (real, span, stats) = match self.over() {
+        let (real, span, _) = match self.over() {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let (high, high_at) = real.wave.excursion(
-            span.0,
-            span.1,
-            Ordering::Greater,
-            exact(target) + exact(tolerance),
-            stats.max,
-        );
-        let (low, low_at) = real.wave.excursion(
-            span.0,
-            span.1,
-            Ordering::Less,
-            exact(target) - exact(tolerance),
-            stats.min,
-        );
+        let extrema = real
+            .wave
+            .exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1));
+        let (high, high_at) =
+            extrema.excursion(Ordering::Greater, exact(target) + exact(tolerance));
+        let (low, low_at) = extrema.excursion(Ordering::Less, exact(target) - exact(tolerance));
         let (excursion, at) = if high >= low {
             (high, high_at)
         } else {
@@ -3129,10 +3125,13 @@ mod tests {
             name: "v(out)".to_owned(),
         };
         let span = (0.0, 4.0);
-        let extremum =
-            |(start, end): Span, side, value| real.wave.exact_extremum(start, end, side, value);
-        assert_eq!(extremum(span, Ordering::Greater, 5.0), (1.0, exact(5.0)));
-        assert_eq!(extremum(span, Ordering::Less, -5.0), (3.0, exact(-5.0)));
+        let extrema = |(start, end): Span| {
+            real.wave
+                .exact_extrema(TimeBound::Binary(start), TimeBound::Binary(end))
+        };
+        let full = extrema(span);
+        assert_eq!(full.max, (1.0, exact(5.0)));
+        assert_eq!(full.min, (3.0, exact(-5.0)));
         assert_eq!(
             real.around(1.0, span),
             Window {
@@ -3148,7 +3147,7 @@ mod tests {
             }
         );
         let clipped = (1.5, 3.5);
-        assert_eq!(extremum(clipped, Ordering::Greater, 2.5), (1.5, exact(2.5)));
+        assert_eq!(extrema(clipped).max, (1.5, exact(2.5)));
         assert_eq!(
             real.around(1.5, clipped),
             Window {

@@ -69,73 +69,60 @@ impl<'a> Waveform<'a> {
     /// Interpolates at an exact coordinate, rounding only the resulting value.
     /// Returns `None` outside the sampled range.
     pub fn value_at_rational(&self, at: &BigRational) -> Option<f64> {
-        let next = self.time.partition_point(|&t| rational(t) < *at);
-        let hi = *self.time.get(next)?;
-        if rational(hi) == *at {
-            return Some(self.value[next]);
-        }
-        if next == 0 {
-            return None;
-        }
-        exact_value_at(at, self.segment(next)).to_f64()
+        self.exact_at(TimeBound::Exact(at))?.to_f64()
     }
 
-    /// The exact maximum (`Greater`) or minimum (`Less`) over the closed
-    /// window `[start, end]`, and the first coordinate that holds it.
-    /// `rounded` is that extremum as [`Self::stats`] reports it for the same
-    /// window. An edge between samples is evaluated on its original segment,
-    /// so a value that rounds onto a level is still ordered against it.
-    pub(crate) fn exact_extremum(
-        &self,
-        start: f64,
-        end: f64,
-        side: Ordering,
-        rounded: f64,
-    ) -> (f64, BigRational) {
-        let exact = |t: f64| {
-            let next = self.time.partition_point(|&sample| sample < t);
-            if self.time[next] == t {
-                rational(self.value[next])
-            } else {
-                exact_value_at(&rational(t), self.segment(next))
-            }
-        };
-        // Only a sample that reports the extremum can hold it, and all such
-        // samples are equal, so the first stands for the rest.
-        let inside = self
+    fn exact_at(&self, at: TimeBound<'_>) -> Option<BigRational> {
+        let next = self.time.partition_point(|&t| TimeBound::Binary(t) < at);
+        if TimeBound::Binary(*self.time.get(next)?) == at {
+            return Some(rational(self.value[next]));
+        }
+        (next > 0).then(|| exact_value_at(&at.rational(), self.segment(next)))
+    }
+
+    /// Find the first minimum and maximum in a validated window. Compare
+    /// interior samples as floats and window edges exactly, so a rounded
+    /// tie cannot change the winning coordinate.
+    pub(crate) fn exact_extrema(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Extrema {
+        let first = self
             .time
-            .iter()
-            .zip(self.value)
-            .find(|&(&t, &v)| start < t && t < end && v == rounded)
-            .map(|(&t, _)| t);
-        let mut best = (start, exact(start));
-        for t in inside.into_iter().chain([end]) {
-            let value = exact(t);
-            if value.cmp(&best.1) == side {
-                best = (t, value);
+            .partition_point(|&t| TimeBound::Binary(t) <= start);
+        let last = self.time.partition_point(|&t| TimeBound::Binary(t) < end);
+        let initial = self.exact_at(start).expect("validated window start");
+        let final_value = self.exact_at(end).expect("validated window end");
+        let mut min = (start.rounded(), initial.clone());
+        let mut max = (start.rounded(), initial.clone());
+        if first < last {
+            let (mut low, mut high) = (first, first);
+            for i in first + 1..last {
+                if self.value[i] < self.value[low] {
+                    low = i;
+                }
+                if self.value[i] > self.value[high] {
+                    high = i;
+                }
+            }
+            let candidate = rational(self.value[low]);
+            if candidate < min.1 {
+                min = (self.time[low], candidate);
+            }
+            let candidate = rational(self.value[high]);
+            if candidate > max.1 {
+                max = (self.time[high], candidate);
             }
         }
-        best
-    }
-
-    /// How far the extremum on `side` of the closed window `[start, end]`
-    /// passes `level`, exactly, and the first coordinate that holds it;
-    /// negative when the extremum falls short of the level. `rounded` and the
-    /// edges are as for [`Self::exact_extremum`].
-    pub(crate) fn excursion(
-        &self,
-        start: f64,
-        end: f64,
-        side: Ordering,
-        level: BigRational,
-        rounded: f64,
-    ) -> (BigRational, f64) {
-        let (at, extremum) = self.exact_extremum(start, end, side, rounded);
-        let excursion = match side {
-            Ordering::Greater => extremum - level,
-            _ => level - extremum,
-        };
-        (excursion, at)
+        if final_value < min.1 {
+            min = (end.rounded(), final_value.clone());
+        }
+        if final_value > max.1 {
+            max = (end.rounded(), final_value.clone());
+        }
+        Extrema {
+            initial,
+            final_value,
+            min,
+            max,
+        }
     }
 
     /// A search for the times at which the signal crosses `threshold`.
@@ -347,8 +334,14 @@ impl<'a> Waveform<'a> {
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
             None => {
-                let (first, last) = self.end_values(start, end);
-                let unusable = no_step(first, last, self.stats_in(start, end)?.peak_to_peak);
+                let extrema = self.exact_extrema(start, end);
+                let first = extrema.initial.to_f64().expect("finite initial level");
+                let last = extrema.final_value.to_f64().expect("finite final level");
+                let unusable = if first == last {
+                    Some(NoTransition::NoStep)
+                } else {
+                    extrema.no_step()
+                };
                 let direction: &[Edge] = if last > first {
                     &[Edge::Rising]
                 } else {
@@ -403,6 +396,17 @@ impl<'a> Waveform<'a> {
         end: f64,
         levels: Option<(f64, f64)>,
     ) -> Result<Overshoot, Error> {
+        self.overshoot_in(TimeBound::Binary(start), TimeBound::Binary(end), levels)
+    }
+
+    /// [`Self::overshoot`] over a window whose bounds can retain exact decimal
+    /// coordinates. Inferred levels keep their exact values until reporting.
+    pub fn overshoot_in(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        levels: Option<(f64, f64)>,
+    ) -> Result<Overshoot, Error> {
         if let Some((initial, final_level)) = levels {
             for level in [initial, final_level] {
                 if !level.is_finite() {
@@ -410,34 +414,34 @@ impl<'a> Waveform<'a> {
                 }
             }
         }
-        let (from, to) = (TimeBound::Binary(start), TimeBound::Binary(end));
-        let stats = self.stats_in(from, to)?;
-        let (initial_level, final_level, unusable) = match levels {
-            Some(levels) => (levels.0, levels.1, None),
+        self.check_window(start, end)?;
+        let extrema = self.exact_extrema(start, end);
+        let (initial, final_value, unusable) = match levels {
+            Some((first, last)) => (rational(first), rational(last), None),
             None => {
-                let (first, last) = self.end_values(from, to);
-                let unusable = no_step(first, last, stats.peak_to_peak);
-                (first, last, unusable)
+                let unusable = extrema.no_step();
+                (
+                    extrema.initial.clone(),
+                    extrema.final_value.clone(),
+                    unusable,
+                )
             }
         };
+        let initial_level = initial.to_f64().expect("finite initial level");
+        let final_level = final_value.to_f64().expect("finite final level");
         let excursions = match unusable {
             Some(reason) => Err(reason),
-            None if initial_level == final_level => Err(NoTransition::NoStep),
+            None if initial == final_value => Err(NoTransition::NoStep),
             None => {
-                let rising = final_level > initial_level;
+                let rising = final_value > initial;
                 let (over_side, under_side) = if rising {
                     (Ordering::Greater, Ordering::Less)
                 } else {
                     (Ordering::Less, Ordering::Greater)
                 };
-                let step = (rational(final_level) - rational(initial_level)).abs();
+                let step = (&final_value - &initial).abs();
                 let measure = |side, level| {
-                    let rounded = if side == Ordering::Greater {
-                        stats.max
-                    } else {
-                        stats.min
-                    };
-                    let (exact, at) = self.excursion(start, end, side, rational(level), rounded);
+                    let (exact, at) = extrema.excursion(side, level);
                     if !exact.is_positive() {
                         return Excursion {
                             amount: 0.0,
@@ -456,8 +460,8 @@ impl<'a> Waveform<'a> {
                     }
                 };
                 Ok(Excursions {
-                    overshoot: measure(over_side, final_level),
-                    undershoot: measure(under_side, initial_level),
+                    overshoot: measure(over_side, final_value),
+                    undershoot: measure(under_side, initial),
                 })
             }
         };
@@ -629,27 +633,36 @@ impl<'a> Waveform<'a> {
             .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
     }
-
-    /// The values of the signal at the two ends of a validated window; the
-    /// same value twice for a point window.
-    fn end_values(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> (f64, f64) {
-        let mut corners = self.indexed_corners(start, end);
-        let first = corners.next().expect("validated window has a corner").value;
-        let last = corners.last().map_or(first, |corner| corner.value);
-        (first, last)
-    }
 }
 
-/// With levels taken from the window ends, why a step from `first` to `last`
-/// over a window of peak-to-peak value `peak_to_peak` is not a step, when it
-/// is not.
-fn no_step(first: f64, last: f64, peak_to_peak: f64) -> Option<NoTransition> {
-    if first == last {
-        Some(NoTransition::NoStep)
-    } else if (last - first).abs() < MIN_STEP_OF_PEAK_TO_PEAK * peak_to_peak {
-        Some(NoTransition::StepTooSmall)
-    } else {
-        None
+pub(crate) struct Extrema {
+    initial: BigRational,
+    final_value: BigRational,
+    pub(crate) min: (f64, BigRational),
+    pub(crate) max: (f64, BigRational),
+}
+
+impl Extrema {
+    /// Signed distance past a level and the first coordinate holding it.
+    pub(crate) fn excursion(&self, side: Ordering, level: BigRational) -> (BigRational, f64) {
+        match side {
+            Ordering::Greater => (&self.max.1 - level, self.max.0),
+            _ => (level - &self.min.1, self.min.0),
+        }
+    }
+
+    /// Compare the spans before rounding either difference. Finite extrema may
+    /// have a peak-to-peak distance larger than the greatest finite `f64`.
+    fn no_step(&self) -> Option<NoTransition> {
+        if self.initial == self.final_value {
+            Some(NoTransition::NoStep)
+        } else if (&self.final_value - &self.initial).abs()
+            < rational(MIN_STEP_OF_PEAK_TO_PEAK) * (&self.max.1 - &self.min.1)
+        {
+            Some(NoTransition::StepTooSmall)
+        } else {
+            None
+        }
     }
 }
 
@@ -2130,6 +2143,49 @@ mod tests {
                 overshoot: NONE,
                 undershoot: excursion(0.0625, 1.0, Some(1.5))
             }
+        );
+    }
+
+    #[test]
+    fn overshoot_prefers_a_sample_to_a_rounded_tie_at_the_start() {
+        let values = [1.0 - f64::EPSILON, 1.0, 0.0];
+        let wave = Waveform::new(&[0.0, 1.0, 2.0], &values).unwrap();
+        // The start rounds to 1 but the peak is only reached at the sample.
+        let found = wave.overshoot(0.875, 2.0, Some((0.0, 0.5))).unwrap();
+        assert_eq!(
+            found.excursions.unwrap().overshoot,
+            excursion(0.5, 1.0, Some(1.0))
+        );
+    }
+
+    #[test]
+    fn inferred_overshoot_uses_the_unrounded_step_for_the_fraction() {
+        let values = [1.0, 1.0 + 4.0 * f64::EPSILON, 1.0];
+        let wave = Waveform::new(&[0.0, 1.0, 4.0], &values).unwrap();
+        // At t = 3 the step is 4/3 ulps, leaving 8/3 ulps above it.
+        let found = wave.overshoot(0.0, 3.0, None).unwrap();
+        assert_eq!(found.final_level, 1.0 + f64::EPSILON);
+        assert_eq!(
+            found.excursions.unwrap().overshoot,
+            excursion(8.0 * f64::EPSILON / 3.0, 2.0, Some(1.0))
+        );
+    }
+
+    #[test]
+    fn inferred_steps_compare_against_an_overflowing_range() {
+        let time = [0.0, 1.0, 2.0, 3.0];
+        let values = [0.0, -1e308, 1e308, 2e307];
+        let wave = Waveform::new(&time, &values).unwrap();
+        let slew = |end| {
+            wave.transition(0.0, end, &TransitionSpec::default())
+                .unwrap()
+                .edge
+        };
+        assert!(slew(2.0).is_ok());
+        assert_eq!(slew(3.0).unwrap_err(), NoTransition::StepTooSmall);
+        assert_eq!(
+            wave.overshoot(0.0, 3.0, None).unwrap().excursions,
+            Err(NoTransition::StepTooSmall)
         );
     }
 

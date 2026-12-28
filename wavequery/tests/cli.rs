@@ -1450,6 +1450,63 @@ fn measure_reports_overshoot_and_undershoot() {
 }
 
 #[test]
+fn measure_overshoot_uses_exact_window_edges_and_levels() {
+    let ramp = Scratch::write(
+        "ramp.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r1 ! #3 r1.0000000000000009 !",
+    );
+    let (_, page) = ok(&[
+        "measure",
+        &ramp.arg(),
+        "--signal",
+        "q",
+        "--overshoot",
+        "--end",
+        "1",
+    ]);
+    let zero = json!({"amount": 0.0, "fraction": 0.0, "at": null});
+    assert_eq!(page["overshoot"]["overshoot"], zero);
+}
+
+#[test]
+fn measure_overshoot_respects_a_decimal_vcd_end() {
+    let decimal = Scratch::write(
+        "decimal.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r10 !",
+    );
+    let (_, page) = ok(&[
+        "measure",
+        &decimal.arg(),
+        "--signal",
+        "q",
+        "--overshoot",
+        "--end",
+        "0.1",
+        "--initial",
+        "0.9999999999999999",
+        "--final",
+        "1",
+    ]);
+    assert_eq!(
+        page["overshoot"]["overshoot"],
+        json!({"amount": 0.0, "fraction": 0.0, "at": null})
+    );
+}
+
+#[test]
+fn measure_overshoot_accepts_a_step_with_an_overflowing_range() {
+    let file = Scratch::write(
+        "wide.vcd",
+        "$var real 64 ! q $end $enddefinitions $end #0 r0 ! #1 r-1e308 ! #2 r1e308 !",
+    );
+    let (_, page) = ok(&["measure", &file.arg(), "--signal", "q", "--overshoot"]);
+    assert_eq!(
+        page["overshoot"]["undershoot"],
+        json!({"amount": 1e308, "fraction": 1.0, "at": 1.0})
+    );
+}
+
+#[test]
 fn names_resolve_exactly_and_are_never_guessed() {
     let file = Scratch::write(
         "dotted.vcd",

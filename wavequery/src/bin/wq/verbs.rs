@@ -1138,7 +1138,7 @@ fn measure<'a>(
     let overshoot = match overshoot {
         Some(levels) => {
             let found = waveform
-                .overshoot(start, end, levels)
+                .overshoot_in(from, to, levels)
                 .map_err(|error| analog_failure(&signal, &source.file, error))?;
             let (excursions, reason) = match found.excursions {
                 Ok(excursions) => (Some(excursions), None),
