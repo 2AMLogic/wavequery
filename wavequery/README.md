@@ -105,7 +105,7 @@ Options may come before or after the verb, written `--flag value` or
 | `transitions --signal s [--start t0] [--end t1] [--max-events n]` | how did one signal change? | yes | no (`unsupported`) |
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
-| `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w]` | what are its statistics? | real variables | real plots |
+| `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
 | `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
@@ -234,6 +234,35 @@ is absent.
     wq measure dc.raw --signal 'v(in)' --start 0.25 --end 0.75
     {"format":"raw",...,"signal":"v(in)","start":0.25,"end":0.75,"min":0.25,"max":0.75,"peak_to_peak":0.5,"mean":0.5,"rms":0.520416499866533}
 
+With `--overshoot`, an `overshoot` object says how far the signal rings past
+the two levels of its step. The levels are `--initial` and `--final`, which
+go together and may fall, or else the values at the window ends, under the
+`no_step` and `step_too_small` rules of `slew`. `overshoot` passes the final
+level in the direction of the step and `undershoot` the initial level against
+it; ringing back below the final level of a rising step is not undershoot.
+The library form is [`Waveform::overshoot`](src/analog.rs).
+
+    wq measure ring.raw --signal 'v(out)' --overshoot --initial 0 --final 1
+    {"format":"raw",...,"rms":0.7071067811865475,"overshoot":{"initial_level":0.0,"final_level":1.0,"overshoot":{"amount":0.25,"fraction":0.25,"at":3.0},"undershoot":{"amount":0.5,"fraction":0.5,"at":2.0},"reason":null}}
+
+| Field | Definition |
+| ----- | ---------- |
+| `initial_level`, `final_level` | the levels used: those given, or the values at the window ends |
+| `overshoot` | `{amount, fraction, at}` beyond the final level, in the direction of the step |
+| `undershoot` | `{amount, fraction, at}` beyond the initial level, against the direction of the step |
+| `reason` | `null`, or why there is no step to measure against |
+
+`amount` is in signal units and `fraction` the same divided by the distance
+between the levels; both are never negative and are zero, with `at` `null`,
+when the signal stays within its level. `at` is the first coordinate of the
+window that holds the excursion; a peak on a window edge between samples is
+reported at that edge. Whether a level is passed is decided on the exact
+value, so an excursion smaller than an `f64` is reported rather than rounded
+away; the amounts are rounded once from the exact ones. `overshoot` and
+`undershoot` are `null`, and `reason` is `no_step` or `step_too_small` as for
+`slew`, when the window ends give no step; equal given levels are `no_step`.
+The key is absent without `--overshoot`.
+
 ### Transition time
 
 `slew` times one edge of a real signal, from one threshold to another, inside
@@ -272,7 +301,7 @@ falling. When the window holds no complete transition, `direction` through
 
 | `reason` | Meaning |
 | -------- | ------- |
-| `no_step` | levels from the window ends, and the two are equal |
+| `no_step` | levels from the window ends, and the two round to the same number |
 | `step_too_small` | levels from the window ends, and they differ by less than 0.15 of the peak-to-peak value |
 | `neither_threshold_crossed` | neither threshold is crossed in the window |
 | `low_threshold_not_crossed` | the low threshold is not crossed |

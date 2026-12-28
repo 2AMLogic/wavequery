@@ -10,6 +10,22 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #90**: Serialize analog::Edge directly in the wq reports and the WASM harness
+- **Issue #86** (closed): Serialize analog::Edge directly instead of hand-writing its names in wq and the WASM harness
+
+### 2026-12-27
+
+- **PR #87**: Share bit-select parsing and span width between the VCD and FST readers
+- **PR #85**: wq: add the delay and margin verbs
+- **PR #84**: Add a `wq assert` verb that runs an assertion manifest
+- **PR #79**: Read FST files
+- **Issue #83** (closed): Share bit-range parsing and span calculation between VCD and FST
+- **Issue #81** (closed): Add propagation delay and setup and hold margin to `wq`
+- **Issue #82** (closed): Add a `wq assert` verb that runs an assertion manifest
+- **Issue #78** (closed): Read FST files
+
 ### 2026-12-26
 
 - **PR #75**: Remove Trace::window and count harness window events from per-signal totals
