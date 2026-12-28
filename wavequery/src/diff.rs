@@ -1,8 +1,9 @@
 //! Tolerance-aware comparison of digital traces and piecewise-linear waveforms.
 //! Reports retain a bounded number of mismatch intervals while counting them all.
 //!
-//! [`diff_vcd`] matches VCD declarations by hierarchical path and measures edge
-//! skew in femtoseconds. [`diff_raw_plots`] compares one named variable from a
+//! [`diff_vcd`] matches VCD declarations by hierarchical path on a physical
+//! time axis. [`diff_vcd_with_capture`] can align marker edges, map signal
+//! names and measure sample skew. [`diff_raw_plots`] compares one named variable from a
 //! pair of SPICE plots. Use [`diff_waveforms`] for sampled real signals directly.
 //!
 //! ```
@@ -24,7 +25,10 @@ mod vcd;
 pub(crate) use sampled::diff_raw_plots_with_values;
 pub use sampled::{diff_raw_plots, diff_waveforms, AnalogDiffOptions, WaveformDiff};
 pub(crate) use vcd::tick_fs;
-pub use vcd::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
+pub use vcd::{
+    diff_vcd, diff_vcd_with_capture, CaptureOptions, EdgeMarker, VcdDiff, VcdDiffOptions,
+    VcdMismatch, VcdMismatchKind,
+};
 
 use crate::{analog, spice_raw::Complex};
 use std::fmt;
@@ -46,6 +50,8 @@ pub enum DiffError {
     KindMismatch,
     UnknownSignal(String),
     AmbiguousSignal(String),
+    InvalidCaptureOptions(String),
+    InvalidMarker(String),
     InvalidSamples(analog::Error),
 }
 
@@ -59,6 +65,9 @@ impl fmt::Display for DiffError {
             Self::KindMismatch => f.write_str("cannot compare a real plot with a complex plot"),
             Self::UnknownSignal(path) => write!(f, "unknown signal {path}"),
             Self::AmbiguousSignal(path) => write!(f, "multiple signals declared at {path}"),
+            Self::InvalidCaptureOptions(message) | Self::InvalidMarker(message) => {
+                f.write_str(message)
+            }
             Self::InvalidSamples(err) => err.fmt(f),
         }
     }

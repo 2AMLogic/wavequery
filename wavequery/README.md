@@ -565,22 +565,23 @@ one of its three distinct values, because a write at `t0` replaced it.
 
 ### Comparing two files
 
-    wq diff <reference> <candidate> [--signals a,b] [--abs-tol v] [--rel-tol r]
-            [--time-tol fs] [--start t0] [--end t1] [--limit n]
+    wq diff <reference> <candidate> [--signals a,b | --map ref,cand ... | --map-file path]
+            [--align-ref name,edge,n --align-cand name,edge,n] [--edge-tol fs | --time-tol fs]
+            [--abs-tol v] [--rel-tol r] [--start t0] [--end t1] [--limit n]
 
 The exit status is the verdict: **0** when the candidate matches, **3** when it
 differs. The document is printed on stdout in both cases. `--format` and
 `--plot` apply to both files, so `--plot` selects the same index or name in
-each. Two VCD files or two rawfiles can be compared; one of each is
-`unsupported`. The comparison rules are those of the
+each. Compare any pairing of VCD and FST traces, or two SPICE rawfiles.
+The comparison rules are those of the
 [`wavequery::diff`](src/diff.rs) library.
 
 - **Tolerances** are 0 unless given. Two real or complex samples match when
   `|a - b| <= abs_tol + rel_tol * max(|a|, |b|)`. Simulator output written in
   ASCII and in binary need not agree to the last bit, so give a small
   `--rel-tol` such as `1e-9`.
-- **VCD:** every declaration of both files is compared, at physical times, so
-  the timescales may differ; both files need one. `--time-tol` is **in
+- **VCD and FST:** by default every declaration of both files is compared
+  at physical times. Each file needs a timescale, and they may differ. `--time-tol` is **in
   femtoseconds** (`2000000` is 2 ns) and drops any disagreement that lasts no
   longer than it, which includes an edge moved by that much and a short glitch.
   `--start` and `--end` do not apply.
@@ -588,7 +589,7 @@ each. Two VCD files or two rawfiles can be compared; one of each is
   interpolated, at the sample coordinates of both plots. The scale (the first
   variable) is the axis, not a compared variable, and both plots must name it
   alike. `--start` and `--end` narrow the range, in the units of the scale.
-  `--time-tol` does not apply.
+  Alignment, signal maps and the digital timing tolerances require VCD or FST.
 - A signal that only one side has is a difference, of kind `missing` (only in
   the reference) or `extra` (only in the candidate). A signal named by
   `--signals` that neither side has is `unknown_signal`. A name that two
@@ -613,6 +614,51 @@ same signal in both files.
 `mismatches` the differences ordered by name, then time. `--limit` cuts each of
 the two lists; `signal_count` and `total_mismatches` stay exact, and
 `truncated` is true when either list is cut.
+
+#### Comparing a capture with a simulation
+
+For an analyzer that samples every 10 ns, align the first rising reset edges
+and allow one sample period (10,000,000 fs) of uncertainty on each data change.
+
+    wq diff simulation.vcd capture.vcd \
+        --align-ref top.reset,rising,1 --align-cand cap.D0,rising,1 \
+        --map top.ready,cap.D1 --map top.valid,cap.D2 --edge-tol 10000000
+
+Each marker names a one-bit logic signal in its own file. Choose `rising`,
+`falling` or `either` and a one-based occurrence. The final write at each tick
+counts. A change into `1` is rising and a change into `0` is falling,
+including changes from `x` or `z`. The first write and changes into `x` or
+`z` do not count. If reset rises at 20 ns in the simulation and 60 ns in
+the capture, the report gives `"shift_fs":-40000000`. Add that shift to each
+capture time to read it on the simulation axis. Both `end_fs` fields, the
+half-open overlap in `range`, and all mismatch windows use that axis. Values
+already in force at the start of the overlap carry into the comparison.
+
+A map selects exactly the listed pairs. Results use the reference names.
+Each name must resolve in its own file and may occur only once on its side.
+Markers can be outside the map. For a longer map, pass `--map-file channels.json`
+with an array of pairs, for example
+`[["top.ready","cap.D1"],["top.valid","cap.D2"]]`. Use the names as `diff`
+prints them, with ordinary JSON string escaping in a file. Choose one of
+`--signals`, repeated `--map`, or `--map-file`.
+
+`--edge-tol` walks the changes in the overlap in order. An initial write at
+the overlap start sets the starting value. A change there from an earlier
+value can pair with a sampled edge. If the next two changes reach equal values
+within the tolerance (inclusive), they count as one pair at the earlier
+time. Otherwise the earlier change takes effect at its own time. Repeated
+writes of the same value do not introduce changes. Each change pairs at
+most once, so a pulse present on one side only is reported even if it lasts
+less than one sample. `--time-tol` can suppress that pulse by discarding the
+whole disagreement interval. Choose one tolerance mode.
+
+With `--edge-tol`, each listed signal has a `max_edge_offset_fs`. This is
+the aligned candidate time minus the reference time for the pair farthest
+apart. A positive value means the capture lagged. Ties keep the first pair,
+and a signal with no pairs reports `null`. A growing clock offset is
+measured after the fixed marker shift.
+
+#### Example diff report
 
     wq diff good.vcd bad.vcd
     {"format":"vcd","reference":{"format":"vcd","file":"good.vcd","timescale":{"magnitude":1,"unit":"ns"},"end_fs":40000000},"candidate":{"format":"vcd","file":"bad.vcd","timescale":{"magnitude":1,"unit":"ns"},"end_fs":40000000},"pass":false,"time_tol_fs":0,"abs_tol":0.0,"rel_tol":0.0,"range":{"start_fs":0,"end_fs":40000000},"limit":1000,"signal_count":1,"total_mismatches":1,"signals":[{"name":"top.clk","mismatches":1}],"mismatches":[{"signal":"top.clk","kind":"value","start_fs":10000000,"end_fs":12000000}],"truncated":false}
@@ -648,7 +694,7 @@ exits nonzero:
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, or `diff` has no range to compare |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
 | 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period` |
-| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,
