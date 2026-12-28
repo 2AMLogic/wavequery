@@ -2,14 +2,15 @@
 //! The comparison rules are those of [`wavequery::diff`]; this module selects
 //! what is compared, spells the names and bounds the report.
 
-use crate::args::Diff;
+use crate::args::{read_path, Diff};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Number};
 use crate::source::{Data, Raw, Source, Vcd};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use wavequery::diff::{
-    diff_raw_plots, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions, VcdMismatchKind,
+    diff_raw_plots, diff_vcd_with_capture, AnalogDiffOptions, CaptureOptions, DiffError,
+    VcdDiffOptions, VcdMismatchKind,
 };
 
 /// The verdict on two traces: one JSON document.
@@ -37,6 +38,10 @@ pub struct VcdReport<'a> {
     candidate: VcdSide<'a>,
     pass: bool,
     time_tol_fs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge_tol_fs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shift_fs: Option<i128>,
     abs_tol: Number,
     rel_tol: Number,
     /// The half-open range compared: up to the earlier end of the two files.
@@ -53,7 +58,7 @@ pub struct VcdReport<'a> {
 struct VcdSide<'a> {
     #[serde(flatten)]
     context: Context<'a>,
-    /// The last timestamp of this file, in femtoseconds.
+    /// The last timestamp of this file on the reference axis, in femtoseconds.
     end_fs: u128,
 }
 
@@ -67,6 +72,9 @@ struct RangeFs {
 struct Count {
     name: String,
     mismatches: usize,
+    // Omit in ordinary comparisons. In edge mode null means no pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_edge_offset_fs: Option<Option<i128>>,
 }
 
 #[derive(Serialize)]
@@ -148,7 +156,8 @@ fn failure(reference: &Source, candidate: &Source, error: &DiffError) -> Diagnos
         DiffError::SkippedSignal { .. } | DiffError::MissingTimescale | DiffError::KindMismatch => {
             Code::Unsupported
         }
-        DiffError::InvalidTolerance => Code::InvalidArguments,
+        DiffError::InvalidTolerance | DiffError::InvalidCaptureOptions(_) => Code::InvalidArguments,
+        DiffError::InvalidMarker(_) => Code::InvalidMeasurement,
         DiffError::InvalidWindow | DiffError::NoOverlap => Code::InvalidWindow,
         DiffError::UnknownSignal(_) => Code::UnknownSignal,
         DiffError::AmbiguousSignal(_) => Code::AmbiguousSignal,
@@ -160,15 +169,10 @@ fn failure(reference: &Source, candidate: &Source, error: &DiffError) -> Diagnos
     ))
 }
 
-/// A VCD name as `--signals` takes it: the path [`diff_vcd`] compares, with
+/// A VCD name as `--signals` takes it: the path the library compares, with
 /// each comma escaped too.
 fn spell_path(path: &str) -> String {
     path.replace(',', "\\,")
-}
-
-/// The path [`diff_vcd`] knows a `--signals` item by.
-fn read_path(item: &str) -> String {
-    item.replace("\\,", ",")
 }
 
 /// A variable name as `--signals` takes it.
@@ -193,6 +197,29 @@ fn read_variable(item: &str) -> String {
     name
 }
 
+fn signal_map(request: &Diff) -> Result<Option<Vec<(String, String)>>, Diagnostic> {
+    let from_file: Vec<(String, String)>;
+    let entries = if let Some(path) = &request.map_file {
+        let bytes = std::fs::read(path).map_err(|err| {
+            Code::CannotReadFile.with(format!("reading signal map `{}`: {err}", path.display()))
+        })?;
+        from_file = serde_json::from_slice(&bytes).map_err(|err| {
+            Diagnostic::usage(format!("invalid signal map `{}`: {err}", path.display()))
+        })?;
+        &from_file
+    } else if request.map.is_empty() {
+        return Ok(None);
+    } else {
+        &request.map
+    };
+    Ok(Some(
+        entries
+            .iter()
+            .map(|(a, b)| (read_path(a), read_path(b)))
+            .collect(),
+    ))
+}
+
 fn vcd<'a>(
     reference: &'a Source,
     a: &'a Vcd,
@@ -215,7 +242,12 @@ fn vcd<'a>(
             .as_ref()
             .map(|items| items.iter().map(|item| read_path(item)).collect()),
     };
-    let report = diff_vcd(&a.trace, &b.trace, &options)
+    let capture = CaptureOptions {
+        alignment: request.alignment.clone(),
+        signal_map: signal_map(request)?,
+        edge_tol_fs: request.edge_tol_fs,
+    };
+    let report = diff_vcd_with_capture(&a.trace, &b.trace, &options, &capture)
         .map_err(|error| failure(reference, candidate, &error))?;
     // `diff_vcd` has rejected a file without a timescale.
     let side = |source: &'a Source, vcd: &Vcd| VcdSide {
@@ -223,10 +255,11 @@ fn vcd<'a>(
         end_fs: u128::from(vcd.trace.end_time)
             * vcd.trace.timescale.map_or(0, |scale| scale.tick_fs()),
     };
-    let (left, right) = (side(reference, a), side(candidate, b));
+    let (left, mut right) = (side(reference, a), side(candidate, b));
+    right.end_fs = (right.end_fs as i128 + report.shift_fs.unwrap_or(0)) as u128;
     let range = RangeFs {
-        start_fs: 0,
-        end_fs: left.end_fs.min(right.end_fs),
+        start_fs: report.range.start,
+        end_fs: report.range.end,
     };
     let signal_count = report.per_signal.len();
     Ok(VcdReport {
@@ -235,6 +268,8 @@ fn vcd<'a>(
         candidate: right,
         pass: report.pass,
         time_tol_fs,
+        edge_tol_fs: request.edge_tol_fs,
+        shift_fs: report.shift_fs,
         abs_tol: Number(request.abs_tol),
         rel_tol: Number(request.rel_tol),
         range,
@@ -248,6 +283,9 @@ fn vcd<'a>(
             .map(|(path, &mismatches)| Count {
                 name: spell_path(path),
                 mismatches,
+                max_edge_offset_fs: request
+                    .edge_tol_fs
+                    .map(|_| report.max_edge_offsets_fs.get(path).copied()),
             })
             .collect(),
         truncated: report.truncated || signal_count > request.limit,
@@ -309,6 +347,14 @@ fn raw<'a>(
     if request.time_tol_fs.is_some() {
         return Err(Code::Unsupported
             .with("`diff` takes `--time-tol` for VCD files only, not SPICE rawfiles"));
+    }
+    if request.edge_tol_fs.is_some()
+        || request.alignment.is_some()
+        || !request.map.is_empty()
+        || request.map_file.is_some()
+    {
+        return Err(Code::Unsupported
+            .with("alignment, signal maps and edge tolerance require VCD or FST traces"));
     }
     let fail = |error| failure(reference, candidate, &error);
     if a.plot().is_complex() != b.plot().is_complex() {
@@ -421,7 +467,11 @@ fn raw<'a>(
         signals: counts
             .into_values()
             .take(request.limit)
-            .map(|(name, mismatches)| Count { name, mismatches })
+            .map(|(name, mismatches)| Count {
+                name,
+                mismatches,
+                max_edge_offset_fs: None,
+            })
             .collect(),
         truncated: total_mismatches > mismatches.len() || signal_count > request.limit,
         mismatches,

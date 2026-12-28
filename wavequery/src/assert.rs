@@ -3049,6 +3049,9 @@ fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
         DiffError::SkippedSignal { path, .. } => (Some(path.clone()), Problem::Unsupported),
         DiffError::MissingTimescale => (None, Problem::Unsupported),
         DiffError::InvalidTolerance => (None, Problem::InvalidMeasurement),
+        DiffError::InvalidCaptureOptions(_) | DiffError::InvalidMarker(_) => {
+            (None, Problem::DiffError)
+        }
         DiffError::InvalidSamples(_) => (None, Problem::InvalidWaveform),
         DiffError::NoOverlap | DiffError::KindMismatch | DiffError::InvalidWindow => {
             (None, Problem::DiffError)

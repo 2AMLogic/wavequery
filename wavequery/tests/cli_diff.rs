@@ -170,6 +170,8 @@ fn printed_vcd_names_are_accepted_by_signals() {
     for name in &names {
         let one = verdict(&[&file, &file, "--signals", name], 0);
         assert_eq!(one["signals"][0]["name"], *name);
+        let pair = format!("{name},{name}");
+        assert_eq!(verdict(&[&file, &file, "--map", &pair], 0), one);
     }
     let all = verdict(&[&file, &file, "--signals", &names.join(",")], 0);
     assert_eq!(all["signal_count"], 3);
@@ -289,4 +291,338 @@ fn a_comparison_that_cannot_run_prints_no_document() {
     err(&[&raw, &raw, "--time-tol", "1"], 1, "unsupported");
     err(&[&raw, &fixture("ac_ascii.raw")], 1, "unsupported");
     err(&[&a, &a, "--signals", "top.nope"], 1, "unknown_signal");
+}
+
+const ALIGN: [&str; 4] = [
+    "--align-ref",
+    "top.clk,rising,1",
+    "--align-cand",
+    "cap.D0,rising,1",
+];
+const MAP: [&str; 2] = ["--map", "top.bus[3:0],cap.D1[3:0]"];
+const EDGE: [&str; 2] = ["--edge-tol", "10000000"];
+
+fn capture(changes: &str) -> Scratch {
+    Scratch::write(
+        "capture.vcd",
+        format!(
+            "$timescale 10ns $end $scope module cap $end $var wire 1 ! D0 $end \
+             $var wire 4 # D1 [3:0] $end $upscope $end $enddefinitions $end {changes}"
+        ),
+    )
+}
+
+// Marker at 20 ns in the simulation and 60 ns on the analyzer. Data changes
+// at 33, 56 and 82 ns are captured on the next 10 ns sampling tick.
+const SIM: &str = "#0 x! b0 # #20 1! #33 b1 # #56 b0 # #82 b10 # #140";
+const CAP: &str = "#0 z! b0 # #6 1! #8 b1 # #10 b0 # #13 b10 # #18";
+
+#[test]
+fn aligns_a_rounded_capture_and_compares_only_mapped_channels() {
+    let sim = vcd("1ns", SIM);
+    let cap = capture(CAP);
+    let (a, b) = (sim.arg(), cap.arg());
+    let files = [a.as_str(), b.as_str()];
+    let args = [&files[..], &ALIGN, &MAP, &EDGE].concat();
+    let report = verdict(&args, 0);
+    assert_eq!(report["shift_fs"], -40_000_000);
+    assert_eq!(report["candidate"]["end_fs"], 140_000_000);
+    assert_eq!(
+        report["range"],
+        json!({"start_fs": 0, "end_fs": 140_000_000})
+    );
+    assert_eq!(
+        report["signals"],
+        json!([
+            {"name": "top.bus[3:0]", "mismatches": 0, "max_edge_offset_fs": 8_000_000}
+        ])
+    );
+    for flags in [[&MAP[..], &EDGE[..]], [&ALIGN, &EDGE], [&ALIGN, &MAP]] {
+        verdict(&[&files[..], flags[0], flags[1]].concat(), 3);
+    }
+
+    let map = Scratch::write("map.json", r#"[["top.bus[3:0]","cap.D1[3:0]"]]"#);
+    let path = map.arg();
+    let from_file = [&files[..], &ALIGN, &["--map-file", &path], &EDGE].concat();
+    assert_eq!(diff(&args).stdout, diff(&from_file).stdout);
+
+    let reversed = verdict(
+        &[
+            &b,
+            &a,
+            "--align-ref",
+            ALIGN[3],
+            "--align-cand",
+            ALIGN[1],
+            "--map",
+            "cap.D1[3:0],top.bus[3:0]",
+            "--edge-tol",
+            EDGE[1],
+        ],
+        0,
+    );
+    assert_eq!(reversed["shift_fs"], 40_000_000);
+    assert_eq!(reversed["candidate"]["end_fs"], 180_000_000);
+    assert_eq!(
+        reversed["range"],
+        json!({"start_fs": 40_000_000, "end_fs": 180_000_000})
+    );
+    assert_eq!(reversed["signals"][0]["max_edge_offset_fs"], -8_000_000);
+}
+
+#[test]
+fn missing_extra_and_wrong_capture_values_have_reference_windows() {
+    let sim = vcd("1ns", SIM);
+    for (changes, start, end) in [
+        (CAP.replace("#8 b1 # #10 b0 #", ""), 33, 56),
+        (
+            CAP.replace("#13 b10 #", "#11 b11 # #12 b0 # #13 b10 #"),
+            70,
+            80,
+        ),
+        (CAP.replace("#13 b10 #", "#13 b11 #"), 82, 140),
+    ] {
+        let cap = capture(&changes);
+        let (a, b) = (sim.arg(), cap.arg());
+        let report = verdict(
+            &[&[a.as_str(), b.as_str()][..], &ALIGN, &MAP, &EDGE].concat(),
+            3,
+        );
+        assert_eq!(
+            report["mismatches"],
+            json!([{
+                "signal": "top.bus[3:0]", "kind":"value",
+                "start_fs": start * 1_000_000, "end_fs": end * 1_000_000
+            }])
+        );
+    }
+}
+
+#[test]
+fn edge_tolerance_preserves_a_subsample_pulse_and_measures_drift() {
+    let a = vcd("1fs", "0! #10 1! #12 0! #50");
+    let b = vcd("1fs", "0! #50");
+    for (a, b) in [(&a, &b), (&b, &a)] {
+        let report = verdict(&[&a.arg(), &b.arg(), "--edge-tol", "10"], 3);
+        assert_eq!(report["mismatches"][0]["start_fs"], 10);
+        assert_eq!(report["mismatches"][0]["end_fs"], 12);
+    }
+    let a = vcd("1fs", REFERENCE);
+    let b = vcd("1fs", "#0 0! b0 # #11 1! #22 0! b101 # #33 1! #40");
+    let (a, b) = (a.arg(), b.arg());
+    let report = verdict(&[&a, &b, "--edge-tol", "3"], 0);
+    assert_eq!(report["signals"][1]["max_edge_offset_fs"], 3);
+    verdict(&[&a, &b, "--edge-tol", "2"], 3);
+    let limited = verdict(&[&a, &b, "--edge-tol", "3", "--limit", "1"], 0);
+    assert_eq!(limited["signals"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["truncated"], true);
+}
+
+#[test]
+fn an_edge_cannot_match_twice_even_inside_one_sample_period() {
+    let a = vcd("1fs", "0! #10 1! #12 0! #14 1! #26 0! #40");
+    let b = vcd("1fs", "0! #11 1! #13 1! #27 0! #40");
+    let report = verdict(&[&a.arg(), &b.arg(), "--edge-tol", "4"], 3);
+    assert_eq!(
+        report["mismatches"],
+        json!([{
+            "signal": "top.clk", "kind": "value", "start_fs": 12, "end_fs": 14
+        }])
+    );
+    assert_eq!(report["signals"][1]["max_edge_offset_fs"], 1);
+    // The unwritten bus has no paired changes.
+    assert_eq!(
+        report["signals"][0].get("max_edge_offset_fs"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn ordinary_diff_keeps_its_wire_format() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wq"))
+        .current_dir(fixture("fst"))
+        .args([
+            "diff",
+            "counter_one_cycle.vcd",
+            "counter_one_cycle.fst",
+            "--signals",
+            "top.clk",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, concat!(
+        r#"{"format":"vcd","reference":{"format":"vcd","file":"counter_one_cycle.vcd","#,
+        r#""timescale":{"magnitude":10,"unit":"ps"},"end_fs":50000},"candidate":{"format":"fst","#,
+        r#""file":"counter_one_cycle.fst","timescale":{"magnitude":10,"unit":"ps"},"end_fs":50000},"#,
+        r#""pass":true,"time_tol_fs":0,"abs_tol":0.0,"rel_tol":0.0,"range":{"start_fs":0,"end_fs":50000},"#,
+        r#""limit":1000,"signal_count":1,"total_mismatches":0,"signals":[{"name":"top.clk","mismatches":0}],"#,
+        r#""mismatches":[],"truncated":false}"#, "\n"
+    ).as_bytes());
+}
+
+#[test]
+fn a_change_at_the_start_of_the_overlap_can_match_a_sampled_edge() {
+    let a = vcd("1fs", "0! b0 # #10 b1 # #12 1! #25");
+    let b = vcd("1fs", "0! b0 # #2 1! b1 # #20");
+    let report = verdict(
+        &[
+            &a.arg(),
+            &b.arg(),
+            "--align-ref",
+            "top.clk,rising,1",
+            "--align-cand",
+            "top.clk,rising,1",
+            "--edge-tol",
+            "2",
+        ],
+        0,
+    );
+    assert_eq!(report["range"], json!({"start_fs": 10, "end_fs": 25}));
+    assert_eq!(report["signals"][0]["max_edge_offset_fs"], 2);
+}
+
+#[test]
+fn marker_edges_and_held_values_at_the_overlap_start() {
+    // Last write wins at tick 2. x->1 and z->1 are rising edges.
+    let a = vcd("1fs", "x! b0 # #2 1! 0! #3 1! #4 z! #7 b1 # #13 1! #20");
+    let b = vcd("1fs", "z! b1 # #3 1! #16 b10 # #20");
+    let (a, b) = (a.arg(), b.arg());
+    for extra in [&[][..], &["--edge-tol", "1"]] {
+        let args = [
+            &[
+                &a,
+                &b,
+                "--align-ref",
+                "top.clk,rising,2",
+                "--align-cand",
+                "top.clk,rising,1",
+                "--signals",
+                "top.bus[3:0]",
+            ][..],
+            extra,
+        ]
+        .concat();
+        let report = verdict(&args, 0);
+        assert_eq!(report["shift_fs"], 10);
+        assert_eq!(report["range"], json!({"start_fs":10,"end_fs":20}));
+    }
+}
+
+#[test]
+fn map_and_marker_errors_are_diagnostics() {
+    let a = vcd("1fs", REFERENCE);
+    let a = a.arg();
+    for pair in ["nope,top.clk", "top.clk,nope"] {
+        err(&[&a, &a, "--map", pair], 1, "unknown_signal");
+    }
+    for second in ["top.clk,top.bus[3:0]", "top.bus[3:0],top.clk"] {
+        err(
+            &[&a, &a, "--map", "top.clk,top.clk", "--map", second],
+            2,
+            "invalid_arguments",
+        );
+    }
+    let path = Scratch::write(
+        "map.json",
+        r#"[["top.clk","top.clk"],["top.clk","top.clk"]]"#,
+    );
+    err(&[&a, &a, "--map-file", &path.arg()], 2, "invalid_arguments");
+    for contents in ["[]", "{}", "[[1]]", "["] {
+        let map = Scratch::write("map.json", contents);
+        err(&[&a, &a, "--map-file", &map.arg()], 2, "invalid_arguments");
+    }
+    for marker in ["top.clk,rising,3", "top.bus[3:0],falling,1"] {
+        err(
+            &[
+                &a,
+                &a,
+                "--align-ref",
+                marker,
+                "--align-cand",
+                "top.clk,rising,1",
+            ],
+            1,
+            "invalid_measurement",
+        );
+    }
+    let flat = vcd("1fs", "1! #5");
+    err(
+        &[
+            &a,
+            &flat.arg(),
+            "--align-ref",
+            "top.clk,rising,1",
+            "--align-cand",
+            "top.clk,rising,1",
+        ],
+        1,
+        "invalid_measurement",
+    );
+    err(
+        &[
+            &a,
+            &a,
+            "--align-ref",
+            "top.clk,rising,0",
+            "--align-cand",
+            "top.clk,rising,1",
+        ],
+        2,
+        "invalid_arguments",
+    );
+    err(
+        &[&a, &a, "--align-ref", "top.clk,rising,1"],
+        2,
+        "invalid_arguments",
+    );
+    err(
+        &[&a, &a, "--signals", "top.clk", "--map", "top.clk,top.clk"],
+        2,
+        "invalid_arguments",
+    );
+    err(
+        &[&a, &a, "--time-tol", "0", "--edge-tol", "0"],
+        2,
+        "invalid_arguments",
+    );
+    let raw = fixture("tran_ascii.raw");
+    for flags in [
+        &ALIGN[..],
+        &MAP,
+        &EDGE,
+        &["--map-file", "does-not-exist.json"],
+    ] {
+        err(
+            &[&[raw.as_str(), raw.as_str()][..], flags].concat(),
+            1,
+            "unsupported",
+        );
+    }
+}
+
+#[test]
+fn marker_and_map_work_across_vcd_and_fst() {
+    let a = fixture("fst/counter_one_cycle.vcd");
+    let b = fixture("fst/counter_one_cycle.fst");
+    for (a, b) in [(&a, &b), (&b, &a), (&b, &b)] {
+        let report = verdict(
+            &[
+                a,
+                b,
+                "--map",
+                "top.clk,top.sink.clk_in",
+                "--align-ref",
+                "top.rst_n,falling,1",
+                "--align-cand",
+                "top.rst_n,falling,1",
+                "--edge-tol",
+                "0",
+            ],
+            0,
+        );
+        assert_eq!(report["shift_fs"], 0);
+        assert_eq!(report["signals"][0]["max_edge_offset_fs"], 0);
+    }
 }

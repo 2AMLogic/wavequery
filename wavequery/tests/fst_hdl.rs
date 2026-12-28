@@ -736,7 +736,21 @@ fn a_skipped_string_cannot_pass_a_diff() {
     let reference_path = reference.arg();
     let candidate_path = candidate.arg();
     let command = ["diff", &reference_path, &candidate_path];
-    for flags in [&[][..], &["--signals", "top.text"][..]] {
+    let selections: &[&[&str]] = &[
+        &[],
+        &["--signals", "top.text"],
+        &["--map", "top.text,top.clk"],
+        &["--map", "top.clk,top.text"],
+        &[
+            "--align-ref",
+            "top.text,rising,1",
+            "--align-cand",
+            "top.clk,falling,1",
+            "--signals",
+            "top.clk",
+        ],
+    ];
+    for &flags in selections {
         let (status, report) = wq(&[&command[..], flags].concat());
         assert_eq!(status, 1, "{report}");
         assert_eq!(report["error"]["code"], "unsupported");
