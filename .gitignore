@@ -14,8 +14,8 @@ __pycache__/
 *.spef
 *.wasm
 !wavequery/tests/fixtures/*.raw
-!wavequery/tests/fixtures/fst/*.vcd
-!wavequery/tests/fixtures/fst/*.fst
+!wavequery/tests/fixtures/fst/**/*.vcd
+!wavequery/tests/fixtures/fst/**/*.fst
 
 # Demo site build output
 site/dist/

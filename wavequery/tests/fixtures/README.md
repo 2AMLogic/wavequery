@@ -90,3 +90,50 @@ checkout without the converter compares the same cases.
 It rewrites every file here. The converter stamps its own date and version
 where the VCD has none, so regenerated files differ in those header strings
 and in the gzip wrapper's timestamp.
+
+### SystemVerilog and VHDL fixtures (`fst/sv/`, `fst/vhdl/`)
+
+What three simulators write for constructs VCD has no spelling for, each run
+as an external program from the sources beside the files. `tests/fst_hdl.rs`
+reads them.
+
+| Directory | Sources | Files | Written by |
+| --------- | ------- | ----- | ---------- |
+| `fst/sv/` | `design.sv`, `tb.sv`, `tb_main.cpp` | `verilator_sv.vcd`, `verilator_sv.fst` | Verilator 5.050, built once with `--trace` and once with `--trace-fst`, both with `--trace-structs` |
+| | | `icarus_sv.vcd`, `icarus_sv.fst` | Icarus Verilog 13.0 (`-g2012`), one `sim.vvp` run as `vvp sim.vvp` and as `vvp sim.vvp -fst` |
+| `fst/vhdl/` | `nine.vhd`, `ext.vhd`, `latin.vhd` | `nine.fst`, `nine.vcd`, `ext.fst`, `latin.fst` | GHDL 6.0.0 with `--fst` for all three designs and `--vcd` for `nine`. The generator converts `latin.vhd` to Latin-1 before analysis. |
+
+`design.sv` has a package with an enumeration and a packed struct, an
+interface, a generate block, a submodule, the two-state integer types `int`,
+`longint`, `byte` and `bit`, and a vector that takes `x` and `z`. Both
+testbenches drive a free-running clock and nothing else, so the VCD and the
+FST of a simulator hold the same design and stimulus, and the test compares
+`signals`, `transitions`, `slice` and `sample` on them name by name.
+`nine.vhd` drives a `std_logic` through all nine values in order, sets a
+vector to all nine at once, and holds a user enumeration.
+
+What the fixtures show about the simulators:
+
+- Verilator's VCD spells an unpacked array as `stage[0] [7:0]` under `top`;
+  its FST holds the array as a scope, `TOP.top.stage.stage[0][7:0]`. Those
+  two names are the signals each file carries alone. Verilator writes a
+  package as a module scope, a struct as a struct scope and an interface as
+  an interface scope, and spells the variable kinds `int`, `longint`,
+  `byte`, `bit` and `logic` where its VCD says `wire`.
+- Icarus writes the only value of a genvar inside a `$dumpall` block. The
+  VCD reader skips those, so `tb.dut.taps[*].g` has no events from the VCD
+  and one from the FST's frame; the test lists them. Its generate block is a
+  `generate` scope.
+- GHDL writes `std_logic` as `logic`, a user enumeration as `enum` with its
+  table, and the nine values as the digits `u`, `x`, `0`, `1`, `z`, `w`, `l`,
+  `h` and `-`. `nine.vcd` is kept for reference only: it spells those
+  values in full and `wq` rejects it with `invalid_vcd`, so the test checks
+  `nine.fst` against the values the design fixes.
+
+Regenerate them with the `generate.sh` in each directory. The SystemVerilog
+one needs `verilator` and `iverilog` on `PATH`; Verilator's FST build needs
+the lz4 header and library, which it takes from an unpacked `liblz4-dev`
+(`apt-get download liblz4-dev`, then `dpkg-deb -x`) at `LZ4_INC` and
+`LZ4_LIB`, so nothing is installed on the host. The VHDL one needs `docker`
+and writes as the current user. Every file records the run's date in its
+header, so regenerated files differ there.

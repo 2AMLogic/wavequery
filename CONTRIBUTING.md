@@ -8,8 +8,8 @@ published standards, format specifications, and our own test generators.
 | Source | Licence | Rule |
 |---|---|---|
 | IEEE 1364 (VCD grammar), ngspice manual (rawfile format), analytical test waveforms | n/a | Read freely; cite the clause in module docstrings |
-| `wellen` (BSD-3-Clause), `fst-reader` (BSD-3-Clause), `vcd` crate (MIT/Apache-2.0) | BSD-3-Clause / MIT / Apache-2.0 | Permissive ecosystem references; do not copy verbatim; record the version read in `docs/sources.md` |
-| GTKWave (`vcd2fst`, `fst2vcd`, `libfst`) | GPL-2.0+ | Run as external black-box programs for differential tests only. Source strictly via the spec route below |
+| `wellen` (BSD-3-Clause), `fst-reader` (BSD-3-Clause), `fst-writer` (BSD-3-Clause), `vcd` crate (MIT/Apache-2.0) | BSD-3-Clause / MIT / Apache-2.0 | Permissive ecosystem references; do not copy verbatim; record the version read in `docs/sources.md` |
+| GTKWave (`vcd2fst`, `fst2vcd`, `libfst`), Verilator, Icarus Verilog, GHDL | Copyleft (GPL or LGPL, per each project) | Run as external black-box programs for differential tests and fixtures only. Source strictly via the spec route below |
 
 ## The spec route for copyleft sources
 

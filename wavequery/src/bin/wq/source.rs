@@ -114,6 +114,7 @@ impl Source {
                 file: &self.file,
                 format: vcd.format.name(),
                 timescale: vcd.trace.timescale,
+                nine_value: vcd.trace.has_nine_value_mapping(),
             },
             Data::Raw(raw) => Context::Raw {
                 file: &self.file,
@@ -374,6 +375,19 @@ impl Vcd {
 
     fn unknown(&self, path: &str, name: &str) -> Diagnostic {
         Code::UnknownSignal.with(format!("no VCD signal named `{name}` in `{path}`"))
+    }
+
+    /// Select a measurement input whose values the reader supports.
+    pub fn select_readable(&self, path: &str, name: &str) -> Result<VcdSelection, Diagnostic> {
+        let selection = self.select(path, name)?;
+        if let Some(reason) = self.trace.declarations()[selection.index].skipped {
+            return Err(Code::Unsupported.with(format!(
+                "values of `{}` in `{path}` were skipped ({})",
+                selection.name,
+                reason.name()
+            )));
+        }
+        Ok(selection)
     }
 
     /// Every declaration in the scope `prefix` or in one inside it, aliases

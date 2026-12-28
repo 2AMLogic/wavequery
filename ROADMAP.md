@@ -56,6 +56,15 @@ Also on `main`:
   harmonics of a supplied or detected fundamental with THD, SNR, SINAD, SFDR
   and effective bits, of a real signal or of a clocked word, checked against
   analytical tones and ngspice's `fourier`.
+- SystemVerilog and VHDL constructs in the FST reader (#100): the scope and
+  variable kinds an FST hierarchy adds, read under their own names in
+  [`model.rs`](wavequery/src/model.rs); enumeration tables shown by `wq
+  signals`; the nine `std_logic` values read into four states by a
+  documented rule the output names; a variable-length string listed with
+  the reason its changes are skipped. Checked in
+  [`fst_hdl.rs`](wavequery/tests/fst_hdl.rs) against [fixtures](
+  wavequery/tests/fixtures/README.md) Verilator, Icarus Verilog and GHDL
+  wrote.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 
@@ -87,15 +96,16 @@ What follows from the CLI and the runner being on `main`.
 
 Named in [`README.md`](README.md) but with no issue and no agreed order.
 
-- **FST reader coverage** (plan item 3 is done through #78). The reader
-  takes the permissively licensed route the README allows, with the source
-  and its licence recorded in [`docs/sources.md`](docs/sources.md), and is
-  checked against `vcd2fst` run as an external black-box program. Not yet
-  read: FastLZ, bzip2 and zstd blocks, SystemVerilog and VHDL variable and
-  scope types, and variable-length strings, each a typed `unsupported`
-  error today. Widening the trace model for those, or taking the spec route
-  in [`CONTRIBUTING.md`](CONTRIBUTING.md) for a construct with no
-  permissive reference, is the next step.
+- **FST reader coverage** (plan item 3 is done through #78, its
+  SystemVerilog and VHDL kinds through #100). The reader takes the
+  permissively licensed route the README allows, with the sources and their
+  licences recorded in [`docs/sources.md`](docs/sources.md), and is checked
+  against `vcd2fst`, Verilator, Icarus Verilog and GHDL run as external
+  black-box programs. Not yet read: FastLZ, bzip2 and zstd blocks, each a
+  typed `unsupported` error, and the values of a variable-length string,
+  which is listed and skipped. Taking the spec route in
+  [`CONTRIBUTING.md`](CONTRIBUTING.md) for a construct with no permissive
+  reference is the next step.
 - **The remaining measurements** listed under Where it stands, each tested
   against an analytical waveform with a known answer.
 - **Schema alignment with the sibling projects** the README names
@@ -109,7 +119,8 @@ Named in [`README.md`](README.md) but with no issue and no agreed order.
 - Nothing in this file waits on another item: `wq assert` (#82) followed #18
   and #26 onto `main`.
 - Nothing waits for the FST reader: #78 landed it through the permissive
-  reference route ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
+  reference route ([`CONTRIBUTING.md`](CONTRIBUTING.md)), and #100 widened
+  it the same way.
 
 ## Not planned
 
@@ -127,10 +138,11 @@ Only what the repository already rules out.
 
 ## Open direction questions
 
-1. The FST reader (#78) refuses SystemVerilog and VHDL constructs rather
-   than reading them. Should the trace model grow scope and variable kinds
-   for them, and should the remaining block compressions be read, before or
-   after the measurements listed under Where it stands?
+1. The FST reader reads the SystemVerilog and VHDL scope and variable kinds
+   (#100) but maps `std_logic` to four states and skips the values of a
+   variable-length string. Should the trace model carry nine values and
+   strings without loss, and should the remaining block compressions be
+   read, before or after the measurements listed under Where it stands?
 2. The README's opening sentence lists logic analyzer exports as an input, but
    §The plan has no item for them. Are they in scope, and which export formats?
 3. The crate is at `0.0.0`. What has to be on `main` for a first tagged

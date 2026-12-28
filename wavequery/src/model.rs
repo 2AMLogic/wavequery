@@ -72,6 +72,9 @@ impl Timescale {
     }
 }
 
+/// The kind of a scope: the five a VCD `$scope` spells, then the kinds an
+/// FST hierarchy adds for SystemVerilog and VHDL. Each keeps its own name;
+/// none is renamed to a VCD kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
     Module,
@@ -79,6 +82,56 @@ pub enum ScopeKind {
     Function,
     Begin,
     Fork,
+    Generate,
+    Struct,
+    Union,
+    Class,
+    Interface,
+    Package,
+    Program,
+    VhdlArchitecture,
+    VhdlProcedure,
+    VhdlFunction,
+    VhdlRecord,
+    VhdlProcess,
+    VhdlBlock,
+    VhdlForGenerate,
+    VhdlIfGenerate,
+    VhdlGenerate,
+    VhdlPackage,
+    SvArray,
+}
+
+impl ScopeKind {
+    /// The kind as a `$scope` declaration spells the VCD kinds; the rest
+    /// are named for the construct they hold.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Module => "module",
+            Self::Task => "task",
+            Self::Function => "function",
+            Self::Begin => "begin",
+            Self::Fork => "fork",
+            Self::Generate => "generate",
+            Self::Struct => "struct",
+            Self::Union => "union",
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Package => "package",
+            Self::Program => "program",
+            Self::VhdlArchitecture => "vhdl_architecture",
+            Self::VhdlProcedure => "vhdl_procedure",
+            Self::VhdlFunction => "vhdl_function",
+            Self::VhdlRecord => "vhdl_record",
+            Self::VhdlProcess => "vhdl_process",
+            Self::VhdlBlock => "vhdl_block",
+            Self::VhdlForGenerate => "vhdl_for_generate",
+            Self::VhdlIfGenerate => "vhdl_if_generate",
+            Self::VhdlGenerate => "vhdl_generate",
+            Self::VhdlPackage => "vhdl_package",
+            Self::SvArray => "sv_array",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -89,6 +142,8 @@ pub struct Scope {
     pub parent: Option<usize>,
 }
 
+/// The kind of a variable: the `$var` types of a VCD, then the types an FST
+/// hierarchy adds for SystemVerilog and VHDL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VarKind {
     Wire,
@@ -96,10 +151,12 @@ pub enum VarKind {
     Logic,
     Integer,
     Real,
+    RealParameter,
     Parameter,
     Event,
     Time,
     Realtime,
+    ShortReal,
     Supply0,
     Supply1,
     Tri,
@@ -110,15 +167,29 @@ pub enum VarKind {
     Trireg,
     Wand,
     Wor,
+    Port,
+    SparseArray,
+    String,
+    Bit,
+    Int,
+    ShortInt,
+    LongInt,
+    Byte,
+    Enum,
 }
 
 impl VarKind {
     /// Whether a variable of this kind holds real numbers rather than bits.
     pub fn is_real(self) -> bool {
-        matches!(self, Self::Real | Self::Realtime)
+        matches!(
+            self,
+            Self::Real | Self::Realtime | Self::RealParameter | Self::ShortReal
+        )
     }
 
-    /// The kind as a `$var` declaration spells it: `wire`, `reg`, `real`.
+    /// The kind as a `$var` declaration spells the VCD types, `wire`, `reg`,
+    /// `real`; the FST-only types are spelled as SystemVerilog spells them,
+    /// or lowercased where it has no spelling.
     pub fn name(self) -> &'static str {
         match self {
             Self::Wire => "wire",
@@ -126,10 +197,12 @@ impl VarKind {
             Self::Logic => "logic",
             Self::Integer => "integer",
             Self::Real => "real",
+            Self::RealParameter => "real_parameter",
             Self::Parameter => "parameter",
             Self::Event => "event",
             Self::Time => "time",
             Self::Realtime => "realtime",
+            Self::ShortReal => "shortreal",
             Self::Supply0 => "supply0",
             Self::Supply1 => "supply1",
             Self::Tri => "tri",
@@ -140,6 +213,15 @@ impl VarKind {
             Self::Trireg => "trireg",
             Self::Wand => "wand",
             Self::Wor => "wor",
+            Self::Port => "port",
+            Self::SparseArray => "sparse_array",
+            Self::String => "string",
+            Self::Bit => "bit",
+            Self::Int => "int",
+            Self::ShortInt => "shortint",
+            Self::LongInt => "longint",
+            Self::Byte => "byte",
+            Self::Enum => "enum",
         }
     }
 }
@@ -197,16 +279,63 @@ impl SignalId {
     pub(crate) fn from_index(index: usize) -> Self {
         Self(index)
     }
+
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
 }
 
 #[derive(Debug)]
 pub struct Declaration {
     pub scope: Option<usize>,
     pub kind: VarKind,
+    /// The width in bits; 0 for a variable-length string, whose values the
+    /// FST reader skips.
     pub width: usize,
     pub reference: String,
     pub range: Option<BitRange>,
     pub signal: SignalId,
+    /// The enumeration this variable takes its values from, as an index into
+    /// [`Trace::enums`], where the file says so.
+    pub enum_table: Option<usize>,
+    /// Whether a value of this signal was read from one of the nine
+    /// `std_logic` values that four states cannot spell, and mapped.
+    pub nine_value: bool,
+    /// Why the reader kept no values of this variable, where it skipped them.
+    pub skipped: Option<SkipReason>,
+}
+
+/// Why a reader kept no values of a declared variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    /// An FST variable-length string, which [`Value`] cannot hold.
+    VariableLengthString,
+    /// An FST port's states and strengths, which [`Value`] cannot hold.
+    PortStrength,
+}
+
+impl SkipReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VariableLengthString => "variable_length_string",
+            Self::PortStrength => "port_strength",
+        }
+    }
+}
+
+/// An enumeration table of an FST hierarchy: the label of each value of an
+/// enumerated variable, in the file's order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnumTable {
+    pub name: String,
+    pub labels: Vec<EnumLabel>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnumLabel {
+    /// The value as bits, as the hierarchy spells it: `000`, `001`.
+    pub value: String,
+    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -327,6 +456,8 @@ pub struct Trace {
     pub end_time: u64,
     pub(crate) scopes: Vec<Scope>,
     pub(crate) declarations: Vec<Declaration>,
+    /// The enumeration tables of the file, in hierarchy order.
+    pub enums: Vec<EnumTable>,
     timelines: Vec<Vec<Transition>>,
 }
 
@@ -337,6 +468,12 @@ impl Trace {
 
     pub fn declarations(&self) -> &[Declaration] {
         &self.declarations
+    }
+
+    /// Whether a nine-value `std_logic` digit was mapped to four states
+    /// when this trace was read.
+    pub fn has_nine_value_mapping(&self) -> bool {
+        self.declarations.iter().any(|decl| decl.nine_value)
     }
 
     /// Resolve an exact declaration by its scope names, reference and select.

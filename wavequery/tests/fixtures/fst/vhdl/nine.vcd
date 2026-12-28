@@ -1,0 +1,45 @@
+$date
+  Mon Dec 28 05:15:59 2026
+$end
+$version
+  GHDL v0
+$end
+$timescale
+  1 fs
+$end
+$scope module standard $end
+$upscope $end
+$scope module std_logic_1164 $end
+$upscope $end
+$scope module nine $end
+$var reg 1 ! s $end
+$var reg 9 " v[8:0] $end
+$comment c is not handled $end
+$var integer 32 # n $end
+$upscope $end
+$enddefinitions $end
+#0
+U!
+bUUUUUUUUU "
+b0 #
+#1000000
+X!
+#2000000
+0!
+#3000000
+1!
+#4000000
+Z!
+#5000000
+W!
+#6000000
+L!
+#7000000
+H!
+#8000000
+-!
+bUX01ZWLH- "
+b10 #
+#9000000
+bHLWZ10XU- "
+b11 #
