@@ -79,6 +79,8 @@ pub(crate) fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
 /// At a shared timestamp only the last write to each signal takes effect.
 /// A maximal run of unequal values is one window, classified at its start.
 /// Results are ordered by path and then start time.
+/// A selected declaration whose values were skipped by the reader returns
+/// [`DiffError::SkippedSignal`].
 pub fn diff_vcd(
     reference: &Trace,
     candidate: &Trace,
@@ -118,6 +120,12 @@ pub fn diff_vcd(
     let mut mismatches = Vec::new();
     let mut total_mismatches = 0;
     for (signal, pair) in pairs {
+        if let Some(reason) = pair.iter().flatten().find_map(|decl| decl.skipped) {
+            return Err(DiffError::SkippedSignal {
+                path: signal,
+                reason,
+            });
+        }
         let mut count = 0;
         let mut record = |kind, window| {
             count += 1;

@@ -145,7 +145,9 @@ pub fn run<'a>(
 
 fn failure(reference: &Source, candidate: &Source, error: &DiffError) -> Diagnostic {
     let code = match error {
-        DiffError::MissingTimescale | DiffError::KindMismatch => Code::Unsupported,
+        DiffError::SkippedSignal { .. } | DiffError::MissingTimescale | DiffError::KindMismatch => {
+            Code::Unsupported
+        }
         DiffError::InvalidTolerance => Code::InvalidArguments,
         DiffError::InvalidWindow | DiffError::NoOverlap => Code::InvalidWindow,
         DiffError::UnknownSignal(_) => Code::UnknownSignal,

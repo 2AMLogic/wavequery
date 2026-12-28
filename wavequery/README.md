@@ -627,6 +627,9 @@ each. Two VCD files or two rawfiles can be compared; one of each is
   `--signals` that neither side has is `unknown_signal`. A name that two
   signals of one file share is `ambiguous_signal` when both files have it,
   never resolved to the first of them.
+- If either FST file skipped the values of a selected signal, for example a
+  variable-length string, `diff` reports `unsupported`. Use `--signals` to
+  compare signals whose values are available.
 
 **Only the shared range is compared**, and `range` states it. Data outside it
 does not affect the verdict, so a candidate that ends early can pass: compare
@@ -713,8 +716,11 @@ manifest, the checks and the report are those of the library's
   and per error, in trace path, plot and manifest order. A failure carries
   the counterexample: `at`, `expected`, `actual` and the `window` it was
   found in, with up to `max_events` samples around it. An error carries a
-  `reason` and a `message`. `pass` is `true` only when nothing failed, no
-  check went unevaluated and at least one trace was found.
+  `reason` and a `message`. A `diff` check on a signal whose values the
+  reader skipped records an `unsupported` error. `pass` is `true` only when
+  nothing failed, no check went unevaluated and at least one trace was found.
+  The report includes `"nine_value":true` when any target or diff reference
+  contains mapped `std_logic` values, even when all checks pass.
 
 `tests/fixtures/assert.json` checks the pulse of `tran_ascii.raw` and its RC
 output from 3 µs on:

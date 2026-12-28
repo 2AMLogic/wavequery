@@ -825,6 +825,10 @@ impl Manifest {
 pub struct Report {
     /// No record was produced and at least one trace was found.
     pub pass: bool,
+    /// A target or diff reference contains nine-value digits mapped to four
+    /// states. Omitted from JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nine_value: bool,
     /// The traces the targets resolved to, a rawfile counting one per plot.
     /// A trace that could not be read counts.
     pub total_traces: usize,
@@ -1172,6 +1176,12 @@ impl References {
     fn get(&self, path: &Path) -> Option<&Result<Loaded, (Problem, String)>> {
         self.0.get(path.as_os_str())
     }
+
+    fn has_nine_value_mapping(&self) -> bool {
+        self.0.values().any(|reference| {
+            matches!(reference, Ok(Loaded::Vcd(trace)) if trace.has_nine_value_mapping())
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1189,6 +1199,7 @@ enum Outcome {
 /// What a run counts before it is turned into a [`Report`].
 struct State {
     max_records: usize,
+    nine_value: bool,
     total_traces: usize,
     total_assertions: usize,
     passed: usize,
@@ -1254,6 +1265,7 @@ impl State {
     fn finish(self) -> Report {
         Report {
             pass: self.total_records == 0 && self.total_traces > 0,
+            nine_value: self.nine_value,
             total_traces: self.total_traces,
             total_assertions: self.total_assertions,
             passed: self.passed,
@@ -1299,6 +1311,7 @@ impl Found {
 fn run(manifest: &Manifest, base: &Path) -> Report {
     let mut state = State {
         max_records: manifest.max_records.max(1),
+        nine_value: false,
         total_traces: 0,
         total_assertions: 0,
         passed: 0,
@@ -1320,6 +1333,7 @@ fn run(manifest: &Manifest, base: &Path) -> Report {
         return state.finish();
     }
     let references = References::load(manifest, base);
+    state.nine_value = references.has_nine_value_mapping();
     let mut paths = Vec::new();
     let mut unswept = Vec::new();
     for target in &manifest.targets {
@@ -1387,6 +1401,7 @@ fn run(manifest: &Manifest, base: &Path) -> Report {
                 state.unreadable(&name, reason, message, manifest.assertions.len())
             }
             Ok(Loaded::Vcd(trace)) => {
+                state.nine_value = state.nine_value || trace.has_nine_value_mapping();
                 state.total_traces += 1;
                 for assertion in &manifest.assertions {
                     state.record(evaluate(
@@ -3031,6 +3046,7 @@ fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
     let (signal, reason) = match &err {
         DiffError::UnknownSignal(name) => (Some(name.clone()), Problem::UnknownSignal),
         DiffError::AmbiguousSignal(name) => (Some(name.clone()), Problem::AmbiguousSignal),
+        DiffError::SkippedSignal { path, .. } => (Some(path.clone()), Problem::Unsupported),
         DiffError::MissingTimescale => (None, Problem::Unsupported),
         DiffError::InvalidTolerance => (None, Problem::InvalidMeasurement),
         DiffError::InvalidSamples(_) => (None, Problem::InvalidWaveform),

@@ -467,6 +467,12 @@ impl Trace {
         &self.declarations
     }
 
+    /// Whether a nine-value `std_logic` digit was mapped to four states
+    /// when this trace was read.
+    pub fn has_nine_value_mapping(&self) -> bool {
+        self.declarations.iter().any(|decl| decl.nine_value)
+    }
+
     /// Resolve an exact declaration by its scope names, reference and select.
     /// Separate path components also support names containing literal dots.
     pub fn find(

@@ -446,6 +446,49 @@ fn clock_of(file: &str) -> &'static str {
 }
 
 #[test]
+fn assertion_reports_mark_nine_value_targets_and_references() {
+    let fst = fixture("vhdl/nine.fst");
+    let vcd = Scratch::write(
+        "mapped.vcd",
+        b"$timescale 1ns $end $scope module nine $end $var wire 1 ! s $end \
+          $upscope $end $enddefinitions $end\n#0\nx!\n#2\n0!\n#3\n1!\n#4\nz!\n\
+          #5\nx!\n#6\n0!\n#7\n1!\n#8\nx!\n#9\n",
+    );
+    let run = |target: &str, check: Json| {
+        let manifest = Scratch::write(
+            "assert.json",
+            json!({
+                "targets": [{"source": "files", "paths": [target]}],
+                "assertions": [check]
+            })
+            .to_string(),
+        );
+        let (status, report) = wq(&["assert", &manifest.arg()]);
+        assert_eq!(status, 0, "{report}");
+        assert_eq!(report["passed"], 1);
+        assert_eq!(report["records"], json!([]));
+        report
+    };
+    // At 7 ns the fixture drives weak high, which the reader maps to one.
+    let report = run(
+        &fst,
+        json!({"id": "weak_high", "kind": "equals", "signal": "nine.s",
+               "expected": "1", "times": [7_000_000]}),
+    );
+    assert_eq!(report["nine_value"], true);
+
+    let vcd = vcd.arg();
+    let compare = |reference: &str| {
+        run(
+            &vcd,
+            json!({"id": "compare", "kind": "diff", "reference": reference, "signals": ["nine.s"]}),
+        )
+    };
+    assert_eq!(compare(&fst)["nine_value"], true);
+    assert!(compare(&vcd).get("nine_value").is_none());
+}
+
+#[test]
 fn an_enum_table_is_emitted_once_and_bounded_by_the_limit() {
     // Two tables of three labels, referred to by five variables.
     const WIRE: u8 = 16;
@@ -501,6 +544,33 @@ fn an_enum_table_is_emitted_once_and_bounded_by_the_limit() {
 }
 
 #[test]
+fn enum_table_counts_are_bounded_and_require_exactly_that_many_pairs() {
+    use wavequery::fst::ErrorKind;
+
+    let parse = |table: &str| {
+        let mut hier = Vec::new();
+        w::enum_table(&mut hier, table, 1);
+        let mut file = w::header(0, -9, "writer", "");
+        file.extend(w::geometry(&[]));
+        file.extend(w::hierarchy(&hier));
+        parse_fst(&w::finish(file))
+    };
+
+    let over_limit = format!("big 65537{}", " label".repeat(131_074));
+    assert!(matches!(
+        parse(&over_limit).unwrap_err().kind,
+        ErrorKind::Limit(_)
+    ));
+    for table in ["missing 2 a b 00", "extra 1 a 0 trailing", "zero 0 extra"] {
+        assert!(
+            matches!(parse(table).unwrap_err().kind, ErrorKind::Corrupt(_)),
+            "{table}"
+        );
+    }
+    assert!(parse("empty 0").unwrap().enums[0].labels.is_empty());
+}
+
+#[test]
 fn a_vcd_real_of_width_zero_is_not_listed_as_skipped() {
     let vcd = Scratch::write(
         "real0.vcd",
@@ -512,8 +582,7 @@ fn a_vcd_real_of_width_zero_is_not_listed_as_skipped() {
     assert!(declaration.get("skipped").is_none(), "{declaration}");
 }
 
-#[test]
-fn a_variable_length_string_is_listed_and_its_changes_skipped() {
+fn string_trace(hierarchy_length: u32, initial_text: &[u8]) -> Vec<u8> {
     // An FST laid out by hand: a string beside a clock and a bus. The
     // frame holds no bytes for the string, and each of its changes is a
     // length and that many bytes.
@@ -524,12 +593,15 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
     let mut hier = Vec::new();
     w::scope(&mut hier, 0, "top");
     w::var(&mut hier, WIRE, "clk", 1, 0);
-    w::var(&mut hier, STRING, "text", 0, 0);
+    w::var(&mut hier, STRING, "text", hierarchy_length, 0);
     w::var(&mut hier, REG, "data [7:0]", 8, 0);
     w::upscope(&mut hier);
     let records: Vec<(usize, Vec<u8>)> = vec![
         (0, [w::one_bit(0, b'1'), w::one_bit(1, b'0')].concat()),
-        (1, [w::string(0, b"hello"), w::string(1, b"wq")].concat()),
+        (
+            1,
+            [w::string(0, initial_text), w::string(1, b"wq")].concat(),
+        ),
         (
             2,
             [w::vector(0, b"00000001"), w::vector(1, b"00000010")].concat(),
@@ -541,8 +613,12 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
     file.extend(&data);
     file.extend(w::geometry(&widths));
     file.extend(w::hierarchy(&hier));
-    let file = w::finish(file);
+    w::finish(file)
+}
 
+#[test]
+fn a_variable_length_string_is_listed_and_its_changes_skipped() {
+    let file = string_trace(0, b"hello");
     let trace = parse_fst(&file).unwrap();
     assert_eq!(trace.end_time, 10);
     let text = trace.find(&["top"], "text", None).unwrap();
@@ -646,21 +722,58 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
 
     // A string whose hierarchy length is not a string's is declared one
     // way in the hierarchy and another in the geometry.
-    let mut other = hier.clone();
-    let entry = other
-        .windows(6)
-        .position(|bytes| bytes == [STRING, 0, b't', b'e', b'x', b't'])
-        .unwrap();
-    other[entry + 7] = 3;
-    let mut corrupt = w::header(10, -9, "writer", "");
-    corrupt.extend(data);
-    corrupt.extend(w::geometry(&widths));
-    corrupt.extend(w::hierarchy(&other));
-    let error = parse_fst(&w::finish(corrupt)).expect_err("a corrupt file");
+    let error = parse_fst(&string_trace(3, b"hello")).expect_err("a corrupt file");
     assert!(
         matches!(error.kind, wavequery::fst::ErrorKind::Corrupt(ref text) if text.contains("`text` is declared one way")),
         "{error}"
     );
+}
+
+#[test]
+fn a_skipped_string_cannot_pass_a_diff() {
+    let reference = Scratch::write("reference.fst", string_trace(0, b"hello"));
+    let candidate = Scratch::write("candidate.fst", string_trace(0, b"other"));
+    let reference_path = reference.arg();
+    let candidate_path = candidate.arg();
+    let command = ["diff", &reference_path, &candidate_path];
+    for flags in [&[][..], &["--signals", "top.text"][..]] {
+        let (status, report) = wq(&[&command[..], flags].concat());
+        assert_eq!(status, 1, "{report}");
+        assert_eq!(report["error"]["code"], "unsupported");
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains("top.text"), "{message}");
+        assert!(message.contains("variable_length_string"), "{message}");
+    }
+    let (status, report) = wq(&[&command[..], &["--signals", "top.clk"]].concat());
+    assert_eq!(status, 0, "{report}");
+    assert_eq!(report["signal_count"], 1);
+    assert_eq!(report["pass"], true);
+
+    let manifest = Scratch::write(
+        "assert.json",
+        json!({
+            "targets": [{"source": "files", "paths": [candidate_path]}],
+            "assertions": [
+                {"id": "all", "kind": "diff", "reference": reference_path},
+                {"id": "text", "kind": "diff", "reference": reference_path, "signals": ["top.text"]},
+                {"id": "clock", "kind": "diff", "reference": reference_path, "signals": ["top.clk"]}
+            ]
+        })
+        .to_string(),
+    );
+    let (status, report) = wq(&["assert", &manifest.arg()]);
+    assert_eq!(status, 1, "{report}");
+    assert_eq!(report["passed"], 1);
+    assert_eq!(report["failed"], 0);
+    assert_eq!(report["errored"], 2);
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    for (record, id) in records.iter().zip(["all", "text"]) {
+        assert_eq!(record["assertion"], id);
+        assert_eq!(record["status"], "errored");
+        assert_eq!(record["reason"], "unsupported");
+        assert_eq!(record["signal"], "top.text");
+    }
 }
 
 #[test]
@@ -780,6 +893,11 @@ fn every_scope_and_variable_kind_is_read_under_its_own_name() {
         matches!(error.kind, wavequery::fst::ErrorKind::Corrupt(ref text) if text.contains("`v18` is declared one way")),
         "{error}"
     );
+    for excess in [1, 2] {
+        other[entry + 6] = 3 * 8 + 2 + excess;
+        let error = parse_fst(&build(&other, &widths)).expect_err("invalid port length");
+        assert!(matches!(error.kind, wavequery::fst::ErrorKind::Corrupt(_)));
+    }
 }
 
 #[test]

@@ -526,11 +526,15 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                 let length = cursor.uvar32()?;
                 // A port's length is delimited: three characters per bit and two.
                 let expected = if kind == VarKind::Port {
-                    length.checked_sub(2).map(|rest| rest / 3).ok_or_else(|| {
-                        cursor.error(ErrorKind::Corrupt(format!(
-                            "`{name}` is a port of length {length}, which delimits no bits"
-                        )))
-                    })?
+                    length
+                        .checked_sub(2)
+                        .filter(|rest| rest.is_multiple_of(3))
+                        .map(|rest| rest / 3)
+                        .ok_or_else(|| {
+                            cursor.error(ErrorKind::Corrupt(format!(
+                                "`{name}` is a port with invalid encoded length {length}"
+                            )))
+                        })?
                 } else {
                     length
                 };
@@ -730,11 +734,11 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
             "an enumeration table attribute {what}"
         )))
     };
-    let parts: Vec<&str> = text.split(' ').collect();
-    if parts.len() < 2 {
-        return Err(corrupt("names no label count"));
-    }
-    let count: usize = parts[1]
+    let mut parts = text.split(' ');
+    let name = parts.next().unwrap_or_default();
+    let count: usize = parts
+        .next()
+        .ok_or_else(|| corrupt("names no label count"))?
         .parse()
         .map_err(|_| corrupt("has a label count that is not a number"))?;
     if count > MAX_ENUM_LABELS {
@@ -742,20 +746,24 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
             "an enumeration table declares {count} labels, over the {MAX_ENUM_LABELS} a table may hold"
         ))));
     }
-    let names = count * 2;
-    if parts.len() - 2 != names {
-        return Err(corrupt("does not carry the labels its count declares"));
-    }
-    let labels = parts[2..2 + count]
-        .iter()
-        .zip(&parts[2 + count..])
+    // Start a second iterator at the values so we can pair them with the
+    // labels without collecting the attribute's fields first.
+    let mut values = parts.clone().skip(count);
+    let labels: Vec<_> = parts
+        .take(count)
+        .zip(values.by_ref())
         .map(|(label, value)| EnumLabel {
-            value: (*value).to_owned(),
-            label: (*label).to_owned(),
+            value: value.to_owned(),
+            label: label.to_owned(),
         })
         .collect();
+    if labels.len() != count || values.next().is_some() {
+        return Err(corrupt(
+            "does not carry exactly the labels and values its count declares",
+        ));
+    }
     Ok(EnumTable {
-        name: parts[0].to_owned(),
+        name: name.to_owned(),
         labels,
     })
 }
