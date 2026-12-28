@@ -2699,6 +2699,7 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 query.signed,
             )
             .map_err(|error| sample_failure(&selection.name, &source.file, error))?;
+            let (mut time, mut value) = (time, value);
             let Some(&first_edge) = time.first() else {
                 let edge = match query.edge {
                     Edge::Rising => "rising",
@@ -2717,14 +2718,45 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 let last_edge = time[count - 1];
                 last_edge + (last_edge - first_edge) / (count.max(2) - 1) as f64
             };
-            let (start, end) = match (query.start, query.end) {
-                (Some(bound), Some(other)) => {
-                    (bound.tick("start")? as f64, other.tick("end")? as f64)
-                }
-                (Some(bound), None) => (bound.tick("start")? as f64, past()),
-                (None, Some(bound)) => (first_edge, bound.tick("end")? as f64),
-                (None, None) => (first_edge, past()),
+            let given = |bound: Option<&Bound>, flag| {
+                bound
+                    .map(|bound| {
+                        let tick = bound.tick(flag)?;
+                        let at = tick as f64;
+                        if at as u128 != u128::from(tick) {
+                            return Err(Code::CoordinatePrecision.with(format!(
+                                "`--{flag}` tick {tick} cannot be represented exactly for `spectrum`"
+                            )));
+                        }
+                        Ok(at)
+                    })
+                    .transpose()
             };
+            let start = given(query.start, "start")?.unwrap_or(first_edge);
+            let end = match given(query.end, "end")? {
+                Some(end) => end,
+                None => past(),
+            };
+            // The edges either side of the window are not counted in it, but
+            // the grid interpolates towards them.
+            let [before, after] = sample::neighbouring_samples(
+                &vcd.trace,
+                clock.signal,
+                selection.signal,
+                query.edge,
+                query.reading,
+                first,
+                last,
+                query.signed,
+            );
+            if let Some((tick, number)) = before {
+                time.insert(0, tick);
+                value.insert(0, number);
+            }
+            if let Some((tick, number)) = after {
+                time.push(tick);
+                value.push(number);
+            }
             let waveform = Waveform::new(&time, &value)
                 .map_err(|error| analog_failure(&selection.name, &source.file, error))?;
             let found = waveform.spectrum(start, end, &spec).map_err(|error| {
@@ -2754,8 +2786,10 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
         None => {
             let (name, wave) = waveform(source, "spectrum", query.signal)?;
             let (time, value) = wave.parts();
-            let start = query.start.map(|bound| bound.real);
-            let end = query.end.map(|bound| bound.real);
+            // VCD bounds keep their decimal precision, as for `crossings`.
+            let (lower, upper) = analog_bounds(source, query.start, query.end)?;
+            let start = lower.as_ref().map(|bound| bound.real);
+            let end = upper.as_ref().map(|bound| bound.real);
             if let (Some(start), Some(end)) = (start, end) {
                 window(start, end)?;
             }
@@ -2768,6 +2802,9 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
             let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
             let waveform = Waveform::new(time, value)
                 .map_err(|error| analog_failure(&name, &source.file, error))?;
+            for bound in [&lower, &upper].into_iter().flatten() {
+                bound.check_measurement(&waveform)?;
+            }
             let found = waveform
                 .spectrum(start, end, &spec)
                 .map_err(|error| spectrum_failure(&name, &source.file, hz_per_unit, error))?;
@@ -2778,8 +2815,8 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
             (
                 SliceSignal { index, name },
                 None,
-                reported_bound(vcd, start, None),
-                reported_bound(vcd, end, None),
+                reported_bound(vcd, start, lower.as_ref()),
+                reported_bound(vcd, end, upper.as_ref()),
                 found,
             )
         }
@@ -2813,7 +2850,11 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
         fundamental_hz: hz(found.fundamental),
         origin: found.origin,
         cycles: Number(found.cycles),
-        warning: found.fractional_cycles.then_some("fractional_cycles"),
+        warning: if found.unresolved_fundamental {
+            Some("unresolved_fundamental")
+        } else {
+            found.fractional_cycles.then_some("fractional_cycles")
+        },
         dc: Number(found.dc),
         harmonics,
         truncated: found.harmonics_truncated,
@@ -2844,9 +2885,9 @@ fn sample_failure(signal: &str, file: &str, error: sample::SampleError) -> Diagn
     let at = format!("`{signal}` of `{file}`: {error}");
     match error {
         sample::SampleError::InexactTick(_) => Code::CoordinatePrecision.with(at),
-        sample::SampleError::Unknown(_) | sample::SampleError::TooManySamples => {
-            Code::InvalidWaveform.with(at)
-        }
+        sample::SampleError::Unknown(_)
+        | sample::SampleError::InexactWord(_)
+        | sample::SampleError::TooManySamples => Code::InvalidWaveform.with(at),
     }
 }
 
@@ -2868,6 +2909,15 @@ fn spectrum_failure(
             fundamental * hz_per_unit,
             nyquist * hz_per_unit
         ),
+        Error::FundamentalTooHigh {
+            fundamental,
+            highest,
+            taper,
+        } => format!(
+            "fundamental {} is too close to the Nyquist frequency; the {taper} taper measures up to {}",
+            fundamental * hz_per_unit,
+            highest * hz_per_unit
+        ),
         Error::FundamentalTooLow {
             fundamental,
             lowest,
@@ -2887,6 +2937,7 @@ fn spectrum_failure(
         | spectrum::Error::ConstantInput
         | spectrum::Error::InvalidFundamental(_)
         | spectrum::Error::AboveNyquist { .. }
+        | spectrum::Error::FundamentalTooHigh { .. }
         | spectrum::Error::FundamentalTooLow { .. } => Code::InvalidMeasurement.with(at),
     }
 }

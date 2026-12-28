@@ -21,7 +21,9 @@
 //! alias and counts as noise. Under the rectangular taper a
 //! tone is its one bin; under the Hann taper, whose kernel is three bins
 //! wide, it is the bin and its two neighbours, and DC is bins 0 and 1. Every
-//! other bin is noise, which includes tones that are no harmonic. A tone's
+//! other bin is noise, which includes tones that are no harmonic. Under the
+//! Hann taper the two highest bins cannot be measured: the kernel of a tone
+//! in them overlaps that of its negative frequency. A tone's
 //! amplitude is the square root of twice the power in its bins, which is the
 //! peak amplitude of a sinusoid, and its phase is that of the cosine at
 //! `start`, in radians.
@@ -56,6 +58,9 @@ const WHOLE_CYCLE: f64 = 1e-6;
 /// A detected tone estimated to lie within this of a bin is on it: noise and
 /// quantization move the estimate of a coherent tone by less.
 const DETECTED_WHOLE_CYCLE: f64 = 0.01;
+/// The share of the power in the detected bin and its neighbours that one
+/// sinusoid may leave unexplained and still be taken for what they hold.
+const FIT_RESIDUAL: f64 = 1e-4;
 /// The SINAD of an ideal quantizer, in decibels: `1.76 + 6.02 N` for `N` bits.
 const IDEAL_SINAD_OFFSET_DB: f64 = 1.76;
 const IDEAL_SINAD_PER_BIT_DB: f64 = 6.02;
@@ -69,7 +74,8 @@ pub enum Taper {
     /// when it does not.
     Rectangular,
     /// `0.5 (1 − cos 2πn/N)`. Its kernel is three bins wide, so the
-    /// fundamental must lie at bin 3 or above, and it leaks less when the
+    /// fundamental must lie at bin 3 or above and two bins below the last
+    /// one, and it leaks less when the
     /// window spans a fractional number of periods.
     Hann,
 }
@@ -157,6 +163,10 @@ pub struct Spectrum {
     pub cycles: f64,
     /// The cycles are not a whole number, so the tones do not lie on bins.
     pub fractional_cycles: bool,
+    /// The bins beside the detected tone hold more than one sinusoid would
+    /// leave there, so how far it lies from its bin is not known: it is
+    /// taken as on it.
+    pub unresolved_fundamental: bool,
     /// The mean of the record.
     pub dc: f64,
     /// Harmonic 1 up, as many as the limit allows.
@@ -200,9 +210,16 @@ pub enum Error {
     ConstantInput,
     /// The fundamental is not finite or not positive. Holds it.
     InvalidFundamental(f64),
-    /// The fundamental is at or beyond the Nyquist frequency, or rounds to a
-    /// bin the taper cannot measure below it. Holds both.
+    /// The fundamental is at or beyond the Nyquist frequency. Holds both.
     AboveNyquist { fundamental: f64, nyquist: f64 },
+    /// The fundamental is below Nyquist but in a bin the taper cannot tell
+    /// from its negative frequency. Holds it, the highest frequency the taper
+    /// measures and the taper.
+    FundamentalTooHigh {
+        fundamental: f64,
+        highest: f64,
+        taper: Taper,
+    },
     /// The fundamental is below what the taper can tell from DC. Holds it,
     /// the lowest frequency the taper measures and the taper.
     FundamentalTooLow {
@@ -238,6 +255,14 @@ impl fmt::Display for Error {
                 f,
                 "fundamental {fundamental} is at or above the Nyquist frequency {nyquist}"
             ),
+            Self::FundamentalTooHigh {
+                fundamental,
+                highest,
+                taper,
+            } => write!(
+                f,
+                "fundamental {fundamental} is too close to the Nyquist frequency; the {taper} taper measures up to {highest}"
+            ),
             Self::FundamentalTooLow {
                 fundamental,
                 lowest,
@@ -267,6 +292,9 @@ pub fn analyze(
     end: f64,
     spec: &Spec,
 ) -> Result<Spectrum, Error> {
+    if !start.is_finite() || !end.is_finite() {
+        return Err(Error::Window { start, end });
+    }
     let (time, value) = waveform.parts();
     let (Some(&first_sample), Some(&last_sample)) = (time.first(), time.last()) else {
         return Err(Error::Window { start, end });
@@ -295,7 +323,7 @@ pub fn analyze(
     // must still be on or before the last sample.
     // Far from the origin, rounding alone exceeds a fraction of an interval.
     let roundoff = ON_SAMPLE * interval + 4.0 * f64::EPSILON * last_sample.abs();
-    if start + (points - 1) as f64 * interval > last_sample + roundoff {
+    if (points - 1) as f64 * interval > (last_sample - start) + roundoff {
         return Err(Error::Window { start, end });
     }
     let (record, resample) = resample(time, value, start, interval, first, last);
@@ -335,7 +363,7 @@ pub fn analyze(
         Taper::Rectangular => (1, 0, 1),
         Taper::Hann => (2, 1, 3),
     };
-    let highest_bin = half - width;
+    let highest_bin = half - 2 * width;
     let zone = |bin: usize| (bin - width..=bin + width).map(|k| power[k]).sum::<f64>();
     let nyquist = 1.0 / (2.0 * interval);
 
@@ -350,6 +378,12 @@ pub fn analyze(
         fundamental,
         nyquist,
     };
+    let too_high = |fundamental| Error::FundamentalTooHigh {
+        fundamental,
+        highest: highest_bin as f64 / duration,
+        taper: spec.taper,
+    };
+    let mut unresolved_fundamental = false;
     let (origin, fundamental, cycles) = match spec.fundamental {
         Some(given) => {
             if !given.is_finite() || given <= 0.0 {
@@ -367,8 +401,18 @@ pub fn analyze(
             if 2 * peak == points {
                 return Err(above(peak as f64 / duration));
             }
+            if peak > highest_bin {
+                return Err(too_high(peak as f64 / duration));
+            }
             let bin = greatest(lowest_bin..=highest_bin, zone);
-            let cycles = bin as f64 + detected_offset(&transform, bin, spec.taper);
+            let fit = Fit::new(&transform, bin, spec.taper);
+            let cycles = match fit.cycles() {
+                Some(cycles) => cycles,
+                None => {
+                    unresolved_fundamental = true;
+                    bin as f64
+                }
+            };
             (Origin::Detected, cycles / duration, cycles)
         }
     };
@@ -381,7 +425,7 @@ pub fn analyze(
     }
     let fundamental_bin = cycles.round() as usize;
     if fundamental_bin > highest_bin {
-        return Err(above(fundamental));
+        return Err(too_high(fundamental));
     }
     let fractional_cycles = (cycles - cycles.round()).abs() > WHOLE_CYCLE;
 
@@ -477,6 +521,7 @@ pub fn analyze(
         origin,
         cycles,
         fractional_cycles,
+        unresolved_fundamental,
         dc,
         harmonics_truncated: harmonic_count > harmonics.len(),
         harmonics,
@@ -494,32 +539,97 @@ pub fn analyze(
     })
 }
 
-/// How far the detected tone lies from `bin`, in bins, from the transform
-/// there and beside it; 0 within [`DETECTED_WHOLE_CYCLE`]. A coherent tone
-/// leaves its neighbours empty under the rectangular taper and half its size
-/// under the hann taper. At bin 1 a neighbour is the second harmonic, which
-/// cannot be told from a fraction of a period, so the tone is taken as whole.
-fn detected_offset(transform: &[Complex<f64>], bin: usize, taper: Taper) -> f64 {
-    if bin < 2 || bin + 1 >= transform.len() {
-        return 0.0;
-    }
-    let (below, at, above) = (transform[bin - 1], transform[bin], transform[bin + 1]);
-    let offset = match taper {
-        Taper::Rectangular => ((below - above) / (at * 2.0 - below - above)).re,
-        Taper::Hann => {
-            let (side, neighbour) = if above.norm() >= below.norm() {
-                (1.0, above)
-            } else {
-                (-1.0, below)
-            };
-            let ratio = neighbour.norm() / at.norm();
-            side * (2.0 * ratio - 1.0) / (ratio + 1.0)
+/// One sinusoid fitted to the transform at the detected bin and the bins
+/// beside it, with its negative frequency and the removal of the mean.
+struct Fit<'a> {
+    transform: &'a [Complex<f64>],
+    points: usize,
+    bin: usize,
+    taper: Taper,
+}
+
+impl<'a> Fit<'a> {
+    /// `transform` holds every bin of the record.
+    fn new(transform: &'a [Complex<f64>], bin: usize, taper: Taper) -> Self {
+        Self {
+            transform,
+            points: transform.len(),
+            bin,
+            taper,
         }
-    };
-    if offset.is_finite() && offset.abs() > DETECTED_WHOLE_CYCLE {
-        offset.clamp(-0.5, 0.5)
-    } else {
-        0.0
+    }
+
+    /// The cycles of the tone: the bin itself when a tone on it explains the
+    /// bins or the estimate is within [`DETECTED_WHOLE_CYCLE`] of it, and
+    /// `None` when no one sinusoid near it explains them.
+    fn cycles(&self) -> Option<f64> {
+        let whole = self.bin as f64;
+        if self.residual(whole) <= FIT_RESIDUAL {
+            return Some(whole);
+        }
+        // Search half a bin either side, ten times finer at each pass.
+        let (mut best, mut step) = (whole, 0.05);
+        for _ in 0..7 {
+            let centre = best;
+            for k in -10..=10 {
+                let at = centre + f64::from(k) * step;
+                if self.residual(at) < self.residual(best) {
+                    best = at;
+                }
+            }
+            step /= 10.0;
+        }
+        if self.residual(best) > FIT_RESIDUAL {
+            None
+        } else if (best - whole).abs() <= DETECTED_WHOLE_CYCLE {
+            Some(whole)
+        } else {
+            Some(best)
+        }
+    }
+
+    /// The share of the power of the fitted bins that a sinusoid of `cycles`,
+    /// of the amplitude and phase that suit them best, leaves unexplained.
+    fn residual(&self, cycles: f64) -> f64 {
+        let n = self.points as f64;
+        // The sum of `e^(2πixm/N)` over the record.
+        let sum = |x: f64| {
+            let half_step = std::f64::consts::PI * x / n;
+            if half_step.sin().abs() < 1e-12 {
+                Complex::new(n, 0.0)
+            } else {
+                Complex::from_polar(1.0, half_step * (n - 1.0))
+                    * ((half_step * n).sin() / half_step.sin())
+            }
+        };
+        // The same sum under the taper.
+        let tapered = |x: f64| match self.taper {
+            Taper::Rectangular => sum(x),
+            Taper::Hann => sum(x) * 0.5 - (sum(x - 1.0) + sum(x + 1.0)) * 0.25,
+        };
+        // What `e^(±2πi cycles m/N)`, its mean removed, puts in bin `k`.
+        let kernel = |cycles: f64, k: f64| tapered(cycles - k) - tapered(-k) * (sum(cycles) / n);
+        let (mut uu, mut uv, mut vv, mut ux, mut vx, mut xx) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let first = self.bin - 1;
+        let fitted = &self.transform[first..=(self.bin + 1).min(self.points / 2)];
+        for (k, &x) in (first..).zip(fitted) {
+            let (up, down) = (kernel(cycles, k as f64), kernel(-cycles, k as f64));
+            // The real and imaginary parts of the complex amplitude.
+            let (u, v) = (up + down, (up - down) * Complex::new(0.0, 1.0));
+            let dot = |a: Complex<f64>, b: Complex<f64>| a.re * b.re + a.im * b.im;
+            uu += dot(u, u);
+            uv += dot(u, v);
+            vv += dot(v, v);
+            ux += dot(u, x);
+            vx += dot(v, x);
+            xx += dot(x, x);
+        }
+        let determinant = uu * vv - uv * uv;
+        if determinant <= 1e-12 * uu * vv {
+            return f64::INFINITY;
+        }
+        let explained = (vv * ux * ux - 2.0 * uv * ux * vx + uu * vx * vx) / determinant;
+        (xx - explained) / xx
     }
 }
 
@@ -552,16 +662,19 @@ fn resample(
     // The first sample at or after the grid point, which never decreases.
     let mut next = first;
     for k in 0..last - first {
-        let at = start + k as f64 * interval;
-        while next < last && time[next] < at {
+        // Times are taken from the window start, so that the grid keeps its
+        // offsets however far the window lies from the origin.
+        let at = k as f64 * interval;
+        let since = |index: usize| time[index] - start;
+        while next < last && since(next) < at {
             next += 1;
         }
         // Past the final sample only by roundoff, as `analyze` checked.
         let on_sample = if next == time.len() {
             value.last().copied()
-        } else if time[next] - at <= tolerance {
+        } else if since(next) - at <= tolerance {
             Some(value[next])
-        } else if next > 0 && at - time[next - 1] <= tolerance {
+        } else if next > 0 && at - since(next - 1) <= tolerance {
             Some(value[next - 1])
         } else {
             None
@@ -572,8 +685,8 @@ fn resample(
                 let (before, after) = (next - 1, next);
                 record.push(linear_at(
                     at,
-                    time[before],
-                    time[after],
+                    since(before),
+                    since(after),
                     value[before],
                     value[after],
                 ));
@@ -590,7 +703,7 @@ fn resample(
                     0.0
                 };
                 estimated_error = estimated_error
-                    .max(0.5 * (at - time[before]) * (time[after] - at) * curvature.abs());
+                    .max(0.5 * (at - since(before)) * (since(after) - at) * curvature.abs());
             }
         }
     }
@@ -1061,6 +1174,82 @@ mod tests {
         let found = second(signal, &spec(Taper::Rectangular, None)).unwrap();
         assert_close(found.harmonics[1].amplitude, 0.25, 1e-12, "amplitude");
         assert_close(found.spur.unwrap().amplitude, 0.25, 1e-12, "spur");
+    }
+
+    #[test]
+    fn another_tone_beside_the_fundamental_is_not_taken_for_an_offset() {
+        let signal = |t: f64| {
+            (TAU * 8.0 * t).cos()
+                + 0.3 * (TAU * 9.0 * t).cos()
+                + 0.25 * (TAU * 40.0 * t + 0.2).cos()
+        };
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            let found = second(signal, &spec(taper, None)).unwrap();
+            assert!(found.unresolved_fundamental, "{taper}");
+            assert_eq!(found.cycles, 8.0);
+            assert_eq!(found.harmonics[4].bin, 40);
+        }
+        let found = second(signal, &spec(Taper::Rectangular, None)).unwrap();
+        assert_close(found.thd_db, db(0.25 * 0.25), 1e-9, "thd");
+        // A fraction of a period at bin 1 is found, its neighbour being no
+        // harmonic.
+        let found = second(|t| (TAU * 1.4 * t).cos(), &spec(Taper::Rectangular, None)).unwrap();
+        assert!(found.fractional_cycles && !found.unresolved_fundamental);
+        assert_close(found.cycles, 1.4, 1e-6, "cycles");
+    }
+
+    #[test]
+    fn the_hann_taper_refuses_the_bins_that_overlap_their_negative_frequency() {
+        for phase in [0.0, 0.7, std::f64::consts::FRAC_PI_2] {
+            let at = |cycles: f64, fundamental| {
+                second(
+                    |t| (TAU * cycles * t + phase).cos(),
+                    &spec(Taper::Hann, fundamental),
+                )
+            };
+            for fundamental in [None, Some(63.0 / 128.0)] {
+                assert_eq!(
+                    at(63.0, fundamental).unwrap_err(),
+                    Error::FundamentalTooHigh {
+                        fundamental: 63.0 / 128.0,
+                        highest: 62.0 / 128.0,
+                        taper: Taper::Hann
+                    }
+                );
+            }
+            for fundamental in [None, Some(62.0 / 128.0)] {
+                let found = at(62.0, fundamental).unwrap();
+                assert!(!found.fractional_cycles, "{phase}");
+                assert_close(found.harmonics[0].amplitude, 1.0, 1e-12, "amplitude");
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_window_bounds_are_refused() {
+        for (start, end) in [(0.0, f64::NAN), (f64::NAN, 30.0), (0.0, f64::INFINITY)] {
+            assert!(matches!(
+                window_of(40, tones, start, end, &spec(Taper::Rectangular, None)),
+                Err(Error::Window { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_window_far_from_the_origin_keeps_its_grid_offsets() {
+        let origin = 2.0_f64.powi(52);
+        let time: Vec<f64> = (0..40).map(|t| origin + f64::from(t)).collect();
+        let value: Vec<f64> = (0..40).map(|t| (TAU * f64::from(t) / 8.0).cos()).collect();
+        let found = Waveform::new(&time, &value)
+            .unwrap()
+            .spectrum(origin, origin + 33.0, &spec(Taper::Rectangular, None))
+            .unwrap();
+        let near: Vec<f64> = (0..40).map(f64::from).collect();
+        let expected = Waveform::new(&near, &value)
+            .unwrap()
+            .spectrum(0.0, 33.0, &spec(Taper::Rectangular, None))
+            .unwrap();
+        assert_eq!(found, expected);
     }
 
     #[test]

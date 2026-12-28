@@ -1232,3 +1232,48 @@ fn a_capture_ending_on_an_edge_samples_it_unless_an_end_excludes_it() {
     let message = err(&excluded, 1, "invalid_measurement");
     assert!(message.contains("holds 15 samples"), "{message}");
 }
+
+#[test]
+fn a_window_interpolates_towards_the_edges_outside_it() {
+    // Rising edges at ticks 1, 3, ..., 127, each reading the word before it.
+    let mut vcd = String::from(
+        "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 8 \" code $end $enddefinitions $end\n",
+    );
+    for k in 0..64u32 {
+        vcd.push_str(&format!(
+            "#{} 0! b{:b} \"\n#{} 1!\n",
+            2 * k,
+            [1, 2, 3, 2][k as usize % 4],
+            2 * k + 1
+        ));
+    }
+    let file = Scratch::write("interior.vcd", vcd.into_bytes());
+    let path = file.arg();
+    for (start, end) in [("7", "71"), ("8", "72"), ("9", "73")] {
+        let (_, doc) = ok(&[
+            "spectrum", &path, "--clock", "clk", "--signal", "code", "--start", start, "--end", end,
+        ]);
+        assert_eq!(doc["points"], 32, "[{start}, {end})");
+    }
+}
+
+#[test]
+fn a_vcd_bound_that_a_float_cannot_hold_is_refused() {
+    let origin = 1u64 << 52;
+    let mut vcd = String::from("$timescale 1 ns $end $var real 64 ! v $end $enddefinitions $end\n");
+    for k in 0..=130u64 {
+        let value = (TAU * k as f64 / 8.0).cos();
+        vcd.push_str(&format!("#{} r{value} !\n", origin + k));
+    }
+    let file = Scratch::write("far.vcd", vcd.into_bytes());
+    let path = file.arg();
+    let start = format!("{origin}.5");
+    let end = (origin + 128).to_string();
+    err(
+        &[
+            "spectrum", &path, "--signal", "v", "--start", &start, "--end", &end,
+        ],
+        1,
+        "coordinate_precision",
+    );
+}

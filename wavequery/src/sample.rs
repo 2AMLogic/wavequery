@@ -146,6 +146,9 @@ pub enum SampleError {
     Unknown(u64),
     /// A tick from 2^53 up, which has no exact floating-point time.
     InexactTick(u64),
+    /// The word at this tick has more digits than a floating-point number
+    /// keeps, so converting it would change the samples.
+    InexactWord(u64),
     /// More than [`MAX_REAL_SAMPLES`] edges lie in the window.
     TooManySamples,
 }
@@ -157,6 +160,10 @@ impl fmt::Display for SampleError {
             Self::InexactTick(at) => {
                 write!(f, "tick {at} cannot be represented exactly as a time")
             }
+            Self::InexactWord(at) => write!(
+                f,
+                "the word at tick {at} cannot be represented exactly as a number"
+            ),
             Self::TooManySamples => write!(
                 f,
                 "the window holds more than {MAX_REAL_SAMPLES} clock edges"
@@ -170,38 +177,97 @@ impl std::error::Error for SampleError {}
 /// A sampled value as a number. A vector is its digits, most significant
 /// first: an unsigned one is the binary number they spell, a signed one the
 /// two's complement number, whatever the declared range. A one-bit value is
-/// `0` or `1`, and a real value is itself. `None` when a digit is `x` or `z`.
+/// `0` or `1` unsigned and `0` or `−1` signed, and a real value is itself.
+/// `None` when a digit is `x` or `z`, or no `f64` holds the number exactly.
 pub fn real_value(value: &Value, signed: bool) -> Option<f64> {
+    number(value, signed).ok()
+}
+
+/// Why [`real_value`] has no number for a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoNumber {
+    Unknown,
+    Inexact,
+}
+
+fn number(value: &Value, signed: bool) -> Result<f64, NoNumber> {
     match value {
-        Value::Real(real) => Some(*real),
-        Value::Scalar(logic) => Some(match logic {
-            Logic::Zero => 0.0,
-            Logic::One => 1.0,
-            Logic::X | Logic::Z => return None,
-        }),
+        Value::Real(real) => Ok(*real),
+        Value::Scalar(logic) => match logic {
+            Logic::Zero => Ok(0.0),
+            Logic::One => Ok(if signed { -1.0 } else { 1.0 }),
+            Logic::X | Logic::Z => Err(NoNumber::Unknown),
+        },
         Value::Vector(bits) => {
             let width = bits.width();
+            if (0..width).any(|index| !matches!(bits.bit(index), Some(Logic::Zero | Logic::One))) {
+                return Err(NoNumber::Unknown);
+            }
             let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
             // A negative word is −1 less the number its complemented digits
-            // spell: the sign is decoded first, so that no low bit is lost to
-            // rounding the unsigned number.
-            let (zero, one) = if negative { (1.0, 0.0) } else { (0.0, 1.0) };
-            let mut magnitude = 0.0;
+            // spell. The digits are gathered as an integer, so that none is
+            // lost before the number is known to fit.
+            let set = if negative { Logic::Zero } else { Logic::One };
+            let mut magnitude: u128 = 0;
             for index in (0..width).rev() {
-                magnitude = magnitude * 2.0
-                    + match bits.bit(index)? {
-                        Logic::Zero => zero,
-                        Logic::One => one,
-                        Logic::X | Logic::Z => return None,
-                    };
+                magnitude = magnitude.checked_mul(2).ok_or(NoNumber::Inexact)?
+                    + u128::from(bits.bit(index) == Some(set));
             }
-            Some(if negative {
-                -1.0 - magnitude
-            } else {
-                magnitude
-            })
+            let size = magnitude
+                .checked_add(u128::from(negative))
+                .ok_or(NoNumber::Inexact)?;
+            if size != 0
+                && 128 - size.leading_zeros() - size.trailing_zeros() > f64::MANTISSA_DIGITS
+            {
+                return Err(NoNumber::Inexact);
+            }
+            let size = size as f64;
+            Ok(if negative { -size } else { size })
         }
     }
+}
+
+/// The time and number of `signal` at the edge at tick `at`.
+fn real_sample(
+    trace: &Trace,
+    signal: SignalId,
+    at: u64,
+    reading: Reading,
+    signed: bool,
+) -> Result<(f64, f64), SampleError> {
+    let tick = at as f64;
+    if tick as u128 != u128::from(at) {
+        return Err(SampleError::InexactTick(at));
+    }
+    let value = value_at_edge(trace, signal, at, reading).ok_or(SampleError::Unknown(at))?;
+    match number(value, signed) {
+        Ok(found) => Ok((tick, found)),
+        Err(NoNumber::Unknown) => Err(SampleError::Unknown(at)),
+        Err(NoNumber::Inexact) => Err(SampleError::InexactWord(at)),
+    }
+}
+
+/// The samples that [`real_samples`] would give at the last edge before
+/// `start` and at the first edge from `end` on: what a resampler needs to
+/// interpolate up to the ends of a window. One is `None` when there is no such
+/// edge or it has no exact sample.
+#[allow(clippy::too_many_arguments)]
+pub fn neighbouring_samples(
+    trace: &Trace,
+    clock: SignalId,
+    signal: SignalId,
+    edge: Edge,
+    reading: Reading,
+    start: u64,
+    end: u64,
+    signed: bool,
+) -> [Option<(f64, f64)>; 2] {
+    let before = start
+        .checked_sub(1)
+        .and_then(|last| clock_edges(trace, clock, edge, 0, last).last());
+    let after = clock_edges(trace, clock, edge, end, trace.end_time).next();
+    [before, after]
+        .map(|at| at.and_then(|at| real_sample(trace, signal, at.time, reading, signed).ok()))
 }
 
 /// The values of `signal` at the edges of `clock` from `start` inclusive to
@@ -228,13 +294,7 @@ pub fn real_samples(
         if time.len() == MAX_REAL_SAMPLES {
             return Err(SampleError::TooManySamples);
         }
-        let tick = at.time as f64;
-        if tick as u128 != u128::from(at.time) {
-            return Err(SampleError::InexactTick(at.time));
-        }
-        let found = value_at_edge(trace, signal, at.time, reading)
-            .and_then(|value| real_value(value, signed))
-            .ok_or(SampleError::Unknown(at.time))?;
+        let (tick, found) = real_sample(trace, signal, at.time, reading, signed)?;
         time.push(tick);
         value.push(found);
     }
@@ -279,7 +339,15 @@ mod tests {
         assert_eq!(real_value(wide, true), Some(-2.0));
         assert_eq!(real_value(&word("b111111x"), false), None);
         assert_eq!(real_value(&word("bz111111"), true), None);
-        assert_eq!(real_value(&Value::Scalar(Logic::One), true), Some(1.0));
+        // One bit is its own sign.
+        assert_eq!(real_value(&Value::Scalar(Logic::One), true), Some(-1.0));
+        assert_eq!(real_value(&Value::Scalar(Logic::One), false), Some(1.0));
+        // A word with more than 53 significant digits has no exact number.
+        let long = format!("b1{}1", "0".repeat(59));
+        let long = format!("$var wire 64 ! w $end $enddefinitions $end {long} !");
+        let long = parse_vcd(long.as_bytes()).unwrap();
+        let long = &long.transitions(SignalId::from_index(0)).unwrap()[0].value;
+        assert_eq!(real_value(long, false), None);
         assert_eq!(real_value(&Value::Scalar(Logic::Z), false), None);
         assert_eq!(real_value(&Value::Real(-2.5), true), Some(-2.5));
     }

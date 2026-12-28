@@ -590,7 +590,9 @@ is 0 and `snr_db` is `"Infinity"`.
   `--clock`, it names a logic word read at each edge of the one-bit clock as
   `sample` reads it: at the edges `--edge` selects (`rising`, the default),
   under `--reading` (`before`, the default), as an unsigned number unless
-  `--signed` reads it as a two's complement one, whatever the declared range.
+  `--signed` reads it as a two's complement one, whatever the declared range
+  (a signed one-bit high is −1). A word with more than 53 significant digits
+  has no exact floating-point value and is `invalid_waveform` too.
   `--edge`, `--reading` and `--signed` go with `--clock`. A word with an `x`
   or `z` digit at a selected edge, or no value yet, is refused:
   `invalid_waveform` names the tick; there is no gap-filling. The file needs
@@ -600,7 +602,9 @@ is 0 and `snr_db` is `"Infinity"`.
 - **Window.** One period `[t0, t1]`: `--start` defaults to the first sample
   (with a clock: the first selected edge) and `--end` to the last sample
   (with a clock: one mean edge interval past the last edge, so that a uniform
-  clock's last edge is the last point of the record). The window is divided
+  clock's last edge is the last point of the record). The selected edges just
+  outside the window are not counted in it but are interpolated towards. VCD
+  bounds keep their decimal precision, else `coordinate_precision`. The window is divided
   into `N` equal intervals, `N` the number of samples from `t0` inclusive to
   `t1` exclusive, and the record is the signal at `t0 + k (t1 − t0)/N` for
   `k < N`, `interval` that step in the units of `t0` and `t1`. A uniformly
@@ -618,11 +622,12 @@ is 0 and `snr_db` is `"Infinity"`.
 - **Fundamental.** `--fundamental <hz>` gives it. Without it the fundamental
   is the greatest tone besides DC, the lowest bin of equals, and
   `fundamental_source` says `detected`; how far it lies from its bin is
-  estimated from the bins beside it, and taken as 0 within 0.01 bin. At bin
-  1 (under 1.5 cycles) that bin's neighbour is the second harmonic, so no
-  estimate is made and no warning given: supply the fundamental to have such
-  a record checked. `fundamental_hz` is the frequency given or estimated;
-  `cycles` is it times the window duration, and `warning` is
+  found by fitting one sinusoid to that bin and the two beside it, and taken
+  as 0 within 0.01 bin. When no one sinusoid leaves less than 10⁻⁴ of their
+  power unexplained, as with another tone next to the fundamental, it is
+  taken as on its bin and `warning` is `unresolved_fundamental`: supply the
+  fundamental. `fundamental_hz` is the frequency given or estimated;
+  `cycles` is it times the window duration, and `warning` is otherwise
   `fractional_cycles` when that is not within 10⁻⁶ of a whole number: the
   tones then do not lie on bins, each spreads into its neighbours, and the
   amplitudes fall by up to 4 dB. Widen the window or choose the fundamental
@@ -635,8 +640,10 @@ is 0 and `snr_db` is `"Infinity"`.
   `0.5 (1 − cos 2πn/N)`: the kernel is three bins wide, so each harmonic is
   its bin and the two beside it, DC is bins 0 and 1, and a tone within two
   bins of a harmonic merges with it; the fundamental must lie at bin 3 or
-  above and its last harmonic one bin below Nyquist. The hann taper leaks
-  less on a fractional number of cycles.
+  above, and it and its harmonics two bins below the last: a tone higher than
+  that overlaps its own negative frequency, so as a fundamental it is refused
+  and as a harmonic it counts as noise. The hann taper leaks less on a
+  fractional number of cycles.
 - **Harmonics.** The harmonics `k f0` for `k = 1, 2, ...` up to the Nyquist
   frequency, each measured at the bin nearest to its own frequency, with `n`, its `bin`, `hz`, its peak `amplitude` and its
   `phase_rad`: the phase of the cosine at `t0`, the DFT convention, so that
@@ -932,7 +939,7 @@ exits nonzero:
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge, or `ac` reads a plot without samples |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows; or a `spectrum` word sampled on a clock is unknown at an edge |
 | 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a clock edge of `spectrum` lies at 2^53 ticks or beyond |
-| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper, or its fundamental is too close to Nyquist for the `hann` taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,
