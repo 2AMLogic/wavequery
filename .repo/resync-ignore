@@ -1,0 +1,3 @@
+# Keep Antigravity's startup notice independent of handoff file contents.
+# Retire this copy-install pin when adopting a release with the fix for 2AMLogic/repo#1606.
+.claude/skills/repo/hooks/guard-agy-bridge.sh

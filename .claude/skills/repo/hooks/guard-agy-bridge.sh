@@ -2,10 +2,8 @@
 # guard-agy-bridge.sh - Antigravity CLI (agy) protocol adapter for Repo Skills
 # hooks (2AMLogic/repo#1143).
 #
-# Translates Antigravity's camelCase hooks.json stdin/stdout payloads into the
-# Claude-compatible contracts expected by sibling hooks/repo/guard-destructive.sh
-# (PreToolUse) and hooks/repo/session-start-handoff.sh (SessionStart), and
-# translates their responses back into Antigravity's JSON wire format.
+# Adapts PreToolUse to the sibling destructive-command guard. On SessionStart,
+# announces the presence of a local handoff note without opening it.
 #
 # A run_command the guard cannot judge is denied: missing jq, a missing or
 # non-executable guard, a failed guard run, or a guard answer that is not a
@@ -39,16 +37,13 @@ CWD="$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)" || CWD=""
 TOOL_NAME="$(printf '%s' "$INPUT" | jq -r '.toolCall.name // .tool_call.name // empty' 2>/dev/null)" || TOOL_NAME=""
 
 if [[ "$EVENT" == "SessionStart" ]]; then
-  if [[ ! -x "$SCRIPT_DIR/session-start-handoff.sh" ]]; then
-    printf '{}\n'
-    exit 0
-  fi
-  HANDOFF_OUT="$(jq -cn --arg cwd "$CWD" \
-    '{cwd:$cwd, hook_event_name:"SessionStart", source:"startup"}' \
-    | "$SCRIPT_DIR/session-start-handoff.sh" 2>/dev/null)" || HANDOFF_OUT=""
-  CTX="$(printf '%s' "$HANDOFF_OUT" | jq -r '.hookSpecificOutput.additionalContext // empty' 2>/dev/null)" || CTX=""
-  if [[ -n "$CTX" ]]; then
-    jq -cn --arg ctx "$CTX" '{injectSteps:[{systemMessage:{systemMessage:$ctx}}]}'
+  # git check-ignore excludes tracked paths by default, even if a rule matches.
+  if [[ -z "${LOOM_ROLE:-}" && "$CWD" == /* ]] &&
+     root="$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null)" &&
+     [[ ! -L "$root/.claude" && ! -L "$root/.claude/handoff.md" &&
+        -f "$root/.claude/handoff.md" && -r "$root/.claude/handoff.md" ]] &&
+     git -C "$root" check-ignore -q -- .claude/handoff.md 2>/dev/null; then
+    jq -cn '{injectSteps:[{systemMessage:{systemMessage:"A local handoff note is available at .claude/handoff.md."}}]}'
   else
     printf '{}\n'
   fi
