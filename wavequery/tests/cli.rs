@@ -4448,18 +4448,18 @@ fn activity_reports_hand_checked_counts_dwell_and_rates() {
             concat!(
                 r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ns"}},"start":5,"end":15,"seconds":1e-7,"#,
                 r#""limit":1000,"max_distinct":1024,"skipped":0,"signals":[{{"index":0,"name":"top.s","width":1,"#,
-                r#""changes":4,"zero_width":0,"first_change":5,"last_change":15,"changes_per_second":40000000.0,"#,
+                r#""changes":4,"zero_width":0,"first_change":5,"last_change":15,"changes_per_second":40000000.0,"zero_width_per_second":0.0,"#,
                 r#""known_toggles":4,"toggles_per_second":40000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"#,
                 r#""bits":[{{"bit":0,"rising":2,"falling":2,"rising_per_second":20000000.0,"falling_per_second":20000000.0,"#,
                 r#""dwell_ticks":{{"0":2,"1":8,"x":0,"z":0}}}}]}},"#,
                 r#"{{"index":1,"name":"top.bus[1:0]","width":2,"changes":5,"zero_width":2,"first_change":5,"last_change":10,"#,
-                r#""changes_per_second":50000000.0,"known_toggles":3,"toggles_per_second":30000000.0,"distinct_values":5,"#,
+                r#""changes_per_second":50000000.0,"zero_width_per_second":20000000.0,"known_toggles":3,"toggles_per_second":30000000.0,"distinct_values":5,"#,
                 r#""distinct_values_lower_bound":false,"bits":[{{"bit":0,"rising":1,"falling":1,"rising_per_second":10000000.0,"#,
                 r#""falling_per_second":10000000.0,"dwell_ticks":{{"0":2,"1":5,"x":0,"z":3}}}},"#,
                 r#"{{"bit":1,"rising":1,"falling":0,"rising_per_second":10000000.0,"falling_per_second":0.0,"#,
                 r#""dwell_ticks":{{"0":0,"1":7,"x":3,"z":0}}}}]}},"#,
                 r#"{{"index":2,"name":"top.late","width":1,"changes":0,"zero_width":0,"first_change":null,"last_change":null,"#,
-                r#""changes_per_second":0.0,"known_toggles":0,"toggles_per_second":0.0,"distinct_values":1,"#,
+                r#""changes_per_second":0.0,"zero_width_per_second":0.0,"known_toggles":0,"toggles_per_second":0.0,"distinct_values":1,"#,
                 r#""distinct_values_lower_bound":false,"bits":[{{"bit":0,"rising":0,"falling":0,"rising_per_second":0.0,"#,
                 r#""falling_per_second":0.0,"dwell_ticks":{{"0":0,"1":3,"x":7,"z":0}}}}]}}],"truncated":false}}"#
             ),
@@ -4536,7 +4536,7 @@ fn activity_reports_hand_checked_counts_dwell_and_rates() {
         page["signals"][0],
         json!({
             "index": 0, "name": "top.s", "width": 1, "changes": 1, "zero_width": 0,
-            "first_change": 8, "last_change": 8, "changes_per_second": null,
+            "first_change": 8, "last_change": 8, "changes_per_second": null, "zero_width_per_second": null,
             "known_toggles": 1, "toggles_per_second": null, "distinct_values": 1,
             "distinct_values_lower_bound": false,
             "bits": [{"bit": 0, "rising": 0, "falling": 1, "rising_per_second": null,
@@ -4689,6 +4689,24 @@ fn activity_selects_by_name_or_scope_within_the_bit_budget() {
 }
 
 #[test]
+fn activity_keeps_a_digital_alias_that_follows_an_event() {
+    let scratch = Scratch::write(
+        "alias.vcd",
+        "$scope module top $end $var event 1 ! e $end $var wire 1 ! w $end \
+         $var event 1 \" only $end $upscope $end $enddefinitions $end #0 0! #1 1!",
+    );
+    let file = scratch.arg();
+    for selection in [["--scope", "top"], ["--signals", "top.e,top.w,top.only"]] {
+        let (_, page) = ok(&["activity", &file, selection[0], selection[1]]);
+        assert_eq!(names(&page), ["top.w"], "{selection:?}");
+        assert_eq!(page["signals"][0]["changes"], 1, "{selection:?}");
+        assert_eq!(page["skipped"], 1, "{selection:?}");
+    }
+    let (_, page) = ok(&["activity", &file, "--signals", "top.e"]);
+    assert_eq!((names(&page).len(), &page["skipped"]), (0, &json!(1)));
+}
+
+#[test]
 fn activity_refuses_what_it_cannot_summarise() {
     let scratch = Scratch::write("counter.vcd", counter_trace(4));
     let file = scratch.arg();
@@ -4749,9 +4767,9 @@ fn readme_example_of_activity_matches() {
         stdout,
         concat!(
             r#"{"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"start":5,"end":30,"seconds":2.5e-8,"limit":1000,"max_distinct":1024,"skipped":0,"signals":[{"index":0,"name":"top.clk","width":1,"changes":4,"zero_width":0,"first_change":10,"last_change":21,"#,
-            r#""changes_per_second":160000000.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"#,
+            r#""changes_per_second":160000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"#,
             r#""bits":[{"bit":0,"rising":2,"falling":2,"rising_per_second":80000000.0,"falling_per_second":80000000.0,"dwell_ticks":{"0":23,"1":2,"x":0,"z":0}}]},"#,
-            r#"{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"#,
+            r#"{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"zero_width_per_second":0.0,"#,
             r#""known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":3,"distinct_values_lower_bound":false,"#,
             r#""bits":[{"bit":0,"rising":2,"falling":1,"rising_per_second":80000000.0,"falling_per_second":40000000.0,"dwell_ticks":{"0":10,"1":15,"x":0,"z":0}},"#,
             r#"{"bit":1,"rising":1,"falling":0,"rising_per_second":40000000.0,"falling_per_second":0.0,"dwell_ticks":{"0":15,"1":10,"x":0,"z":0}}]}],"truncated":false}"#

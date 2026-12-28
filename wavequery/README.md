@@ -478,7 +478,7 @@ has a timescale. From these a power analysis takes what it needs per net: a
 toggle rate and a probability of `1`. It reads VCD and FST files.
 
     wq activity hand.vcd --signals 'top.clk,top.data[1:0]' --start 5 --end 30
-    {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"start":5,"end":30,"seconds":2.5e-8,"limit":1000,"max_distinct":1024,"skipped":0,"signals":[{"index":0,"name":"top.clk","width":1,"changes":4,"zero_width":0,"first_change":10,"last_change":21,"changes_per_second":160000000.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":2,"rising_per_second":80000000.0,"falling_per_second":80000000.0,"dwell_ticks":{"0":23,"1":2,"x":0,"z":0}}]},{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":3,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":1,"rising_per_second":80000000.0,"falling_per_second":40000000.0,"dwell_ticks":{"0":10,"1":15,"x":0,"z":0}},{"bit":1,"rising":1,"falling":0,"rising_per_second":40000000.0,"falling_per_second":0.0,"dwell_ticks":{"0":15,"1":10,"x":0,"z":0}}]}],"truncated":false}
+    {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"start":5,"end":30,"seconds":2.5e-8,"limit":1000,"max_distinct":1024,"skipped":0,"signals":[{"index":0,"name":"top.clk","width":1,"changes":4,"zero_width":0,"first_change":10,"last_change":21,"changes_per_second":160000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":2,"rising_per_second":80000000.0,"falling_per_second":80000000.0,"dwell_ticks":{"0":23,"1":2,"x":0,"z":0}}]},{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":3,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":1,"rising_per_second":80000000.0,"falling_per_second":40000000.0,"dwell_ticks":{"0":10,"1":15,"x":0,"z":0}},{"bit":1,"rising":1,"falling":0,"rising_per_second":40000000.0,"falling_per_second":0.0,"dwell_ticks":{"0":15,"1":10,"x":0,"z":0}}]}],"truncated":false}
 
 `top.clk` changed four times in 25 ns, `160000000.0` times a second, and was
 `1` for 2 of the 25 ticks. `top.data[1:0]` changed at 5, 20 and 30; the change
@@ -490,8 +490,9 @@ one of its three distinct values, because a write at `t0` replaced it.
   selected it; `#<n>` selects as everywhere else. `--scope` takes every
   signal whose scope path is the prefix or lies inside it, in file order,
   each once however many aliases it has. A `real` or `realtime` variable and
-  an `event` hold no logic value: the report passes over them and counts
-  them in `skipped`.
+  an `event` hold no logic value: a signal is reported under its first
+  selected declaration of any other kind, and one selected only as these is
+  passed over and counted in `skipped`.
 - **Window.** `--start` defaults to 0 and `--end` to the last timestamp, both
   included, and a change at either counts.
 - **Changes.** The value in force just before `t0` is the baseline: a write
@@ -531,7 +532,7 @@ one of its three distinct values, because a write at `t0` replaced it.
 | `known_toggles` | `rising` plus `falling` over every bit |
 | `distinct_values`, `distinct_values_lower_bound` | the distinct values observed, and whether more occurred |
 | `bits[j]` | one per bit, least significant first: `bit`, `rising`, `falling` and `dwell_ticks` as `{"0":..,"1":..,"x":..,"z":..}` |
-| `*_per_second` | `changes`, `known_toggles`, `rising` and `falling` per second, or `null` |
+| `*_per_second` | `changes`, `zero_width`, `known_toggles`, `rising` and `falling` per second, or `null` |
 
 ### Comparing two files
 

@@ -9,6 +9,7 @@ use serde::ser::SerializeStruct;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::collections::HashSet;
 use std::fmt::Display;
 use wavequery::activity::summarize;
 use wavequery::analog::{
@@ -546,6 +547,7 @@ struct SignalActivity {
     first_change: Option<u64>,
     last_change: Option<u64>,
     changes_per_second: Option<Number>,
+    zero_width_per_second: Option<Number>,
     /// Rising and falling edges over every bit.
     known_toggles: u64,
     toggles_per_second: Option<Number>,
@@ -2198,19 +2200,13 @@ fn activity<'a>(
     let vcd = source.vcd("activity")?;
     let (start, end) = window(start.unwrap_or(0), end.unwrap_or(vcd.trace.end_time))?;
     let selected = match selection {
-        Selection::Signals(names) => select_unique(
-            names,
-            |name| vcd.select(&source.file, name),
-            |a, b| a.signal == b.signal,
-        )?,
+        Selection::Signals(names) => names
+            .iter()
+            .map(|name| vcd.select(&source.file, name))
+            .collect::<Result<_, _>>()?,
         Selection::Scope(prefix) => vcd.scope(prefix),
     };
-    // A real or an event holds no logic value to summarise.
-    let digital = |selection: &VcdSelection| !selection.real && selection.kind != VarKind::Event;
-    let skipped = selected
-        .iter()
-        .filter(|selection| !digital(selection))
-        .count();
+    let (selected, skipped) = one_per_timeline(selected);
     let duration = end - start;
     // The window in femtoseconds, once it has a duration and a timescale.
     let femtoseconds = vcd
@@ -2223,7 +2219,7 @@ fn activity<'a>(
     let mut signals = Vec::new();
     let mut described = 0;
     let mut truncated = false;
-    for selection in selected.iter().filter(|selection| digital(selection)) {
+    for selection in &selected {
         let width = vcd.trace.declarations()[selection.index].width;
         // A signal is summarised whole, or left to the limit.
         if width > limit - described {
@@ -2236,7 +2232,8 @@ fn activity<'a>(
             start,
             end,
             max_distinct,
-        );
+        )
+        .map_err(|reversed| Code::InvalidWindow.with(reversed.to_string()))?;
         described += width;
         signals.push(SignalActivity {
             index: selection.index,
@@ -2247,6 +2244,7 @@ fn activity<'a>(
             first_change: summary.first_change,
             last_change: summary.last_change,
             changes_per_second: rate(summary.changes),
+            zero_width_per_second: rate(summary.zero_width),
             known_toggles: summary.known_toggles,
             toggles_per_second: rate(summary.known_toggles),
             distinct_values: summary.distinct_values,
@@ -2280,6 +2278,22 @@ fn activity<'a>(
         signals,
         truncated,
     }))
+}
+
+/// The declarations to summarise: for each selected timeline its first one
+/// that holds a logic value, whatever `real` or `event` alias precedes it.
+/// With them, the number of timelines selected only as a `real` or an `event`.
+fn one_per_timeline(selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
+    let (mut digital, other): (Vec<_>, Vec<_>) = selected
+        .into_iter()
+        .partition(|selection| !selection.real && selection.kind != VarKind::Event);
+    let mut seen = HashSet::new();
+    digital.retain(|selection| seen.insert(selection.signal));
+    let skipped = other
+        .iter()
+        .filter(|selection| seen.insert(selection.signal))
+        .count();
+    (digital, skipped)
 }
 
 // At 2^52 ticks adjacent f64 values first become a whole tick apart.

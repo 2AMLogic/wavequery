@@ -13,9 +13,26 @@
 
 use crate::model::{Logic, PackedVector, Transition, Value};
 use std::collections::HashSet;
+use std::fmt;
 
 /// The most distinct values one signal counts unless told otherwise.
 pub const DEFAULT_MAX_DISTINCT: usize = 1024;
+
+/// A window whose `start` is after its `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReversedWindow {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl fmt::Display for ReversedWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { start, end } = self;
+        write!(f, "the window starts at {start}, after its end at {end}")
+    }
+}
+
+impl std::error::Error for ReversedWindow {}
 
 /// What one bit did over the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +78,8 @@ pub struct Summary {
 /// Summarises the timeline `changes` of a signal `width` bits wide over the
 /// closed window `[start, end]`, counting at most `max_distinct` distinct
 /// values. Every change inside the window counts, at `start` and `end` too;
-/// dwell is elapsed time, so a window without duration has none.
+/// dwell is elapsed time, so a window without duration has none. A `start`
+/// after `end` is a [`ReversedWindow`].
 ///
 /// ```
 /// use wavequery::activity::summarize;
@@ -73,7 +91,7 @@ pub struct Summary {
 /// )
 /// .unwrap();
 /// let signal = trace.declarations()[0].signal;
-/// let summary = summarize(trace.transitions(signal).unwrap(), 2, 2, 10, 1024);
+/// let summary = summarize(trace.transitions(signal).unwrap(), 2, 2, 10, 1024).unwrap();
 /// assert_eq!(summary.changes, 5);
 /// assert_eq!((summary.first_change, summary.last_change), (Some(5), Some(10)));
 /// assert_eq!(summary.bits[1].dwell, [3, 2, 3, 0]);
@@ -85,7 +103,10 @@ pub fn summarize(
     start: u64,
     end: u64,
     max_distinct: usize,
-) -> Summary {
+) -> Result<Summary, ReversedWindow> {
+    if start > end {
+        return Err(ReversedWindow { start, end });
+    }
     let mut bits = vec![BitActivity::NOTHING; width];
     let mut distinct = Distinct {
         seen: HashSet::new(),
@@ -132,7 +153,7 @@ pub fn summarize(
     }
     dwell(&mut bits, current, end - since);
     distinct.insert(current, width);
-    Summary {
+    Ok(Summary {
         changes: count,
         zero_width,
         first_change,
@@ -141,7 +162,7 @@ pub fn summarize(
         distinct_values: distinct.seen.len(),
         distinct_values_lower_bound: distinct.exceeded,
         bits,
-    }
+    })
 }
 
 /// The digit of `bit`, counting from the right; `None` for a bit the value
@@ -227,6 +248,25 @@ mod tests {
 
     fn changes(trace: &Trace) -> &[Transition] {
         trace.transitions(trace.declarations()[0].signal).unwrap()
+    }
+
+    /// [`super::summarize`] over a window the test knows to be ordered.
+    fn summarize(
+        changes: &[Transition],
+        width: usize,
+        start: u64,
+        end: u64,
+        max_distinct: usize,
+    ) -> Summary {
+        super::summarize(changes, width, start, end, max_distinct).expect("an ordered window")
+    }
+
+    #[test]
+    fn a_reversed_window_is_refused() {
+        assert_eq!(
+            super::summarize(&[], 1, 10, 9, 4),
+            Err(ReversedWindow { start: 10, end: 9 })
+        );
     }
 
     fn dwell(summary: &Summary) -> [u64; 4] {

@@ -603,6 +603,7 @@ fn activity_agrees_between_a_vcd_and_its_fst() {
     // Eight ticks of 1 ns.
     close(&report["seconds"], 8e-9);
     close(&bus["changes_per_second"], 6.25e8);
+    close(&bus["zero_width_per_second"], 2.5e8);
     // The repeated writes, at 5 and at 10, are inert: one change each.
     for (signal, changes, first, last) in [(clk, 1, 5, 5), (en, 1, 10, 10)] {
         assert_eq!(signal["changes"], changes, "{}", signal["name"]);

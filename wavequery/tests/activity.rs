@@ -57,7 +57,7 @@ fn the_summary_allocates_the_same_whatever_the_number_of_changes() {
         let signal = trace.declarations()[0].signal;
         let timeline = trace.transitions(signal).unwrap();
         allocated_during(|| {
-            summarize(timeline, 16, 0, u64::from(changes), 16);
+            summarize(timeline, 16, 0, u64::from(changes), 16).unwrap();
         })
     };
     let small = run(1_000);

@@ -3,7 +3,6 @@
 
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::Context;
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
@@ -377,16 +376,14 @@ impl Vcd {
         Code::UnknownSignal.with(format!("no VCD signal named `{name}` in `{path}`"))
     }
 
-    /// Every signal declared in the scope `prefix` or in one inside it, each
-    /// once under its first declaration, in file order.
+    /// Every declaration in the scope `prefix` or in one inside it, aliases
+    /// included, in file order.
     pub fn scope(&self, prefix: &str) -> Vec<VcdSelection> {
-        let mut seen = HashSet::new();
         self.names
             .iter()
             .zip(self.trace.declarations())
             .enumerate()
             .filter(|(_, (_, declaration))| in_scope(&self.trace, declaration, prefix))
-            .filter(|(_, (_, declaration))| seen.insert(declaration.signal))
             .map(|(index, (name, declaration))| VcdSelection {
                 name: name.clone(),
                 index,
