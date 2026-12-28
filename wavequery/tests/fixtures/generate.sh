@@ -10,7 +10,7 @@ command -v ngspice >/dev/null || {
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-for circuit in dc ac tran multi tran_interp; do
+for circuit in dc ac ac_corner tran multi tran_interp; do
   ngspice -b -o "$work/${circuit}_binary.log" -r "${circuit}_binary.raw" "$circuit.cir"
   {
     head -n 1 "$circuit.cir"
