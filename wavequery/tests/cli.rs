@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{close, counter_trace, raw_file, Sample, Scratch};
+use common::{assert_json_text_close, close, counter_trace, raw_file, Sample, Scratch};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -5122,17 +5122,20 @@ const CORNER: f64 = 1.0 / (2.0 * std::f64::consts::PI * 1e3 * 1e-6);
 fn ac_measures_the_corner_fixture_in_a_fixed_field_order() {
     let file = fixture("ac_corner_ascii.raw");
     let (text, page) = ok(&["ac", &file, "--signal", "v(out)"]);
-    assert!(
-        text.contains(concat!(
+    assert_json_text_close(
+        &text,
+        &concat!(
+            r#"{"format":"raw","file":"FILE","plot":{"index":0,"plotname":"AC Analysis"},"scale":{"name":"frequency","kind":"frequency"},"#,
             r#""signal":"v(out)","reference":null,"loop_gain":"inverted","limit":1000,"points":151,"start":1.0,"end":1000.000000000011,"#,
             r#""gain":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"#,
             r#""peak":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"#,
             r#""bandwidth":{"level_db":-3.010471405844762,"lower":{"at":null,"edge":null,"reason":"below_sweep"},"upper":{"at":159.1474109161303,"edge":"falling","reason":null},"hz":null,"reason":"below_sweep"},"#,
             r#""phase_margin":{"unity_hz":null,"deg":null,"reason":"no_unity_crossing"},"#,
             r#""gain_margin":{"phase_crossover_hz":null,"db":null,"reason":"no_phase_crossover"},"#,
-            r#""unwrap":{"max_step_deg":1.3189336439649537,"half_turns":0},"edges":[{"at":159.1474109161303,"edge":"falling"}],"unity_crossings":[],"truncated":false}"#
-        )),
-        "{text}"
+            r#""unwrap":{"max_step_deg":1.3189336439649537,"half_turns":0},"edges":[{"at":159.1474109161303,"edge":"falling"}],"unity_crossings":[],"truncated":false}"#,
+            "\n"
+        )
+        .replace("FILE", &file),
     );
     // The upper edge is the corner of the RC: 1 / (2πRC). The sweep is 50
     // points per decade, so the edge is interpolated within h²/8 = 8.3e-5
@@ -5547,5 +5550,6 @@ fn readme_example_of_ac_matches() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(format!("    {}", stdout.trim_end()), shown, "{stdout}");
+    let printed = format!("    {}", stdout.trim_end());
+    assert_json_text_close(&printed, shown);
 }

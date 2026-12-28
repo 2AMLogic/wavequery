@@ -1421,8 +1421,8 @@ fn ac<'a>(
         hz: band.hz.ok().map(Number),
         reason: band.hz.err().map(Reason::name),
     };
-    let phase_margin = response.phase_margin(loop_gain);
-    let gain_margin = response.gain_margin(loop_gain);
+    let unity = response.unity_crossings(loop_gain).next();
+    let crossover = response.phase_crossover(loop_gain);
     let (mut edges, mut unity_crossings, mut truncated) = (Vec::new(), Vec::new(), false);
     for edge in response.edges() {
         if edges.len() == limit {
@@ -1446,7 +1446,6 @@ fn ac<'a>(
             phase_margin_deg: Number(crossing.phase_margin_deg),
         });
     }
-    let reason = |reason: Result<f64, Reason>| reason.err().map(Reason::name);
     Ok(Report::Ac(Box::new(Ac {
         context: source.context(),
         signal: selection.name,
@@ -1465,17 +1464,16 @@ fn ac<'a>(
         },
         bandwidth,
         phase_margin: PhaseMarginOut {
-            unity_hz: response.unity_frequency(loop_gain).ok().map(Number),
-            deg: phase_margin.ok().map(Number),
-            reason: reason(phase_margin),
+            unity_hz: unity.map(|crossing| Number(crossing.at)),
+            deg: unity.map(|crossing| Number(crossing.phase_margin_deg)),
+            reason: unity.is_none().then(|| Reason::NoUnityCrossing.name()),
         },
         gain_margin: GainMarginOut {
-            phase_crossover_hz: response
-                .phase_crossover(loop_gain)
+            phase_crossover_hz: crossover.ok().map(|crossover| Number(crossover.at)),
+            db: crossover
                 .ok()
-                .map(|crossover| Number(crossover.at)),
-            db: gain_margin.ok().map(Number),
-            reason: reason(gain_margin),
+                .map(|crossover| Number(crossover.gain_margin_db)),
+            reason: crossover.err().map(Reason::name),
         },
         unwrap: UnwrapOut {
             max_step_deg: Number(response.max_phase_step_deg()),

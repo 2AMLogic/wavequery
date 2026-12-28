@@ -582,6 +582,16 @@ edge; the sweep starts in the passband, so there is no lower edge to
 measure and no bandwidth, and the response never reaches 0 dB, so there is
 no phase margin. Each missing measurement says why.
 
+**Reproducibility.** The same build on the same input prints the same
+bytes, in the same order. Across CPU architectures the numbers are not
+bit-for-bit: interpolated frequencies and what is read at them
+(`edges[].at`, `bandwidth`, `unity_crossings`, `phase_margin`,
+`gain_margin`, `gain` between samples), and every dB and phase value, come
+from the platform math library, so their last digits can differ. Compare
+them with a tolerance (the example above holds to `1e-12`, relative, or
+absolute below 1). `start`, `end`, `peak.at`, and `gain.at` are taken from
+the samples or the request and are exact.
+
 **Units and quantities.** Frequencies are in Hz, gains in dB
 (`20·log10|T|`), phases in degrees. The phase is that of the response
 `T = signal / reference`, or of the signal alone, unwrapped across the
