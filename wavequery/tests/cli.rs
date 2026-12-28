@@ -5603,3 +5603,757 @@ fn readme_example_of_ac_matches() {
     let printed = format!("    {}", stdout.trim_end());
     assert_json_text_close(&printed, shown);
 }
+
+// ---- Pairs: the difference or the mean of two real signals ----
+
+/// A transient plot holding a differential pair, and the difference and the
+/// mean of it as stored variables, whose values are exactly representable.
+fn pair_raw() -> Scratch {
+    let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let outp = [3.0, 5.0, 4.0, 1.0, 0.5, 2.5, 2.5];
+    let outn = [1.0, 2.0, 7.0, 1.0, 0.5, 0.5, 0.5];
+    let points: Vec<Vec<Sample>> = (0..time.len())
+        .map(|i| {
+            vec![
+                Sample::Real(time[i]),
+                Sample::Real(outp[i]),
+                Sample::Real(outn[i]),
+                Sample::Real(outp[i] - outn[i]),
+                Sample::Real((outp[i] + outn[i]) / 2.0),
+            ]
+        })
+        .collect();
+    let variables = [
+        ("time", "time"),
+        ("v(outp)", "voltage"),
+        ("v(outn)", "voltage"),
+        ("v(diff)", "voltage"),
+        ("v(mean)", "voltage"),
+    ];
+    Scratch::write(
+        "pair.raw",
+        raw_file("Transient Analysis", &variables, &points, true),
+    )
+}
+
+/// The same pair switched as a square wave: `v(outp) - v(outn)` is ±.
+fn clock_pair_raw() -> Scratch {
+    let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let points: Vec<Vec<Sample>> = (0..time.len())
+        .map(|i| {
+            let high = if i % 2 == 0 { 4.0 } else { 0.0 };
+            vec![
+                Sample::Real(time[i]),
+                Sample::Real(high),
+                Sample::Real(1.0),
+                Sample::Real((high + 1.0) / 2.0),
+            ]
+        })
+        .collect();
+    let variables = [
+        ("time", "time"),
+        ("v(outp)", "voltage"),
+        ("v(outn)", "voltage"),
+        ("v(mean)", "voltage"),
+    ];
+    Scratch::write(
+        "clock_pair.raw",
+        raw_file("Transient Analysis", &variables, &points, true),
+    )
+}
+
+#[test]
+fn a_pair_measures_the_difference_and_the_mean_of_two_signals() {
+    let file = pair_raw();
+    for (flags, stored) in [
+        (vec!["--minus", "v(outn)"], ("v(diff)", "difference")),
+        (vec!["--mean", "v(outn)"], ("v(mean)", "mean")),
+    ] {
+        let (text, pair) = ok(&with(
+            &[
+                "measure",
+                &file.arg(),
+                "--signal",
+                "v(outp)",
+                "--settling-target",
+                "0.5",
+                "--settling-tol",
+                "0.5",
+            ],
+            &flags,
+        ));
+        let (_, inline) = ok(&[
+            "measure",
+            &file.arg(),
+            "--signal",
+            stored.0,
+            "--settling-target",
+            "0.5",
+            "--settling-tol",
+            "0.5",
+        ]);
+        assert_eq!(
+            (
+                pair["with"].clone(),
+                pair["combine"].clone(),
+                pair["start"].clone(),
+                pair["end"].clone(),
+            ),
+            (json!("v(outn)"), json!(stored.1), json!(0.0), json!(6.0)),
+            "{text}"
+        );
+        for key in ["min", "max", "peak_to_peak", "settling_time"] {
+            assert_eq!(pair[key], inline[key], "{key}: {text}");
+        }
+        // A pair's mean and RMS are rounded once from exact values; those of
+        // a stored variable are accumulated in floating point.
+        for key in ["mean", "rms"] {
+            let (exact, float) = (pair[key].as_f64(), inline[key].as_f64());
+            let (exact, float) = (exact.unwrap(), float.unwrap());
+            assert!(
+                (exact - float).abs() <= 1e-15 * float.abs(),
+                "{key}: {text}"
+            );
+        }
+    }
+    let (_, difference) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outn)",
+    ]);
+    assert_eq!(difference["min"], json!(-3.0));
+    assert_eq!(difference["max"], json!(3.0));
+    assert_eq!(difference["peak_to_peak"], json!(6.0));
+    close(&difference["mean"], 2.0 / 3.0);
+    let (_, mean) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--mean",
+        "v(outn)",
+    ]);
+    assert_eq!(
+        (mean["min"].clone(), mean["max"].clone()),
+        (json!(0.5), json!(5.5))
+    );
+    close(&mean["mean"], 55.0 / 24.0);
+    // The order of the names is the order of the subtraction.
+    let (_, reversed) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "v(outn)",
+        "--minus",
+        "v(outp)",
+        "--start",
+        "1",
+        "--end",
+        "2",
+    ]);
+    assert_eq!(
+        (reversed["min"].clone(), reversed["max"].clone()),
+        (json!(-3.0), json!(3.0))
+    );
+}
+
+#[test]
+fn crossings_of_a_pair_equal_those_of_the_stored_difference() {
+    let file = pair_raw();
+    let args = [
+        "crossings",
+        &file.arg(),
+        "--threshold",
+        "1",
+        "--hysteresis",
+        "0.25",
+    ];
+    let (_, pair) = ok(&with(&args, &["--signal", "v(outp)", "--minus", "v(outn)"]));
+    let (_, inline) = ok(&with(&args, &["--signal", "v(diff)"]));
+    assert_eq!(pair["crossings"], json!([4.0 / 3.0, 4.5]));
+    assert_eq!(pair["crossings"], inline["crossings"]);
+    assert_eq!(pair["start"], inline["start"]);
+    assert_eq!(pair["end"], inline["end"]);
+    assert_eq!(pair["truncated"], inline["truncated"]);
+    // The window and the limit apply to the pair as to any signal.
+    let (_, limited) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outn)",
+        "--threshold",
+        "1",
+        "--hysteresis",
+        "0.25",
+        "--edge",
+        "rising",
+        "--start",
+        "2",
+        "--end",
+        "5",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(
+        (limited["crossings"].clone(), limited["truncated"].clone()),
+        (json!([4.5]), json!(false))
+    );
+}
+
+#[test]
+fn slew_settling_and_overshoot_of_a_pair_follow_the_exact_signal() {
+    let file = pair_raw();
+    let (_, slew) = ok(&[
+        "slew",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outn)",
+        "--start",
+        "4",
+        "--end",
+        "6",
+    ]);
+    assert_eq!(slew["direction"], json!("rising"));
+    assert_eq!(slew["from_time"], json!(4.1));
+    assert_eq!(slew["to_time"], json!(4.9));
+    assert_eq!(slew["transition_time"], json!(0.8));
+    assert_eq!(slew["low_level"], json!(0.0));
+    assert_eq!(slew["high_level"], json!(2.0));
+    let (_, measure) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outn)",
+        "--start",
+        "3",
+        "--end",
+        "6",
+        "--settling-target",
+        "2",
+        "--settling-tol",
+        "0.25",
+        "--overshoot",
+        "--initial",
+        "0",
+        "--final",
+        "1",
+    ]);
+    assert_eq!(measure["settling_time"], json!(4.875));
+    assert_eq!(measure["overshoot"]["overshoot"]["amount"], json!(1.0));
+    assert_eq!(measure["overshoot"]["overshoot"]["at"], json!(5.0));
+    assert_eq!(measure["overshoot"]["undershoot"]["amount"], json!(0.0));
+    // A pair that does not move says why, as a signal does.
+    let (_, flat) = ok(&[
+        "slew",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outp)",
+    ]);
+    assert_eq!(flat["reason"], json!("no_step"));
+}
+
+#[test]
+fn period_of_a_pair_counts_the_edges_of_the_combination() {
+    let file = clock_pair_raw();
+    let (_, period) = ok(&[
+        "period",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--minus",
+        "v(outn)",
+        "--threshold",
+        "0",
+    ]);
+    assert_eq!(period["with"], json!("v(outn)"));
+    assert_eq!(period["combine"], json!("difference"));
+    assert_eq!(period["periods"], json!(2));
+    assert_eq!(
+        period["period"],
+        json!({"min": 2.0, "max": 2.0, "mean": 2.0})
+    );
+    close(&period["frequency_hz"], 0.5);
+    assert_eq!(period["shortest_period_start"], json!(1.25));
+    // The mean of the pair is the square wave shifted, and has the same period.
+    let (_, mean) = ok(&[
+        "period",
+        &file.arg(),
+        "--signal",
+        "v(outp)",
+        "--mean",
+        "v(outn)",
+        "--threshold",
+        "1.5",
+    ]);
+    assert_eq!(mean["period"], json!({"min": 2.0, "max": 2.0, "mean": 2.0}));
+}
+
+#[test]
+fn delay_takes_a_pair_on_either_side() {
+    let file = clock_pair_raw();
+    let (_, report) = ok(&[
+        "delay",
+        &file.arg(),
+        "--trigger",
+        "v(outp)",
+        "--trigger-minus",
+        "v(outn)",
+        "--trigger-threshold",
+        "0",
+        "--response",
+        "v(outp)",
+        "--response-mean",
+        "v(outn)",
+        "--response-threshold",
+        "1.5",
+    ]);
+    assert_eq!(report["trigger"]["with"], json!("v(outn)"));
+    assert_eq!(report["trigger"]["combine"], json!("difference"));
+    assert_eq!(report["response"]["with"], json!("v(outn)"));
+    assert_eq!(report["response"]["combine"], json!("mean"));
+    assert_eq!(report["delay"]["count"], json!(3));
+    assert_eq!(report["delay"]["min"], json!(0.25));
+    assert_eq!(report["delay"]["max"], json!(0.25));
+    assert_eq!(report["unmatched"], json!(0));
+    // Against the falling edges of `v(outp)` alone: the next one is 1.25 later.
+    let (_, mixed) = ok(&[
+        "delay",
+        &file.arg(),
+        "--trigger",
+        "v(outp)",
+        "--trigger-minus",
+        "v(outn)",
+        "--trigger-threshold",
+        "0",
+        "--response",
+        "v(outp)",
+        "--response-edge",
+        "falling",
+        "--response-threshold",
+        "2",
+    ]);
+    assert_eq!(mixed["delay"]["count"], json!(2));
+    assert_eq!(mixed["delay"]["min"], json!(1.25));
+    assert_eq!(mixed["delay"]["max"], json!(1.25));
+    assert_eq!(mixed["unmatched"], json!(1));
+    assert_eq!(mixed["unmatched_triggers"], json!([5.25]));
+    assert_eq!(mixed["response"]["with"], json!(null));
+}
+
+#[test]
+fn vcd_pairs_change_where_either_signal_changes_in_their_overlap() {
+    let file = Scratch::write(
+        "pair.vcd",
+        "$timescale 1 ns $end\n$scope module top $end\n$var wire 1 ! clk $end\n\
+         $var real 64 $ a $end\n$var real 64 % b $end\n$upscope $end\n$enddefinitions $end\n\
+         $dumpvars\n0!\nr0 $\nr1 %\n$end\n#1 r1 %\n#2 r4 $\n#3 r1 %\n#4 r4 $\n#5 r3 %\n#6 r0 $\n",
+    );
+    let (_, crossings) = ok(&[
+        "crossings",
+        &file.arg(),
+        "--signal",
+        "top.a",
+        "--minus",
+        "top.b",
+        "--threshold",
+        "0",
+    ]);
+    assert_eq!(crossings["start"], json!(0.0));
+    assert_eq!(crossings["end"], json!(5.0));
+    // -1, 1, 3, 3, 2, -1 at the ticks 0 to 5: up through zero at 0.5, down at 4 + 2/3.
+    assert_eq!(crossings["crossings"], json!([0.5, 14.0 / 3.0]));
+    let (_, measure) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "top.a",
+        "--minus",
+        "top.b",
+    ]);
+    assert_eq!(
+        (measure["start"].clone(), measure["end"].clone()),
+        (json!(0.0), json!(5.0))
+    );
+    assert_eq!(
+        (measure["min"].clone(), measure["max"].clone()),
+        (json!(-1.0), json!(3.0))
+    );
+    close(&measure["mean"], 1.6);
+    // The mean at tick 4.5 interpolates both signals, and need not be an f64.
+    let (_, mean) = ok(&[
+        "measure",
+        &file.arg(),
+        "--signal",
+        "top.a",
+        "--mean",
+        "top.b",
+        "--start",
+        "4.5",
+        "--end",
+        "4.5",
+    ]);
+    assert_eq!(mean["mean"], json!(2.75));
+    assert_eq!(mean["start"], json!(4.5));
+    // A window leaving the overlap, or disjoint ranges, is refused: `top.a`
+    // runs to tick 6, but the pair stops where `top.b` does.
+    let message = err(
+        &[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "top.a",
+            "--minus",
+            "top.b",
+            "--end",
+            "6",
+        ],
+        1,
+        "invalid_window",
+    );
+    assert!(message.contains("`top.a` of"), "{message}");
+    ok(&["measure", &file.arg(), "--signal", "top.a", "--end", "6"]);
+    let disjoint = Scratch::write(
+        "disjoint.vcd",
+        "$timescale 1 ns $end\n$scope module top $end\n$var real 64 $ a $end\n$var real 64 % b $end\n\
+         $upscope $end\n$enddefinitions $end\n$dumpvars\nr0 $\n$end\n#2 r1 $\n#5 r1 %\n#6 r0 %\n",
+    );
+    let message = err(
+        &[
+            "crossings",
+            &disjoint.arg(),
+            "--signal",
+            "top.a",
+            "--mean",
+            "top.b",
+            "--threshold",
+            "0",
+        ],
+        1,
+        "invalid_window",
+    );
+    assert!(
+        message.contains("`top.a` and `top.b`") && message.contains("do not overlap"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_pair_refuses_what_a_single_signal_refuses_and_what_is_not_real() {
+    let file = Scratch::write("counter.vcd", counter_trace(4));
+    // A one-bit signal on either side of a pair is not real, in `period` and `delay` too.
+    for args in [
+        vec![
+            "period",
+            &file.arg(),
+            "--signal",
+            "top.clk",
+            "--minus",
+            "top.monitor",
+            "--threshold",
+            "0",
+        ],
+        vec![
+            "period",
+            &file.arg(),
+            "--signal",
+            "top.monitor",
+            "--mean",
+            "top.clk",
+            "--threshold",
+            "0",
+        ],
+        vec![
+            "crossings",
+            &file.arg(),
+            "--signal",
+            "top.count[7:0]",
+            "--minus",
+            "top.monitor",
+            "--threshold",
+            "0",
+        ],
+    ] {
+        err(&args, 1, "not_a_real_signal");
+    }
+    err(
+        &[
+            "delay",
+            &file.arg(),
+            "--trigger",
+            "top.clk",
+            "--trigger-minus",
+            "top.monitor",
+            "--response",
+            "top.clk",
+        ],
+        1,
+        "not_a_real_signal",
+    );
+    err(
+        &[
+            "delay",
+            &file.arg(),
+            "--trigger",
+            "top.clk",
+            "--response",
+            "top.monitor",
+            "--response-mean",
+            "top.valid",
+            "--response-threshold",
+            "0",
+        ],
+        1,
+        "not_a_real_signal",
+    );
+    // A name that selects no signal, or a complex one.
+    err(
+        &[
+            "measure",
+            &file.arg(),
+            "--signal",
+            "top.monitor",
+            "--minus",
+            "top.nothing",
+        ],
+        1,
+        "unknown_signal",
+    );
+    err(
+        &[
+            "measure",
+            &fixture("ac_ascii.raw"),
+            "--signal",
+            "v(out)",
+            "--minus",
+            "v(in)",
+        ],
+        1,
+        "complex_signal",
+    );
+    // The two combinations exclude each other, and the flags stay with their verbs.
+    for (verb, extra) in [
+        ("measure", vec!["--signal", "v(out)"]),
+        ("crossings", vec!["--signal", "v(out)", "--threshold", "0"]),
+        ("slew", vec!["--signal", "v(out)"]),
+        ("period", vec!["--signal", "v(out)", "--threshold", "0"]),
+    ] {
+        err(
+            &with(
+                &[verb, &fixture("tran_ascii.raw")],
+                &extra
+                    .iter()
+                    .copied()
+                    .chain(["--minus", "v(in)", "--mean", "v(in)"])
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+            "invalid_arguments",
+        );
+    }
+    err(
+        &[
+            "slew",
+            &fixture("tran_ascii.raw"),
+            "--signal",
+            "v(out)",
+            "--trigger-minus",
+            "v(in)",
+        ],
+        2,
+        "invalid_arguments",
+    );
+    // Without a pair, the document has neither field.
+    let (_, single) = ok(&["measure", &fixture("tran_ascii.raw"), "--signal", "v(out)"]);
+    assert!(single.get("with").is_none() && single.get("combine").is_none());
+}
+
+/// Every `tran.raw` example in the README is the output of `wq` on the one
+/// transient fixture, so the examples can be compared with each other.
+#[test]
+fn the_readme_transient_examples_are_those_of_the_fixture() {
+    let readme = include_str!("../README.md");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tran_ascii.raw");
+    let mut lines = readme.lines();
+    let mut examples = 0;
+    while let Some(line) = lines.next() {
+        let Some(command) = line.strip_prefix("    wq ") else {
+            continue;
+        };
+        if !command.contains(" tran.raw ") {
+            continue;
+        }
+        // No argument of these examples holds a space.
+        let args = command.split_whitespace().map(|arg| match arg {
+            "tran.raw" => fixture.to_owned(),
+            other => other.trim_matches('\'').to_owned(),
+        });
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wq"))
+            .args(args)
+            .output()
+            .expect("wq runs");
+        let printed = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let shown = lines.next().expect("an example shows its output");
+        let (_, tail) = shown.split_once("...,").expect("the head is elided");
+        assert!(printed.trim_end().ends_with(tail), "{command}: {printed}");
+        examples += 1;
+    }
+    assert_eq!(examples, 5);
+}
+
+#[test]
+fn delay_names_its_own_flags_when_a_side_is_given_both_combinations() {
+    for side in ["trigger", "response"] {
+        let minus = format!("--{side}-minus");
+        let mean = format!("--{side}-mean");
+        let message = err(
+            &[
+                "delay",
+                "t.raw",
+                "--trigger",
+                "a",
+                "--response",
+                "b",
+                &minus,
+                "c",
+                &mean,
+                "c",
+            ],
+            2,
+            "invalid_arguments",
+        );
+        assert_eq!(
+            message,
+            format!("`delay` takes `{minus}` or `{mean}`, not both")
+        );
+    }
+}
+
+/// `2^-55`, which `1 ± u` rounds away.
+const TINY: f64 = 1.0 / (1u64 << 55) as f64;
+
+/// `v(a)` and `v(b)` at the times 0 and 1.
+fn two_point_raw(a: [f64; 2], b: [f64; 2]) -> Scratch {
+    let points: Vec<Vec<Sample>> = (0..2)
+        .map(|i| {
+            vec![
+                Sample::Real(i as f64),
+                Sample::Real(a[i]),
+                Sample::Real(b[i]),
+            ]
+        })
+        .collect();
+    let variables = [("time", "time"), ("v(a)", "voltage"), ("v(b)", "voltage")];
+    Scratch::write(
+        "two.raw",
+        raw_file("Transient Analysis", &variables, &points, true),
+    )
+}
+
+#[test]
+fn delay_orders_a_pair_event_by_its_unrounded_time() {
+    // The pair crosses 0.5 at `0.5 + 2^-55`, after `v(a)` does at 0.5.
+    let file = two_point_raw([0.0, 1.0], [TINY, TINY]);
+    let (text, delay) = ok(&[
+        "delay",
+        &file.arg(),
+        "--trigger",
+        "v(a)",
+        "--trigger-minus",
+        "v(b)",
+        "--trigger-threshold",
+        "0.5",
+        "--response",
+        "v(a)",
+        "--response-threshold",
+        "0.5",
+    ]);
+    assert_eq!(delay["unmatched"], json!(1), "{text}");
+    assert_eq!(delay["delays"], json!([]), "{text}");
+}
+
+#[test]
+fn a_pair_derives_its_statistics_levels_and_band_exactly() {
+    let measure = |a, b, extra: &[&str]| {
+        let file = two_point_raw(a, b);
+        ok(&with(
+            &[
+                "measure",
+                &file.arg(),
+                "--signal",
+                "v(a)",
+                "--minus",
+                "v(b)",
+            ],
+            extra,
+        ))
+        .1
+    };
+    let mean = measure([1.0, -1.0], [-TINY, -TINY], &[]);
+    assert_eq!(mean["mean"], json!(TINY));
+    let peak = measure([1.0, 1.0], [TINY, -5.0 * TINY], &[]);
+    assert_eq!(peak["peak_to_peak"], json!(6.0 * TINY));
+    let tolerance = (2.0 * TINY).to_string();
+    let settled = measure(
+        [1.0, 1.0],
+        [-TINY, -TINY],
+        &["--settling-target", "1", "--settling-tol", &tolerance],
+    );
+    assert_eq!(settled["settling_time"], json!(0.0));
+
+    let file = two_point_raw([1.0, 1.0], [TINY, -5.0 * TINY]);
+    let (text, slew) = ok(&["slew", &file.arg(), "--signal", "v(a)", "--minus", "v(b)"]);
+    assert_eq!(slew["direction"], json!("rising"), "{text}");
+    assert_eq!(slew["transition_time"], json!(0.8), "{text}");
+}
+
+#[test]
+fn an_event_window_of_a_pair_stays_inside_its_overlap() {
+    let file = Scratch::write(
+        "overlap.vcd",
+        "$timescale 1 ns $end\n$scope module top $end\n\
+         $var real 64 $ a $end\n$var real 64 % b $end\n$upscope $end\n$enddefinitions $end\n\
+         $dumpvars\nr0 $\nr1 %\n$end\n#1 r1 %\n#2 r4 $\n#3 r1 %\n#4 r4 $\n#5 r3 %\n#6 r0 $\n",
+    );
+    let path = file.arg();
+    for args in [
+        vec!["crossings", &path, "--signal", "top.a", "--minus", "top.b"],
+        vec!["period", &path, "--signal", "top.a", "--minus", "top.b"],
+    ] {
+        err(
+            &with(&args, &["--threshold", "0", "--end", "6"]),
+            1,
+            "invalid_window",
+        );
+    }
+    err(
+        &[
+            "delay",
+            &path,
+            "--trigger",
+            "top.a",
+            "--trigger-minus",
+            "top.b",
+            "--trigger-threshold",
+            "0",
+            "--response",
+            "top.a",
+            "--response-threshold",
+            "1",
+            "--end",
+            "6",
+        ],
+        1,
+        "invalid_window",
+    );
+}

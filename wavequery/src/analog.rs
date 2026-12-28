@@ -7,6 +7,12 @@
 //! so the measurements need no reader. Each treats the window as part of the
 //! signal: an edge that falls between samples is interpolated, and so is a
 //! crossing on its segment.
+//!
+//! The samples are stored `f64` numbers, or the exact values of a pair of
+//! signals: their difference or their mean, which a rounded slice could not
+//! hold. [`Waveform::pair`] builds one from two waveforms, and every
+//! measurement then decides on the exact value and rounds once when it
+//! reports.
 
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive};
@@ -15,21 +21,128 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-/// A sampled signal, linear between adjacent samples.
-#[derive(Clone, Copy, Debug)]
-pub struct Waveform<'a> {
-    time: &'a [f64],
-    value: &'a [f64],
+/// A sample of a [`Waveform`]: a stored number, or a value kept exact.
+pub trait Sample: Copy + fmt::Debug {
+    /// Whether values derived from the samples (statistics, levels taken from
+    /// the signal and settling bands) stay exact until they are compared or
+    /// reported.
+    const EXACT: bool;
+    /// The exact value of the sample.
+    fn exact(&self) -> BigRational;
+    /// The value rounded to floating point.
+    fn rounded(&self) -> f64;
+    /// Whether the sample is a finite number.
+    fn is_finite(&self) -> bool;
+    /// Orders two samples exactly.
+    fn compare(&self, other: &Self) -> Ordering;
+    /// Orders the sample against a level, which a width may have made
+    /// infinite: a finite sample is below positive infinity and above
+    /// negative infinity.
+    fn against(&self, level: f64) -> Ordering;
+    /// The value at `t` on a segment when every floating-point step of the
+    /// evaluation is exact, as the rational evaluation gives it. `None` sends
+    /// the caller to that path.
+    fn interpolated(t: f64, segment: (f64, f64, Self, Self)) -> Option<f64>;
+    /// The time at which a segment reaches `level`, when every floating-point
+    /// step of the evaluation is exact. `None` sends the caller to the
+    /// rational path.
+    fn crossing_time(level: f64, segment: (Self, Self, f64, f64)) -> Option<f64>;
 }
 
-impl<'a> Waveform<'a> {
+impl Sample for f64 {
+    const EXACT: bool = false;
+
+    fn exact(&self) -> BigRational {
+        rational(*self)
+    }
+
+    fn rounded(&self) -> f64 {
+        *self
+    }
+
+    fn is_finite(&self) -> bool {
+        f64::is_finite(*self)
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        self.partial_cmp(other).unwrap_or(Ordering::Equal)
+    }
+
+    fn against(&self, level: f64) -> Ordering {
+        self.partial_cmp(&level).unwrap_or(Ordering::Equal)
+    }
+
+    fn interpolated(t: f64, segment: (f64, f64, Self, Self)) -> Option<f64> {
+        exact_in_floats(t, segment)
+    }
+
+    fn crossing_time(level: f64, segment: (Self, Self, f64, f64)) -> Option<f64> {
+        exact_in_floats(level, segment)
+    }
+}
+
+/// A sample whose exact value is kept: one of a pair of signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Exact<'a>(&'a BigRational);
+
+impl Sample for Exact<'_> {
+    const EXACT: bool = true;
+
+    fn exact(&self) -> BigRational {
+        self.0.clone()
+    }
+
+    fn rounded(&self) -> f64 {
+        // The difference of two finite samples can exceed the finite range.
+        self.0.to_f64().unwrap_or_else(|| {
+            if self.0.is_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        })
+    }
+
+    fn is_finite(&self) -> bool {
+        true
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        self.0.cmp(other.0)
+    }
+
+    fn against(&self, level: f64) -> Ordering {
+        if level.is_infinite() {
+            0.0_f64.total_cmp(&level)
+        } else {
+            self.0.cmp(&rational(level))
+        }
+    }
+
+    fn interpolated(_t: f64, _segment: (f64, f64, Self, Self)) -> Option<f64> {
+        None
+    }
+
+    fn crossing_time(_level: f64, _segment: (Self, Self, f64, f64)) -> Option<f64> {
+        None
+    }
+}
+
+/// A sampled signal, linear between adjacent samples.
+#[derive(Clone, Copy, Debug)]
+pub struct Waveform<'a, S: Sample = f64> {
+    time: &'a [f64],
+    value: &'a [S],
+}
+
+impl<'a, S: Sample> Waveform<'a, S> {
     /// Pairs each time in `time` with the value at the same index of `value`.
     ///
     /// Times must be strictly increasing and every number finite; any other
     /// pair is an error. Fewer than two samples is accepted: such a signal
     /// has no crossing, and no window longer than a point lies inside its
     /// range.
-    pub fn new(time: &'a [f64], value: &'a [f64]) -> Result<Self, Error> {
+    pub fn new(time: &'a [f64], value: &'a [S]) -> Result<Self, Error> {
         if time.len() != value.len() {
             return Err(Error::LengthMismatch {
                 time: time.len(),
@@ -37,7 +150,7 @@ impl<'a> Waveform<'a> {
             });
         }
         let mut previous = f64::NEG_INFINITY;
-        for (index, (&t, &v)) in time.iter().zip(value).enumerate() {
+        for (index, (&t, v)) in time.iter().zip(value).enumerate() {
             if !t.is_finite() || !v.is_finite() {
                 return Err(Error::NonFiniteSample(index));
             }
@@ -49,13 +162,9 @@ impl<'a> Waveform<'a> {
         Ok(Self { time, value })
     }
 
-    pub(crate) fn sample_times(&self) -> &[f64] {
+    /// The times of the samples, strictly increasing.
+    pub fn time(&self) -> &[f64] {
         self.time
-    }
-
-    /// The sample times and values of the whole signal.
-    pub(crate) fn parts(&self) -> (&[f64], &[f64]) {
-        (self.time, self.value)
     }
 
     /// The value at `time`, interpolated linearly between its neighbouring
@@ -63,7 +172,7 @@ impl<'a> Waveform<'a> {
     pub fn value_at(&self, time: f64) -> Option<f64> {
         let next = self.time.partition_point(|&t| t < time);
         if self.time.get(next) == Some(&time) {
-            return Some(self.value[next]);
+            return Some(self.value[next].rounded());
         }
         if next == 0 || next == self.time.len() {
             return None;
@@ -80,13 +189,13 @@ impl<'a> Waveform<'a> {
     fn exact_at(&self, at: TimeBound<'_>) -> Option<BigRational> {
         let next = self.time.partition_point(|&t| TimeBound::Binary(t) < at);
         if TimeBound::Binary(*self.time.get(next)?) == at {
-            return Some(rational(self.value[next]));
+            return Some(self.value[next].exact());
         }
         (next > 0).then(|| exact_value_at(&at.rational(), self.segment(next)))
     }
 
     /// Find the first minimum and maximum in a validated window. Compare
-    /// interior samples as floats and window edges exactly, so a rounded
+    /// interior samples exactly and window edges exactly, so a rounded
     /// tie cannot change the winning coordinate.
     pub(crate) fn exact_extrema(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Extrema {
         let first = self
@@ -100,18 +209,18 @@ impl<'a> Waveform<'a> {
         if first < last {
             let (mut low, mut high) = (first, first);
             for i in first + 1..last {
-                if self.value[i] < self.value[low] {
+                if self.value[i].compare(&self.value[low]) == Ordering::Less {
                     low = i;
                 }
-                if self.value[i] > self.value[high] {
+                if self.value[i].compare(&self.value[high]) == Ordering::Greater {
                     high = i;
                 }
             }
-            let candidate = rational(self.value[low]);
+            let candidate = self.value[low].exact();
             if candidate < min.1 {
                 min = (self.time[low], candidate);
             }
-            let candidate = rational(self.value[high]);
+            let candidate = self.value[high].exact();
             if candidate > max.1 {
                 max = (self.time[high], candidate);
             }
@@ -131,7 +240,7 @@ impl<'a> Waveform<'a> {
     }
 
     /// A search for the times at which the signal crosses `threshold`.
-    pub fn crossings(&self, threshold: f64) -> Crossings<'a> {
+    pub fn crossings(&self, threshold: f64) -> Crossings<'a, S> {
         Crossings {
             waveform: *self,
             threshold,
@@ -152,6 +261,9 @@ impl<'a> Waveform<'a> {
     /// Statistics over a window whose bounds can retain exact decimal coordinates.
     pub fn stats_in(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Result<Stats, Error> {
         self.check_window(start, end)?;
+        if S::EXACT {
+            return Ok(self.exact_stats(start, end));
+        }
         let mut corners = self.indexed_corners(start, end);
         let first = corners.next().expect("validated window has a corner").value;
         let (min, max) = corners.clone().fold((first, first), |(min, max), corner| {
@@ -206,6 +318,54 @@ impl<'a> Waveform<'a> {
         })
     }
 
+    /// The statistics of exact samples, each rounded once.
+    fn exact_stats(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> Stats {
+        let extrema = self.exact_extrema(start, end);
+        let (min, max) = (extrema.min.1, extrema.max.1);
+        let (mean, mean_square) = self.exact_moments(start, end);
+        let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
+        Stats {
+            min: nearest(&min),
+            max: nearest(&max),
+            peak_to_peak: nearest(&(&max - &min)),
+            mean: nearest(&mean),
+            rms: square_root(&mean_square),
+        }
+    }
+
+    /// The exact mean and mean square over a validated window.
+    pub(crate) fn exact_moments(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+    ) -> (BigRational, BigRational) {
+        let mut corners = self.indexed_corners(start, end).map(|corner| {
+            let value = self.exact_at(corner.time).expect("corner in the window");
+            (corner.time.rational().into_owned(), value)
+        });
+        let (mut t0, mut a) = corners.next().expect("validated window has a corner");
+        let (mut areas, mut squares) = (Vec::new(), Vec::new());
+        for (t, b) in corners {
+            let width = &t - &t0;
+            areas.push(&width * (&a + &b));
+            squares.push(&width * (&a * &a + &a * &b + &b * &b));
+            (t0, a) = (t, b);
+        }
+        if areas.is_empty() {
+            let square = &a * &a;
+            return (a, square);
+        }
+        let duration = start.duration_to(end);
+        let whole = |parts: i32| &duration * BigRational::from_integer(parts.into());
+        (total(areas) / whole(2), total(squares) / whole(3))
+    }
+
+    /// Each sample less `level`, exactly: the signal reaches `level` where
+    /// these reach zero.
+    fn less(&self, level: &BigRational) -> Vec<BigRational> {
+        self.value.iter().map(|v| v.exact() - level).collect()
+    }
+
     /// The earliest time in the closed window `[start, end]` from which the
     /// signal stays within `tolerance` of `target` until `end`.
     ///
@@ -239,7 +399,7 @@ impl<'a> Waveform<'a> {
         end: TimeBound<'_>,
         target: f64,
         tolerance: f64,
-    ) -> Result<Option<SettlingEntry>, Error> {
+    ) -> Result<Option<SettlingEntry<S>>, Error> {
         self.check_window(start, end)?;
         if !target.is_finite() {
             return Err(Error::NonFiniteLevel(target));
@@ -247,7 +407,69 @@ impl<'a> Waveform<'a> {
         if !tolerance.is_finite() || tolerance < 0.0 {
             return Err(Error::NegativeWidth(tolerance));
         }
-        let (low, high) = (target - tolerance, target + tolerance);
+        if S::EXACT {
+            return Ok(
+                self.moved_settling(start, end, target, tolerance, |entry| match entry {
+                    SettlingEntry::WindowStart => SettlingEntry::WindowStart,
+                    SettlingEntry::BandEntry(event) => SettlingEntry::BandEntry(event.detach()),
+                }),
+            );
+        }
+        Ok(self.settled_within(start, end, target - tolerance, target + tolerance))
+    }
+
+    /// The settling entry of a validated window, decided on exact values.
+    /// `target ± tolerance` need not be an `f64`, so the signal is moved
+    /// instead of the band.
+    fn moved_settling<R>(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        target: f64,
+        tolerance: f64,
+        read: impl FnOnce(SettlingEntry<Exact<'_>>) -> R,
+    ) -> Option<R> {
+        let moved = self.less(&rational(target));
+        let samples: Vec<Exact<'_>> = moved.iter().map(Exact).collect();
+        let moved = Waveform {
+            time: self.time,
+            value: &samples,
+        };
+        moved
+            .settled_within(start, end, -tolerance, tolerance)
+            .map(read)
+    }
+
+    /// [`Self::settling_time`] with the entry unrounded as well, to compare
+    /// with a deadline. The level and width are those `settling_time` has
+    /// already accepted.
+    pub(crate) fn exact_settling_time(
+        &self,
+        start: f64,
+        end: f64,
+        target: f64,
+        tolerance: f64,
+    ) -> Option<(f64, BigRational)> {
+        self.moved_settling(
+            TimeBound::Binary(start),
+            TimeBound::Binary(end),
+            target,
+            tolerance,
+            |entry| match entry {
+                SettlingEntry::WindowStart => (start, rational(start)),
+                SettlingEntry::BandEntry(event) => (event.time(), event.exact_time()),
+            },
+        )
+    }
+
+    /// The last entry into `[low, high]` of a validated window.
+    fn settled_within(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        low: f64,
+        high: f64,
+    ) -> Option<SettlingEntry<S>> {
         let (mut settled, mut previous) = (None, None);
         for corner in self.indexed_corners(start, end) {
             if self.in_band(corner, low, high) {
@@ -264,7 +486,7 @@ impl<'a> Waveform<'a> {
             }
             previous = Some(corner.time.rounded());
         }
-        Ok(settled)
+        settled
     }
 
     /// The first transition between two levels in the closed window
@@ -305,7 +527,7 @@ impl<'a> Waveform<'a> {
         start: f64,
         end: f64,
         spec: &TransitionSpec,
-    ) -> Result<Transition, Error> {
+    ) -> Result<Transition<S>, Error> {
         self.transition_in(TimeBound::Binary(start), TimeBound::Binary(end), spec)
     }
 
@@ -316,7 +538,7 @@ impl<'a> Waveform<'a> {
         start: TimeBound<'_>,
         end: TimeBound<'_>,
         spec: &TransitionSpec,
-    ) -> Result<Transition, Error> {
+    ) -> Result<Transition<S>, Error> {
         let (low_fraction, high_fraction) = spec.fractions;
         if !(0.0 < low_fraction && low_fraction < high_fraction && high_fraction < 1.0) {
             return Err(Error::Fractions {
@@ -336,6 +558,9 @@ impl<'a> Waveform<'a> {
         }
         self.check_window(start, end)?;
 
+        if S::EXACT {
+            return self.exact_transition(start, end, spec);
+        }
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
             None => {
@@ -355,13 +580,68 @@ impl<'a> Waveform<'a> {
             Some(reason) => Err(reason),
             None => {
                 let at = |fraction| linear_at(fraction, 0.0, 1.0, low, high);
-                let thresholds = (at(low_fraction), at(high_fraction));
-                self.first_edge(start, end, thresholds, directions)?
+                let (low, high) = (at(low_fraction), at(high_fraction));
+                self.first_edge((self, low), (self, high), start, end, directions)?
+                    .map(|found| found.edge(low, high, (high - low).abs(), |event| event))
             }
         };
         Ok(Transition {
             low_level: low,
             high_level: high,
+            edge,
+        })
+    }
+
+    /// [`Self::transition_in`] on exact samples, with the levels and
+    /// thresholds kept exact.
+    fn exact_transition(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        spec: &TransitionSpec,
+    ) -> Result<Transition<S>, Error> {
+        let (low_fraction, high_fraction) = spec.fractions;
+        let ((low, high), directions, unusable): (_, &[Edge], _) = match spec.levels {
+            Some((low, high)) => (
+                (rational(low), rational(high)),
+                &[Edge::Rising, Edge::Falling],
+                None,
+            ),
+            None => {
+                let extrema = self.exact_extrema(start, end);
+                let unusable = extrema.no_step();
+                let (first, last) = (extrema.initial, extrema.final_value);
+                if last > first {
+                    ((first, last), &[Edge::Rising], unusable)
+                } else {
+                    ((last, first), &[Edge::Falling], unusable)
+                }
+            }
+        };
+        let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
+        let edge = match unusable {
+            Some(reason) => Err(reason),
+            None => {
+                let at = |fraction| &low + rational(fraction) * (&high - &low);
+                let (from, to) = (at(low_fraction), at(high_fraction));
+                let (moved_from, moved_to) = (self.less(&from), self.less(&to));
+                let from_samples: Vec<Exact<'_>> = moved_from.iter().map(Exact).collect();
+                let to_samples: Vec<Exact<'_>> = moved_to.iter().map(Exact).collect();
+                let moved = |value| Waveform {
+                    time: self.time,
+                    value,
+                };
+                let (below, above) = (moved(&from_samples), moved(&to_samples));
+                self.first_edge((&below, 0.0), (&above, 0.0), start, end, directions)?
+                    .map(|found| {
+                        let height = nearest(&(&to - &from));
+                        found.edge(nearest(&from), nearest(&to), height, EventTime::detach)
+                    })
+            }
+        };
+        Ok(Transition {
+            low_level: nearest(&low),
+            high_level: nearest(&high),
             edge,
         })
     }
@@ -474,49 +754,26 @@ impl<'a> Waveform<'a> {
         })
     }
 
-    /// The spectrum of the signal over the window `[start, end]`, as
-    /// [`spectrum::analyze`] measures it.
-    ///
-    /// The window is one period of the signal: the record is resampled at
-    /// equal intervals from `start` inclusive to `end` exclusive, and the
-    /// harmonics of a fundamental, supplied or detected, are measured on its
-    /// discrete Fourier transform together with the distortion, noise and
-    /// spurious figures of [`crate::spectrum`]. Times are in the axis units
-    /// of the signal, and so are the inverse of every frequency.
-    pub fn spectrum(
-        &self,
-        start: f64,
-        end: f64,
-        spec: &crate::spectrum::Spec,
-    ) -> Result<crate::spectrum::Spectrum, crate::spectrum::Error> {
-        crate::spectrum::analyze(self, start, end, spec)
-    }
-
     /// The edge in one of `directions` that completes first in the window.
-    fn first_edge(
+    /// The low and high threshold each come with the waveform to search for
+    /// it.
+    fn first_edge<T: Sample>(
         &self,
+        low: (&Waveform<'_, T>, f64),
+        high: (&Waveform<'_, T>, f64),
         start: TimeBound<'_>,
         end: TimeBound<'_>,
-        (low, high): (f64, f64),
         directions: &[Edge],
-    ) -> Result<Result<TransitionEdge, NoTransition>, Error> {
-        let mut best: Option<(BigRational, TransitionEdge)> = None;
+    ) -> Result<Result<FoundEdge<T>, NoTransition>, Error> {
+        let mut best: Option<(BigRational, FoundEdge<T>)> = None;
         let (mut low_crossed, mut high_crossed) = (false, false);
         for &direction in directions {
-            let (from_level, to_level) = match direction {
-                Edge::Falling => (high, low),
-                _ => (low, high),
-            };
-            let search = |level| -> Result<_, Error> {
-                let mut crossings = self.crossings(level).edge(direction).iter()?;
-                Ok(std::iter::from_fn(move || crossings.next_crossing())
-                    .skip_while(move |event| event.compare_bound(start).is_lt())
-                    .take_while(move |event| !event.compare_bound(end).is_gt()))
-            };
-            let mut departures = search(from_level)?.peekable();
-            let mut departure: Option<EventTime> = None;
+            let falling = direction == Edge::Falling;
+            let (from, to) = if falling { (high, low) } else { (low, high) };
+            let mut departures = edges_in(from, direction, start, end)?.peekable();
+            let mut departure: Option<EventTime<T>> = None;
             let mut arrived = false;
-            for arrival in search(to_level)? {
+            for arrival in edges_in(to, direction, start, end)? {
                 arrived = true;
                 let arrival_time = arrival.exact_time();
                 while let Some(event) = departures.next_if(|d| d.exact_time() <= arrival_time) {
@@ -529,23 +786,19 @@ impl<'a> Waveform<'a> {
                     let transition_time = (&arrival_time - departure.exact_time())
                         .to_f64()
                         .expect("duration converts to floating point");
-                    let edge = TransitionEdge {
+                    let found = FoundEdge {
                         direction,
-                        from_level,
-                        to_level,
                         from: departure,
                         to: arrival,
                         transition_time,
-                        average_slope: (to_level - from_level) / transition_time,
                     };
-                    best = Some((arrival_time, edge));
+                    best = Some((arrival_time, found));
                 }
                 break;
             }
             let departed = departure.is_some() || departures.next().is_some();
-            let (from_is_low, to_is_low) = (from_level == low, to_level == low);
-            low_crossed |= (from_is_low && departed) || (to_is_low && arrived);
-            high_crossed |= (!from_is_low && departed) || (!to_is_low && arrived);
+            low_crossed |= if falling { arrived } else { departed };
+            high_crossed |= if falling { departed } else { arrived };
         }
         Ok(match best {
             Some((_, edge)) => Ok(edge),
@@ -560,12 +813,15 @@ impl<'a> Waveform<'a> {
     }
 
     /// Whether the signal is within `[low, high]` at `corner`, bounds
-    /// included. Between samples the decision is made exactly on the original
-    /// segment, not on a rounded interpolated value or crossing time.
+    /// included. Between samples, and at a sample that is kept exact, the
+    /// decision is made exactly, not on a rounded interpolated value or
+    /// crossing time.
     fn in_band(&self, corner: Corner<'_>, low: f64, high: f64) -> bool {
-        let (t, v, next) = (corner.time, corner.value, corner.next);
+        let (t, next) = (corner.time, corner.next);
         if next == 0 || t == TimeBound::Binary(self.time[next]) {
-            return low <= v && v <= high;
+            let sample = &self.value[next];
+            return sample.against(low) != Ordering::Less
+                && sample.against(high) != Ordering::Greater;
         }
         let segment = self.segment(next);
         let at = t.rational();
@@ -576,10 +832,14 @@ impl<'a> Waveform<'a> {
     /// When the signal, out of band at `from` and in band at the corner
     /// `to`, entered the band. Both corners lie on the segment that ends at
     /// sample `to.next`.
-    fn band_entry(&self, from: f64, to: Corner<'_>, low: f64, high: f64) -> EventTime {
+    fn band_entry(&self, from: f64, to: Corner<'_>, low: f64, high: f64) -> EventTime<S> {
         let next = to.next;
         let (t0, t1, v0, v1) = self.segment(next);
-        let edge = if v0 > v1 { high } else { low };
+        let edge = if v0.compare(&v1) == Ordering::Greater {
+            high
+        } else {
+            low
+        };
         let mut entry = EventTime::interpolate(t0, t1, v0, v1, edge);
         entry.rounded = entry.rounded.clamp(from, to.time.rounded());
         entry
@@ -606,10 +866,10 @@ impl<'a> Waveform<'a> {
     fn interpolate(&self, next: usize, time: f64) -> f64 {
         let segment = self.segment(next);
         if time == segment.0 {
-            return segment.2;
+            return segment.2.rounded();
         }
         if time == segment.1 {
-            return segment.3;
+            return segment.3.rounded();
         }
         // Round only the final value, as the crossing search does, so a
         // point measurement agrees with the crossing at the same coordinate.
@@ -617,7 +877,7 @@ impl<'a> Waveform<'a> {
     }
 
     /// Endpoints of the segment ending at sample `next` (which has a predecessor).
-    fn segment(&self, next: usize) -> (f64, f64, f64, f64) {
+    fn segment(&self, next: usize) -> (f64, f64, S, S) {
         (
             self.time[next - 1],
             self.time[next],
@@ -636,7 +896,7 @@ impl<'a> Waveform<'a> {
         let last = self.time.partition_point(|&t| TimeBound::Binary(t) <= end);
         let inside = (first..last).map(|next| Corner {
             time: TimeBound::Binary(self.time[next]),
-            value: self.value[next],
+            value: self.value[next].rounded(),
             next,
         });
         let boundary = |time, next| {
@@ -652,6 +912,52 @@ impl<'a> Waveform<'a> {
         let tail = (start < end && TimeBound::Binary(self.time[last - 1]) != end)
             .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
+    }
+}
+
+/// The crossings of a level in one direction inside the closed window.
+fn edges_in<'a, 'w: 'a, T: Sample + 'a>(
+    (wave, level): (&Waveform<'w, T>, f64),
+    direction: Edge,
+    start: TimeBound<'a>,
+    end: TimeBound<'a>,
+) -> Result<impl Iterator<Item = EventTime<T>> + 'a, Error> {
+    let mut crossings = wave.crossings(level).edge(direction).iter()?;
+    Ok(std::iter::from_fn(move || crossings.next_crossing())
+        .skip_while(move |event| event.compare_bound(start).is_lt())
+        .take_while(move |event| !event.compare_bound(end).is_gt()))
+}
+
+/// An edge as [`Waveform::first_edge`] found it, on the waveforms it searched.
+struct FoundEdge<T: Sample> {
+    direction: Edge,
+    from: EventTime<T>,
+    to: EventTime<T>,
+    transition_time: f64,
+}
+
+impl<T: Sample> FoundEdge<T> {
+    /// The edge between the thresholds `low` and `high`, `height` apart.
+    fn edge<S: Sample>(
+        self,
+        low: f64,
+        high: f64,
+        height: f64,
+        event: impl Fn(EventTime<T>) -> EventTime<S>,
+    ) -> TransitionEdge<S> {
+        let (from_level, to_level, rise) = match self.direction {
+            Edge::Falling => (high, low, -height),
+            _ => (low, high, height),
+        };
+        TransitionEdge {
+            direction: self.direction,
+            from_level,
+            to_level,
+            from: event(self.from),
+            to: event(self.to),
+            transition_time: self.transition_time,
+            average_slope: rise / self.transition_time,
+        }
     }
 }
 
@@ -720,18 +1026,18 @@ impl Default for TransitionSpec {
 
 /// The answer of [`Waveform::transition`].
 #[derive(Clone, Copy, Debug)]
-pub struct Transition {
+pub struct Transition<S: Sample = f64> {
     /// The low level that was used.
     pub low_level: f64,
     /// The high level that was used.
     pub high_level: f64,
     /// The measured edge, or why there is none.
-    pub edge: Result<TransitionEdge, NoTransition>,
+    pub edge: Result<TransitionEdge<S>, NoTransition>,
 }
 
 /// One complete edge, from one threshold to the other.
 #[derive(Clone, Copy, Debug)]
-pub struct TransitionEdge {
+pub struct TransitionEdge<S: Sample = f64> {
     /// [`Edge::Rising`] or [`Edge::Falling`], never [`Edge::Either`].
     pub direction: Edge,
     /// The threshold the edge leaves: the low one when rising.
@@ -739,9 +1045,9 @@ pub struct TransitionEdge {
     /// The threshold the edge reaches.
     pub to_level: f64,
     /// When the signal crosses `from_level`.
-    pub from: EventTime,
+    pub from: EventTime<S>,
     /// When the signal crosses `to_level`.
-    pub to: EventTime,
+    pub to: EventTime<S>,
     /// The time between the two crossings, rounded once from their exact
     /// positions, so it can differ from `to.time() - from.time()`.
     pub transition_time: f64,
@@ -877,24 +1183,123 @@ fn root_fraction(weight: BigRational) -> f64 {
     scaled.to_f64().expect("scaled fraction").sqrt() * f64::MIN_POSITIVE
 }
 
+/// Sum in pairs, which keeps the denominators of the partial sums small.
+fn total(mut parts: Vec<BigRational>) -> BigRational {
+    while parts.len() > 1 {
+        let mut pairs = parts.into_iter();
+        parts = std::iter::from_fn(|| {
+            let first = pairs.next()?;
+            Some(match pairs.next() {
+                Some(second) => first + second,
+                None => first,
+            })
+        })
+        .collect();
+    }
+    parts.pop().unwrap_or_else(|| rational(0.0))
+}
+
+/// The square root of a nonnegative exact value whose own `f64` may overflow
+/// or underflow.
+fn square_root(value: &BigRational) -> f64 {
+    if !value.is_positive() {
+        return 0.0;
+    }
+    // Take out an even power of two, and put half of it back on the root.
+    let exponent = (value.numer().bits() as i64 - value.denom().bits() as i64) / 2;
+    let shift = (2 * exponent.unsigned_abs()) as usize;
+    let (mut numer, mut denom) = (value.numer().clone(), value.denom().clone());
+    if exponent >= 0 {
+        denom <<= shift;
+    } else {
+        numer <<= shift;
+    }
+    let scaled = BigRational::new_raw(numer, denom);
+    let root = scaled.to_f64().expect("scaled value").sqrt();
+    let half = (exponent / 2) as i32;
+    nearest_root(
+        value,
+        root * 2.0_f64.powi(half) * 2.0_f64.powi(exponent as i32 - half),
+    )
+}
+
+/// The `f64` nearest the square root of a positive `value`, from an estimate
+/// a few steps from it. Each step is decided on the exact square of the
+/// midpoint between two adjacent numbers, and a tie goes to the even one.
+fn nearest_root(value: &BigRational, estimate: f64) -> f64 {
+    // The number after `MAX`, for the midpoint at which a root overflows.
+    let exact = |x: f64| {
+        if x.is_finite() {
+            rational(x)
+        } else {
+            // `MAX` plus its last place: 2 to the 1024.
+            rational(f64::MAX) + rational(2.0_f64.powi(971))
+        }
+    };
+    let against_midpoint = |a: f64, b: f64| {
+        let midpoint = (exact(a) + exact(b)) / rational(2.0);
+        value.cmp(&(&midpoint * &midpoint))
+    };
+    let mut root = estimate.min(f64::MAX);
+    loop {
+        let odd = root.to_bits() & 1 == 1;
+        if root.is_finite() {
+            let next = f64::from_bits(root.to_bits() + 1);
+            let order = against_midpoint(root, next);
+            if order.is_gt() || (order.is_eq() && odd) {
+                root = next;
+                continue;
+            }
+        }
+        if root > 0.0 {
+            let previous = f64::from_bits(root.to_bits() - 1);
+            let order = against_midpoint(previous, root);
+            if order.is_lt() || (order.is_eq() && odd) {
+                root = previous;
+                continue;
+            }
+        }
+        return root;
+    }
+}
+
 /// Exact rational value of a finite binary sample or coordinate.
 fn rational(value: f64) -> BigRational {
     BigRational::from_float(value).expect("finite waveform coordinate or value")
 }
 
 /// Evaluate the segment without rounding its slope or the requested offset.
-fn exact_value_at(t: &BigRational, (t0, t1, v0, v1): (f64, f64, f64, f64)) -> BigRational {
-    let (t0, v0) = (rational(t0), rational(v0));
-    let offset = (t - &t0) * (rational(v1) - &v0) / (rational(t1) - t0);
-    v0 + offset
+fn exact_value_at<S: Sample>(t: &BigRational, segment: (f64, f64, S, S)) -> BigRational {
+    exact_inverse(t, segment)
 }
 
 /// The value at `t` on a segment, rounded once from the exact result.
-fn interpolated(t: f64, segment: (f64, f64, f64, f64)) -> f64 {
-    exact_in_floats(t, segment).unwrap_or_else(|| {
+fn interpolated<S: Sample>(t: f64, segment: (f64, f64, S, S)) -> f64 {
+    S::interpolated(t, segment).unwrap_or_else(|| {
         exact_value_at(&rational(t), segment)
             .to_f64()
             .expect("value between finite samples")
+    })
+}
+
+/// Invert a segment exactly: the coordinate at which it reaches `level`,
+/// on either axis.
+fn exact_inverse<S: Sample, T: Sample>(
+    level: &BigRational,
+    (x0, x1, y0, y1): (S, S, T, T),
+) -> BigRational {
+    let (x0, y0) = (x0.exact(), y0.exact());
+    let offset = (level - &x0) * (y1.exact() - &y0) / (x1.exact() - &x0);
+    y0 + offset
+}
+
+/// The time at which a segment reaches `level`, rounded once from the exact
+/// result.
+fn crossing_time<S: Sample>(level: f64, segment: (S, S, f64, f64)) -> f64 {
+    S::crossing_time(level, segment).unwrap_or_else(|| {
+        exact_inverse(&rational(level), segment)
+            .to_f64()
+            .expect("time between finite samples")
     })
 }
 
@@ -935,7 +1340,11 @@ fn exact_in_floats(t: f64, (t0, t1, v0, v1): (f64, f64, f64, f64)) -> Option<f64
     Some(if value == 0.0 { 0.0 } else { value })
 }
 
-fn compare_on_segment(t: &BigRational, segment: (f64, f64, f64, f64), level: f64) -> Ordering {
+fn compare_on_segment<S: Sample>(
+    t: &BigRational,
+    segment: (f64, f64, S, S),
+    level: f64,
+) -> Ordering {
     // A finite settling target plus or minus its tolerance can overflow.
     if level.is_infinite() {
         return 0.0_f64.total_cmp(&level);
@@ -998,14 +1407,14 @@ pub enum Edge {
 /// rising and a falling crossing at that timestamp. Touching from above
 /// and returning above gives no crossing.
 #[derive(Clone, Copy, Debug)]
-pub struct Crossings<'a> {
-    waveform: Waveform<'a>,
+pub struct Crossings<'a, S: Sample = f64> {
+    waveform: Waveform<'a, S>,
     threshold: f64,
     edge: Edge,
     hysteresis: f64,
 }
 
-impl<'a> Crossings<'a> {
+impl<'a, S: Sample> Crossings<'a, S> {
     /// Counts only crossings in `edge`; a new search counts both.
     pub fn edge(self, edge: Edge) -> Self {
         Self { edge, ..self }
@@ -1027,7 +1436,7 @@ impl<'a> Crossings<'a> {
 
     /// The crossing times in nondecreasing order. An error when `threshold` is
     /// not finite or the hysteresis is negative or not finite.
-    pub fn iter(self) -> Result<CrossingsIter<'a>, Error> {
+    pub fn iter(self) -> Result<CrossingsIter<'a, S>, Error> {
         let Self {
             waveform,
             threshold,
@@ -1040,15 +1449,21 @@ impl<'a> Crossings<'a> {
         if !hysteresis.is_finite() || hysteresis < 0.0 {
             return Err(Error::NegativeWidth(hysteresis));
         }
-        let (low, high) = (threshold - hysteresis, threshold + hysteresis);
-        let below = waveform.value.first().is_some_and(|&v| v <= low);
-        let above = waveform.value.first().is_some_and(|&v| v >= high);
+        // The band edges of exact samples need not be `f64` numbers.
+        let band = if S::EXACT {
+            let (level, width) = (rational(threshold), rational(hysteresis));
+            Band::Exact(Box::new((&level - &width, &level + &width)))
+        } else {
+            Band::Rounded(threshold - hysteresis, threshold + hysteresis)
+        };
+        let first = waveform.value.first();
+        let below = first.is_some_and(|v| band.below(v));
+        let above = first.is_some_and(|v| band.above(v));
         Ok(CrossingsIter {
             waveform,
             threshold,
             edge,
-            low,
-            high,
+            band,
             next: 0,
             below,
             above,
@@ -1056,14 +1471,38 @@ impl<'a> Crossings<'a> {
     }
 }
 
+/// The edges of the hysteresis band of a search.
+#[derive(Clone, Debug)]
+enum Band {
+    Rounded(f64, f64),
+    Exact(Box<(BigRational, BigRational)>),
+}
+
+impl Band {
+    /// Whether `value` is at or below the lower edge.
+    fn below<S: Sample>(&self, value: &S) -> bool {
+        match self {
+            Self::Rounded(low, _) => value.against(*low) != Ordering::Greater,
+            Self::Exact(edges) => value.exact() <= edges.0,
+        }
+    }
+
+    /// Whether `value` is at or above the upper edge.
+    fn above<S: Sample>(&self, value: &S) -> bool {
+        match self {
+            Self::Rounded(_, high) => value.against(*high) != Ordering::Less,
+            Self::Exact(edges) => value.exact() >= edges.1,
+        }
+    }
+}
+
 /// The crossings of one search, in time order. Created by [`Crossings::iter`].
 #[derive(Clone, Debug)]
-pub struct CrossingsIter<'a> {
-    waveform: Waveform<'a>,
+pub struct CrossingsIter<'a, S: Sample = f64> {
+    waveform: Waveform<'a, S>,
     threshold: f64,
     edge: Edge,
-    low: f64,
-    high: f64,
+    band: Band,
     next: usize,
     below: bool,
     above: bool,
@@ -1071,37 +1510,40 @@ pub struct CrossingsIter<'a> {
 
 /// Where the final uninterrupted interval within the settling band begins.
 #[derive(Clone, Copy, Debug)]
-pub enum SettlingEntry {
+pub enum SettlingEntry<S: Sample = f64> {
     /// The entire window, including its requested start, is in band.
     WindowStart,
     /// The signal entered the band on this segment inside the window.
-    BandEntry(EventTime),
+    BandEntry(EventTime<S>),
 }
 
 /// An analog event time, with the original segment for interpolated events.
 #[derive(Clone, Copy, Debug)]
-pub struct EventTime {
+pub struct EventTime<S: Sample = f64> {
     rounded: f64,
-    segment: Option<LevelCrossing>,
+    segment: Option<LevelCrossing<S>>,
+    /// Without a segment, where the exact time lies against `rounded`.
+    residue: Ordering,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct LevelCrossing {
+struct LevelCrossing<S: Sample> {
     t0: f64,
     t1: f64,
-    v0: f64,
-    v1: f64,
+    v0: S,
+    v1: S,
     level: f64,
 }
 
-impl EventTime {
-    fn interpolate(t0: f64, t1: f64, v0: f64, v1: f64, level: f64) -> Self {
+impl<S: Sample> EventTime<S> {
+    fn interpolate(t0: f64, t1: f64, v0: S, v1: S, level: f64) -> Self {
         // Invert the original segment exactly and round only the resulting
         // coordinate. Rounding the fraction first can move an exact crossing
         // by a whole tick or even outside its own point window.
-        let rounded = interpolated(level, (v0, v1, t0, t1));
+        let rounded = crossing_time(level, (v0, v1, t0, t1));
         Self {
             rounded,
+            residue: Ordering::Equal,
             segment: Some(LevelCrossing {
                 t0,
                 t1,
@@ -1117,8 +1559,20 @@ impl EventTime {
         self.rounded
     }
 
+    /// The same event without its segment, which may borrow samples that do
+    /// not outlive the search. It still orders exactly against every `f64`.
+    fn detach<T: Sample>(self) -> EventTime<T> {
+        EventTime {
+            rounded: self.rounded,
+            segment: None,
+            residue: self.exact_time().cmp(&rational(self.rounded)),
+        }
+    }
+
     /// The position of the event on its original segment, without rounding.
-    fn exact_time(self) -> BigRational {
+    /// An edge of a pair measured between levels taken from the signal holds
+    /// no segment and gives the rounded time.
+    pub fn exact_time(self) -> BigRational {
         match self.segment {
             Some(LevelCrossing {
                 t0,
@@ -1126,7 +1580,7 @@ impl EventTime {
                 v0,
                 v1,
                 level,
-            }) => exact_value_at(&rational(level), (v0, v1, t0, t1)),
+            }) => exact_inverse(&rational(level), (v0, v1, t0, t1)),
             None => rational(self.rounded),
         }
     }
@@ -1162,7 +1616,7 @@ impl EventTime {
             level,
         }) = self.segment
         else {
-            return rational(self.rounded).cmp(at);
+            return rational(self.rounded).cmp(at).then(self.residue);
         };
         if at < &rational(t0) {
             return Ordering::Greater;
@@ -1171,7 +1625,7 @@ impl EventTime {
             return Ordering::Less;
         }
         let order = compare_on_segment(at, (t0, t1, v0, v1), level);
-        if v0 < v1 {
+        if v0.compare(&v1) == Ordering::Less {
             order.reverse()
         } else {
             order
@@ -1179,25 +1633,30 @@ impl EventTime {
     }
 }
 
-impl CrossingsIter<'_> {
+impl<S: Sample> CrossingsIter<'_, S> {
     /// Advances the same search as `next`, retaining the crossing's segment
     /// for comparisons with window boundaries.
-    pub fn next_crossing(&mut self) -> Option<EventTime> {
+    pub fn next_crossing(&mut self) -> Option<EventTime<S>> {
         self.next_edge().map(|(_, event)| event)
     }
 
     /// Like [`Self::next_crossing`], with the direction of the crossing:
     /// [`Edge::Rising`] or [`Edge::Falling`], never [`Edge::Either`].
-    pub fn next_edge(&mut self) -> Option<(Edge, EventTime)> {
+    pub fn next_edge(&mut self) -> Option<(Edge, EventTime<S>)> {
         let (time, value) = (self.waveform.time, self.waveform.value);
         while let Some(&t1) = time.get(self.next + 1) {
             let i = self.next;
             self.next += 1;
             let (t0, v0, v1) = (time[i], value[i], value[i + 1]);
-            let rising = self.below && v0 < self.threshold && self.threshold <= v1;
-            let falling = self.above && v1 < self.threshold && self.threshold <= v0;
-            self.below |= v1 <= self.low;
-            self.above |= v1 >= self.high;
+            let (starts_low, ends_high, starts_high) = (
+                v0.against(self.threshold) == Ordering::Less,
+                v1.against(self.threshold) != Ordering::Less,
+                v0.against(self.threshold) != Ordering::Less,
+            );
+            let rising = self.below && starts_low && ends_high;
+            let falling = self.above && !ends_high && starts_high;
+            self.below |= self.band.below(&v1);
+            self.above |= self.band.above(&v1);
             let hit = match self.edge {
                 Edge::Rising => rising,
                 Edge::Falling => falling,
@@ -1220,7 +1679,7 @@ impl CrossingsIter<'_> {
     }
 }
 
-impl Iterator for CrossingsIter<'_> {
+impl<S: Sample> Iterator for CrossingsIter<'_, S> {
     type Item = f64;
 
     fn next(&mut self) -> Option<f64> {
@@ -1243,6 +1702,147 @@ pub struct Stats {
     /// The square root of the area under the squared signal divided by the
     /// window length, with the square integrated exactly over each segment.
     pub rms: f64,
+}
+
+/// How a pair of two signals is combined into one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Combine {
+    /// The first signal minus the second.
+    Difference,
+    /// The mean of the two, `(a + b) / 2`.
+    Mean,
+}
+
+impl Combine {
+    fn apply(self, first: &BigRational, second: &BigRational) -> BigRational {
+        match self {
+            Self::Difference => first - second,
+            Self::Mean => (first + second) / BigRational::from_integer(2.into()),
+        }
+    }
+}
+
+/// Two signals combined into one, over the overlap of their sampled ranges.
+///
+/// Built by [`Waveform::pair`]. The pair has a sample at every time either
+/// signal changes, with the other signal interpolated on its own segment,
+/// and is linear between those times. Each value is exact: a difference or
+/// a mean of stored samples that no `f64` needs to hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pair {
+    time: Vec<f64>,
+    value: Vec<BigRational>,
+}
+
+impl Pair {
+    /// The times of the samples, strictly increasing, from the later first
+    /// sample of the two signals to the earlier last one.
+    pub fn time(&self) -> &[f64] {
+        &self.time
+    }
+
+    /// The exact value at each time of [`Self::time`].
+    pub fn value(&self) -> &[BigRational] {
+        &self.value
+    }
+
+    /// The samples of the pair, for [`Self::waveform`].
+    pub fn samples(&self) -> Vec<Exact<'_>> {
+        self.value.iter().map(Exact).collect()
+    }
+
+    /// The pair as a waveform, over the whole of [`Self::samples`] of this
+    /// pair. Every measurement on it decides on the exact values.
+    pub fn waveform<'a>(
+        &'a self,
+        samples: &'a [Exact<'a>],
+    ) -> Result<Waveform<'a, Exact<'a>>, Error> {
+        Waveform::new(&self.time, samples)
+    }
+}
+
+impl Waveform<'_, f64> {
+    /// The sample times and values of the whole signal.
+    pub(crate) fn parts(&self) -> (&[f64], &[f64]) {
+        (self.time, self.value)
+    }
+
+    /// The spectrum of the signal over the window `[start, end]`, as
+    /// [`spectrum::analyze`] measures it.
+    ///
+    /// The window is one period of the signal: the record is resampled at
+    /// equal intervals from `start` inclusive to `end` exclusive, and the
+    /// harmonics of a fundamental, supplied or detected, are measured on its
+    /// discrete Fourier transform together with the distortion, noise and
+    /// spurious figures of [`crate::spectrum`]. Times are in the axis units
+    /// of the signal, and so are the inverse of every frequency.
+    pub fn spectrum(
+        &self,
+        start: f64,
+        end: f64,
+        spec: &crate::spectrum::Spec,
+    ) -> Result<crate::spectrum::Spectrum, crate::spectrum::Error> {
+        crate::spectrum::analyze(self, start, end, spec)
+    }
+
+    /// `combine` of `self` and `other`, where both are defined.
+    ///
+    /// The pair is defined on the overlap of the two sampled ranges, and has
+    /// a sample at each time either signal changes there; between them the
+    /// other signal is interpolated on its own segment, so a value need not
+    /// be an `f64`. Two variables of one rawfile plot share a scale, so
+    /// their pair has that scale as its time axis and each value is the
+    /// combination of the two stored samples.
+    ///
+    /// An error when the ranges do not overlap: the pair is then defined
+    /// nowhere, which is not the same as a signal without a crossing.
+    pub fn pair(&self, other: &Waveform<'_>, combine: Combine) -> Result<Pair, Error> {
+        fn range(wave: &Waveform<'_, f64>) -> Option<(f64, f64)> {
+            Some((*wave.time.first()?, *wave.time.last()?))
+        }
+        let (first, second) = (range(self), range(other));
+        let overlap = first.zip(second).and_then(|((a0, a1), (b0, b1))| {
+            (b0 <= a1 && a0 <= b1).then(|| (a0.max(b0), a1.min(b1)))
+        });
+        let Some((start, end)) = overlap else {
+            return Err(Error::NoOverlap { first, second });
+        };
+        let mut time = Vec::new();
+        let mut value = Vec::new();
+        let (mut i, mut j) = (
+            self.time.partition_point(|&t| t < start),
+            other.time.partition_point(|&t| t < start),
+        );
+        let mut at = start;
+        loop {
+            time.push(at);
+            let (first, second) = (
+                self.exact_at(TimeBound::Binary(at))
+                    .expect("inside the overlap"),
+                other
+                    .exact_at(TimeBound::Binary(at))
+                    .expect("inside the overlap"),
+            );
+            value.push(combine.apply(&first, &second));
+            while self.time.get(i) == Some(&at) {
+                i += 1;
+            }
+            while other.time.get(j) == Some(&at) {
+                j += 1;
+            }
+            if at == end {
+                break;
+            }
+            at = match (self.time.get(i), other.time.get(j)) {
+                (Some(&a), Some(&b)) => a.min(b),
+                (Some(&a), None) | (None, Some(&a)) => a,
+                (None, None) => end,
+            }
+            .min(end);
+        }
+        Ok(Pair { time, value })
+    }
 }
 
 /// A signal or argument a measurement cannot use.
@@ -1287,6 +1887,15 @@ pub enum Error {
         /// The fraction given as high.
         high: f64,
     },
+    /// The sampled ranges of two signals do not overlap, so their pair is
+    /// defined nowhere. Holds the first and last sample time of each, `None`
+    /// for a signal without samples.
+    NoOverlap {
+        /// The range of the first signal.
+        first: Option<(f64, f64)>,
+        /// The range of the second signal.
+        second: Option<(f64, f64)>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -1312,6 +1921,20 @@ impl fmt::Display for Error {
                 f,
                 "fractions {low} and {high} must satisfy 0 < low < high < 1"
             ),
+            Self::NoOverlap { first, second } => {
+                let range = |range: &Option<(f64, f64)>| {
+                    match range {
+                        Some((start, end)) => format!("[{start}, {end}]"),
+                        None => "no samples".to_owned(),
+                    }
+                };
+                write!(
+                    f,
+                    "the sampled ranges {} and {} do not overlap",
+                    range(first),
+                    range(second)
+                )
+            }
         }
     }
 }
@@ -1623,6 +2246,269 @@ mod tests {
             assert!(relative_error(stats.mean, 0.5e-200) < 1e-14);
             assert_close(stats.rms, 1.0 / 3.0_f64.sqrt(), 1e-14);
         }
+    }
+
+    /// Runs `check` on the pair of `a` and `b`, as a waveform of exact
+    /// samples.
+    fn with_pair<R>(
+        a: &Waveform<'_>,
+        b: &Waveform<'_>,
+        combine: Combine,
+        check: impl FnOnce(&Waveform<'_, Exact<'_>>) -> R,
+    ) -> R {
+        let pair = a.pair(b, combine).expect("the ranges overlap");
+        let samples = pair.samples();
+        let wave = pair.waveform(&samples).expect("valid samples");
+        check(&wave)
+    }
+
+    fn rounded(wave: &Waveform<'_, Exact<'_>>) -> Vec<f64> {
+        wave.value.iter().map(|v| v.rounded()).collect()
+    }
+
+    fn exact_hits(wave: &Waveform<'_, Exact<'_>>, threshold: f64) -> Vec<f64> {
+        wave.crossings(threshold).iter().unwrap().collect()
+    }
+
+    #[test]
+    fn a_pair_on_a_shared_scale_holds_the_exact_combination_of_each_sample() {
+        let time = [0.0, 1.0, 2.0, 3.0];
+        let a = waveform(&time, &[3.0, 5.0, 4.0, 1.0]);
+        let b = waveform(&time, &[1.0, 2.0, 7.0, 1.0]);
+        with_pair(&a, &b, Combine::Difference, |difference| {
+            assert_eq!(difference.time(), &time);
+            assert_eq!(rounded(difference), [2.0, 3.0, -3.0, 0.0]);
+            let stats = difference.stats(0.0, 3.0).unwrap();
+            assert_eq!((stats.min, stats.max, stats.peak_to_peak), (-3.0, 3.0, 6.0));
+            assert_close(stats.mean, 1.0 / 3.0, 1e-12);
+            assert_close(difference.value_at(2.5).unwrap(), -1.5, 0.0);
+        });
+        with_pair(&a, &b, Combine::Mean, |mean| {
+            assert_eq!(rounded(mean), [2.0, 3.5, 5.5, 1.0]);
+            let stats = mean.stats(0.0, 3.0).unwrap();
+            assert_eq!((stats.min, stats.max), (1.0, 5.5));
+            assert_close(stats.mean, 3.5, 1e-12);
+            assert_close(mean.value_at(2.5).unwrap(), 3.25, 0.0);
+        });
+    }
+
+    #[test]
+    fn a_pair_takes_explicit_transition_levels_exactly() {
+        let (time, high) = ([0.0, 1.0], 1.0 + f64::EPSILON);
+        let values = [1.0, high];
+        let a = waveform(&time, &values);
+        let b = waveform(&time, &[0.0, 0.0]);
+        with_pair(&a, &b, Combine::Difference, |ramp| {
+            let spec = TransitionSpec {
+                levels: Some((1.0, high)),
+                ..TransitionSpec::default()
+            };
+            let edge = ramp.transition(0.0, 1.0, &spec).unwrap().edge.unwrap();
+            assert_eq!((edge.from.time(), edge.to.time()), (0.1, 0.9));
+        });
+    }
+
+    #[test]
+    fn a_pair_rms_is_rounded_once() {
+        let time = [0.0, 1.0];
+        let a = waveform(&time, &[1.0, 1.0]);
+        // Just below and just above half a step over one.
+        for under in [1.1102230246251568e-16, 1.1102230246251564e-16] {
+            let values = [-under, -under];
+            let b = waveform(&time, &values);
+            with_pair(&a, &b, Combine::Difference, |constant| {
+                let stats = constant.stats(0.0, 1.0).unwrap();
+                assert_eq!(stats.rms, stats.mean, "{under}");
+            });
+        }
+        let one = rational(1.0);
+        let midpoint = &one + rational(f64::EPSILON) / rational(2.0);
+        let above = &midpoint + rational(2.0_f64.powi(-200));
+        assert_eq!(square_root(&(&midpoint * &midpoint)), 1.0);
+        assert_eq!(square_root(&(&above * &above)), 1.0 + f64::EPSILON);
+        assert_eq!(square_root(&(rational(1e308) * rational(1e308))), 1e308);
+        let beyond = rational(f64::MAX) * rational(2.0);
+        assert_eq!(square_root(&(&beyond * &beyond)), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_pair_period_does_not_depend_on_the_time_origin() {
+        use crate::period::Instant;
+        for origin in [0.0, 2.0_f64.powi(50)] {
+            let time = [0.0, 1.0, 2.0, 3.0].map(|t| origin + t);
+            let a = waveform(&time, &[-1.0, 2.0, -2.0, 1.0]);
+            let b = waveform(&time, &[0.0; 4]);
+            with_pair(&a, &b, Combine::Difference, |wave| {
+                let mut search = wave.crossings(0.0).edge(Edge::Rising).iter().unwrap();
+                let first = search.next_crossing().unwrap();
+                let second = search.next_crossing().unwrap();
+                assert_eq!(second.since(first), 7.0 / 3.0, "{origin}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_difference_no_f64_holds_is_decided_exactly() {
+        // In units of 2^-53, 1 - b runs from 1 + 1.5 to 1 - 2, through 1 at
+        // t = 3/7. The start is not an f64 above 1, where the spacing is two
+        // units: the rounded slice runs from 1 + 2, through 1 at t = 1/2.
+        let unit = 2.0_f64.powi(-53);
+        let (time, ends) = ([0.0, 1.0], [-1.5 * unit, 2.0 * unit]);
+        let a = waveform(&time, &[1.0, 1.0]);
+        let b = waveform(&time, &ends);
+        with_pair(&a, &b, Combine::Difference, |difference| {
+            assert_eq!(rounded(difference), [1.0 + 2.0 * unit, 1.0 - 2.0 * unit]);
+            assert_crossings(exact_hits(difference, 1.0), &[3.0 / 7.0]);
+            let extrema = difference.exact_extrema(TimeBound::Binary(0.0), TimeBound::Binary(1.0));
+            assert!(extrema.min.1 < rational(1.0) && extrema.max.1 > rational(1.0));
+            assert_eq!(difference.settling_time(0.0, 0.5, 1.0, 0.0).unwrap(), None);
+            assert_eq!(difference.settling_time(0.0, 1.0, 1.0, 0.0).unwrap(), None);
+        });
+        let slice_ends = [1.0 + 2.0 * unit, 1.0 - 2.0 * unit];
+        let slice = waveform(&time, &slice_ends);
+        assert_crossings(slice.crossings(1.0).iter().unwrap().collect(), &[0.5]);
+        assert_eq!(slice.settling_time(0.0, 0.5, 1.0, 0.0).unwrap(), Some(0.5));
+    }
+
+    #[test]
+    fn crossings_of_a_pair_are_those_of_a_stored_difference() {
+        let time: Vec<f64> = (0..=100).map(|i| i as f64 / 10.0).collect();
+        let a: Vec<f64> = time.iter().map(|&t| (t * 0.7).sin()).collect();
+        let b: Vec<f64> = time.iter().map(|&t| 0.25 * (t * 2.0).cos()).collect();
+        let (first, second) = (waveform(&time, &a), waveform(&time, &b));
+        // Quarters are exact, so the stored difference is the exact one.
+        let stored: Vec<f64> = a.iter().map(|x| x - 0.25).collect();
+        let inline = waveform(&time, &stored);
+        let flat = vec![0.25; time.len()];
+        let quarters = waveform(&time, &flat);
+        with_pair(&first, &quarters, Combine::Difference, |difference| {
+            for threshold in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                let expected: Vec<f64> = inline.crossings(threshold).iter().unwrap().collect();
+                assert_crossings(exact_hits(difference, threshold), &expected);
+            }
+            let (expected, found) = (
+                inline.stats(0.5, 9.5).unwrap(),
+                difference.stats(0.5, 9.5).unwrap(),
+            );
+            assert_eq!((found.min, found.max), (expected.min, expected.max));
+            assert_close(found.mean, expected.mean, 1e-12);
+            assert_close(found.rms, expected.rms, 1e-12);
+        });
+        // The same signals, whose difference is not a stored variable.
+        with_pair(&first, &second, Combine::Difference, |difference| {
+            assert!(!exact_hits(difference, 0.0).is_empty());
+            let stats = difference.stats(0.0, 10.0).unwrap();
+            assert!((-1.25..-1.0).contains(&stats.min) && (1.0..1.25).contains(&stats.max));
+        });
+    }
+
+    #[test]
+    fn a_pair_changes_where_either_signal_changes_in_their_overlap() {
+        let a = waveform(&[0.0, 2.0, 4.0, 6.0], &[0.0, 4.0, 4.0, 0.0]);
+        let b = waveform(&[1.0, 3.0, 5.0], &[1.0, 1.0, 3.0]);
+        with_pair(&a, &b, Combine::Difference, |difference| {
+            // Overlap [1, 5]: at 1 and 5 `a` is interpolated, at 3 `b` is.
+            assert_eq!(difference.time(), [1.0, 2.0, 3.0, 4.0, 5.0]);
+            assert_eq!(rounded(difference), [1.0, 3.0, 3.0, 2.0, -1.0]);
+            assert_crossings(exact_hits(difference, 0.0), &[14.0 / 3.0]);
+            assert_crossings(exact_hits(difference, 2.0), &[1.5, 4.0]);
+            let stats = difference.stats(1.0, 5.0).unwrap();
+            assert_eq!((stats.min, stats.max), (-1.0, 3.0));
+            assert_close(stats.mean, 2.0, 1e-12);
+            // The default window is the overlap; one leaving it is refused.
+            assert!(matches!(
+                difference.stats(0.5, 5.0),
+                Err(Error::Window { .. })
+            ));
+            assert!(a.stats(0.5, 5.0).is_ok());
+        });
+        with_pair(&a, &b, Combine::Mean, |mean| {
+            assert_close(mean.value_at(4.5).unwrap(), 2.75, 0.0);
+        });
+    }
+
+    #[test]
+    fn a_pair_without_overlap_or_without_samples_is_an_error() {
+        let a = waveform(&[0.0, 1.0], &[0.0, 1.0]);
+        let b = waveform(&[2.0, 3.0], &[0.0, 1.0]);
+        assert_eq!(
+            a.pair(&b, Combine::Mean),
+            Err(Error::NoOverlap {
+                first: Some((0.0, 1.0)),
+                second: Some((2.0, 3.0)),
+            })
+        );
+        assert_eq!(
+            a.pair(&waveform(&[], &[]), Combine::Mean),
+            Err(Error::NoOverlap {
+                first: Some((0.0, 1.0)),
+                second: None,
+            })
+        );
+        assert_eq!(
+            a.pair(&b, Combine::Mean).unwrap_err().to_string(),
+            "the sampled ranges [0, 1] and [2, 3] do not overlap"
+        );
+        // Touching ranges share one point, which is a signal of one sample.
+        let touching = waveform(&[1.0, 3.0], &[1.0, 1.0]);
+        with_pair(&a, &touching, Combine::Difference, |pair| {
+            assert_eq!(pair.time(), [1.0]);
+            assert_eq!(pair.stats(1.0, 1.0).unwrap().mean, 0.0);
+            assert!(exact_hits(pair, 0.5).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_combination_outside_the_f64_range_is_still_exact() {
+        let big = f64::MAX;
+        let (up, down) = ([big, -big], [-big, big]);
+        let a = waveform(&[0.0, 1.0], &up);
+        let b = waveform(&[0.0, 1.0], &down);
+        with_pair(&a, &b, Combine::Difference, |difference| {
+            assert_eq!(rounded(difference), [f64::INFINITY, f64::NEG_INFINITY]);
+            // 2 * MAX falls through MAX a quarter of the way along.
+            assert_crossings(exact_hits(difference, big), &[0.25]);
+            assert_crossings(exact_hits(difference, 0.0), &[0.5]);
+        });
+        with_pair(&a, &b, Combine::Mean, |mean| {
+            assert_eq!(rounded(mean), [0.0, 0.0]);
+            assert_eq!(mean.stats(0.0, 1.0).unwrap().mean, 0.0);
+        });
+    }
+
+    #[test]
+    fn settling_slew_and_overshoot_of_a_pair_follow_the_exact_signal() {
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let a = waveform(&time, &[0.5, 0.5, 2.5, 2.75, 2.375, 2.5]);
+        let b = waveform(&time, &[0.5; 6]);
+        with_pair(&a, &b, Combine::Difference, |difference| {
+            assert_eq!(rounded(difference), [0.0, 0.0, 2.0, 2.25, 1.875, 2.0]);
+            assert_eq!(
+                difference.settling_time(0.0, 5.0, 2.0, 0.25).unwrap(),
+                Some(1.875)
+            );
+            assert_eq!(difference.settling_time(0.0, 4.0, 2.0, 0.1).unwrap(), None);
+            let settled = difference.settling_time(0.0, 5.0, 2.0, 0.2).unwrap();
+            assert_close(settled.unwrap(), 47.0 / 15.0, 1e-12);
+            let transition = difference
+                .transition(0.0, 5.0, &TransitionSpec::default())
+                .unwrap();
+            let edge = transition.edge.expect("a rising edge");
+            assert_eq!((edge.from_level, edge.to_level), (0.2, 1.8));
+            assert_close(edge.from.time(), 1.1, 1e-12);
+            assert_close(edge.to.time(), 1.9, 1e-12);
+            let overshoot = difference
+                .overshoot(0.0, 5.0, None)
+                .unwrap()
+                .excursions
+                .ok()
+                .unwrap();
+            assert_eq!(
+                (overshoot.overshoot.amount, overshoot.overshoot.at),
+                (0.25, Some(3.0))
+            );
+            assert_eq!(overshoot.undershoot.amount, 0.0);
+        });
     }
 
     #[test]
