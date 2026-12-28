@@ -376,6 +376,24 @@ impl Vcd {
         Code::UnknownSignal.with(format!("no VCD signal named `{name}` in `{path}`"))
     }
 
+    /// Every declaration in the scope `prefix` or in one inside it, aliases
+    /// included, in file order.
+    pub fn scope(&self, prefix: &str) -> Vec<VcdSelection> {
+        self.names
+            .iter()
+            .zip(self.trace.declarations())
+            .enumerate()
+            .filter(|(_, (_, declaration))| in_scope(&self.trace, declaration, prefix))
+            .map(|(index, (name, declaration))| VcdSelection {
+                name: name.clone(),
+                index,
+                signal: declaration.signal,
+                real: declaration.kind.is_real(),
+                kind: declaration.kind,
+            })
+            .collect()
+    }
+
     /// The one declaration called `name`. Declarations that spell it but are
     /// one signal are aliases of it; otherwise nothing is chosen for the user.
     fn named(&self, path: &str, name: &str) -> Result<usize, Diagnostic> {

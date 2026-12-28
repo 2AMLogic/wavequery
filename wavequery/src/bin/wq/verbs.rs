@@ -1,6 +1,6 @@
 //! The single-file verbs: what each asks of a file and how the answer is shaped.
 
-use crate::args::{Bound, Delay, Margin, Side, Verb};
+use crate::args::{Bound, Delay, Margin, Selection, Side, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Quantity, Sample};
 use crate::source::{in_scope, Data, Raw, Source, Vcd, VcdSelection};
@@ -9,7 +9,9 @@ use serde::ser::SerializeStruct;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::collections::HashSet;
 use std::fmt::Display;
+use wavequery::activity::summarize;
 use wavequery::analog::{
     self, CrossingsIter, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
 };
@@ -118,6 +120,13 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Delay(query) => delay(source, query),
         Verb::Margin(query) => margin(source, query),
+        Verb::Activity {
+            selection,
+            start,
+            end,
+            limit,
+            max_distinct,
+        } => activity(source, selection, *start, *end, *limit, *max_distinct),
         Verb::Diff(_) | Verb::Assert(_) => {
             unreachable!(
                 "`diff` reads two files and `assert` a manifest; see `compare` and `assert`"
@@ -143,6 +152,7 @@ enum Report<'a> {
     Period(Box<Period<'a>>),
     Delay(DelayReport<'a>),
     Margin(MarginReport<'a>),
+    Activity(Activity<'a>),
 }
 
 #[derive(Serialize)]
@@ -533,6 +543,73 @@ struct MarginRow {
     setup: Option<Quantity>,
     /// `null` when the data is unknown at the edge or never changes after it.
     hold: Option<Quantity>,
+}
+
+#[derive(Serialize)]
+struct Activity<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    /// The closed window, in whole ticks.
+    start: u64,
+    end: u64,
+    /// The duration of the window in seconds: `null` when it has none or the
+    /// trace has no timescale, as is every `*_per_second` field then.
+    seconds: Option<Number>,
+    /// The most bits the report describes.
+    limit: usize,
+    max_distinct: usize,
+    /// The selected signals that hold no logic value, a `real` or an `event`.
+    skipped: usize,
+    /// One per summarised signal, in selection order.
+    signals: Vec<SignalActivity>,
+    /// `true` when the limit left a selected signal out.
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SignalActivity {
+    index: usize,
+    name: String,
+    width: usize,
+    /// Every change of the value inside the window, zero-width ones included.
+    changes: u64,
+    /// The changes whose value another change at the same tick replaced.
+    zero_width: u64,
+    /// `null` without a change.
+    first_change: Option<u64>,
+    last_change: Option<u64>,
+    changes_per_second: Option<Number>,
+    zero_width_per_second: Option<Number>,
+    /// Rising and falling edges over every bit.
+    known_toggles: u64,
+    toggles_per_second: Option<Number>,
+    /// The distinct values held or written in the window; a lower bound once
+    /// `distinct_values_lower_bound` is `true`.
+    distinct_values: usize,
+    distinct_values_lower_bound: bool,
+    /// One per bit, least significant first.
+    bits: Vec<BitActivity>,
+}
+
+#[derive(Serialize)]
+struct BitActivity {
+    bit: usize,
+    rising: u64,
+    falling: u64,
+    rising_per_second: Option<Number>,
+    falling_per_second: Option<Number>,
+    /// Elapsed ticks at `0`, `1`, `x` and `z`; they sum to `end - start`.
+    dwell_ticks: Dwell,
+}
+
+#[derive(Serialize)]
+struct Dwell {
+    #[serde(rename = "0")]
+    zero: u64,
+    #[serde(rename = "1")]
+    one: u64,
+    x: u64,
+    z: u64,
 }
 
 /// The count, extremes and mean of some durations, and where each extreme
@@ -2165,6 +2242,116 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
         rows,
         truncated,
     }))
+}
+
+/// The switching activity of the selected logic signals over a closed tick
+/// window: what each signal and bit did, with rates per second when the
+/// trace has a timescale and the window a duration.
+fn activity<'a>(
+    source: &'a Source,
+    selection: &Selection,
+    start: Option<u64>,
+    end: Option<u64>,
+    limit: usize,
+    max_distinct: usize,
+) -> Result<Report<'a>, Diagnostic> {
+    let vcd = source.vcd("activity")?;
+    let (start, end) = window(start.unwrap_or(0), end.unwrap_or(vcd.trace.end_time))?;
+    let selected = match selection {
+        Selection::Signals(names) => names
+            .iter()
+            .map(|name| vcd.select(&source.file, name))
+            .collect::<Result<_, _>>()?,
+        Selection::Scope(prefix) => vcd.scope(prefix),
+    };
+    let (selected, skipped) = one_per_timeline(selected);
+    let duration = end - start;
+    // The window in femtoseconds, once it has a duration and a timescale.
+    let femtoseconds = vcd
+        .trace
+        .timescale
+        .filter(|_| duration > 0)
+        .map(|scale| duration as f64 * scale.tick_fs() as f64);
+    let seconds = femtoseconds.map(|fs| Number(fs / 1e15));
+    let rate = |count: u64| femtoseconds.map(|fs| Number(count as f64 * 1e15 / fs));
+    let mut signals = Vec::new();
+    let mut described = 0;
+    let mut truncated = false;
+    for selection in &selected {
+        let width = vcd.trace.declarations()[selection.index].width;
+        // A signal is summarised whole, or left to the limit.
+        if width > limit - described {
+            truncated = true;
+            break;
+        }
+        let summary = summarize(
+            vcd.trace.transitions(selection.signal).unwrap_or(&[]),
+            width,
+            start,
+            end,
+            max_distinct,
+        )
+        .map_err(|reversed| Code::InvalidWindow.with(reversed.to_string()))?;
+        described += width;
+        signals.push(SignalActivity {
+            index: selection.index,
+            name: selection.name.clone(),
+            width,
+            changes: summary.changes,
+            zero_width: summary.zero_width,
+            first_change: summary.first_change,
+            last_change: summary.last_change,
+            changes_per_second: rate(summary.changes),
+            zero_width_per_second: rate(summary.zero_width),
+            known_toggles: summary.known_toggles,
+            toggles_per_second: rate(summary.known_toggles),
+            distinct_values: summary.distinct_values,
+            distinct_values_lower_bound: summary.distinct_values_lower_bound,
+            bits: summary
+                .bits
+                .into_iter()
+                .enumerate()
+                .map(|(bit, activity)| {
+                    let [zero, one, x, z] = activity.dwell;
+                    BitActivity {
+                        bit,
+                        rising: activity.rising,
+                        falling: activity.falling,
+                        rising_per_second: rate(activity.rising),
+                        falling_per_second: rate(activity.falling),
+                        dwell_ticks: Dwell { zero, one, x, z },
+                    }
+                })
+                .collect(),
+        });
+    }
+    Ok(Report::Activity(Activity {
+        context: source.context(),
+        start,
+        end,
+        seconds,
+        limit,
+        max_distinct,
+        skipped,
+        signals,
+        truncated,
+    }))
+}
+
+/// The declarations to summarise: for each selected timeline its first one
+/// that holds a logic value, whatever `real` or `event` alias precedes it.
+/// With them, the number of timelines selected only as a `real` or an `event`.
+fn one_per_timeline(selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
+    let (mut digital, other): (Vec<_>, Vec<_>) = selected
+        .into_iter()
+        .partition(|selection| !selection.real && selection.kind != VarKind::Event);
+    let mut seen = HashSet::new();
+    digital.retain(|selection| seen.insert(selection.signal));
+    let skipped = other
+        .iter()
+        .filter(|selection| seen.insert(selection.signal))
+        .count();
+    (digital, skipped)
 }
 
 // At 2^52 ticks adjacent f64 values first become a whole tick apart.

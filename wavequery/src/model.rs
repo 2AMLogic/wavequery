@@ -209,7 +209,7 @@ pub struct Declaration {
     pub signal: SignalId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Logic {
     Zero,
@@ -242,7 +242,7 @@ impl Logic {
 
 /// Four logic digits per byte. A short VCD literal stores its left extension
 /// implicitly, even when the declared width is much larger than the literal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackedVector {
     bytes: Box<[u8]>,
     width: usize,

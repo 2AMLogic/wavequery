@@ -35,8 +35,8 @@ accident. `wq --help` prints the synopsis.
   plot is used.
 - **VCD coordinates are whole ticks** in the file's `$timescale`, which every
   document reports, or `null` when the file has none. `slice`, `transitions`,
-  `sample` and `margin` take whole ticks, as `period` does for a one-bit
-  signal, and as the window of a one-bit `delay` trigger does.
+  `sample`, `margin` and `activity` take whole ticks, as `period` does for a
+  one-bit signal, and as the window of a one-bit `delay` trigger does.
   `crossings`, `measure`, `slew` and `period` on a `real` signal, and `delay`
   on a `real` trigger, take tick counts
   as numbers, because an interpolated time falls between ticks. They report
@@ -87,10 +87,10 @@ accident. `wq --help` prints the synopsis.
 - A real sample is a JSON number. A complex sample is `{"re":..,"im":..}`.
 - A number that is not finite is written as its name, `"NaN"`, `"Infinity"`
   or `"-Infinity"`, because JSON has no other way to write it.
-- `--limit` and `--max-events` default to 1000. A document says
-  `"truncated":true` exactly when more items exist beyond its limit.
-  Filters and the window are applied before anything is counted, so a page is
-  always the start of the uncut list.
+- `--limit` and `--max-events` default to 1000, and `--max-distinct` to
+  1024. A document says `"truncated":true` exactly when more items exist
+  beyond its limit. Filters and the window are applied before anything is
+  counted, so a page is always the start of the uncut list.
 
 ### Verbs
 
@@ -110,6 +110,7 @@ Options may come before or after the verb, written `--flag value` or
 | `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
+| `activity (--signals a,b \| --scope p) [--start t0] [--end t1] [--limit n] [--max-distinct n]` | how much did each signal switch? | yes | no (`unsupported`) |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 | `assert <manifest> [--limit n] [--max-events n]` | do the assertions hold on every trace? | the traces the manifest names | the plots the manifest names |
 
@@ -495,6 +496,72 @@ of equal extremes the first in time order is kept. Times and durations are
 whole **ticks** of the reported `timescale`. `--limit` (1000) cuts `rows`;
 `edges`, `setup` and `hold` cover every selected edge, and `truncated` is
 `true` when the rows were cut.
+
+### Switching activity
+
+`activity` summarises how much each selected logic signal switched over the
+closed window `[t0, t1]`: per signal the number of value changes with the
+first and the last of them, and per bit the rising and falling edges and the
+ticks spent at `0`, `1`, `x` and `z`, with rates per second when the trace
+has a timescale. From these a power analysis takes what it needs per net: a
+toggle rate and a probability of `1`. It reads VCD and FST files.
+
+    wq activity hand.vcd --signals 'top.clk,top.data[1:0]' --start 5 --end 30
+    {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"start":5,"end":30,"seconds":2.5e-8,"limit":1000,"max_distinct":1024,"skipped":0,"signals":[{"index":0,"name":"top.clk","width":1,"changes":4,"zero_width":0,"first_change":10,"last_change":21,"changes_per_second":160000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":2,"rising_per_second":80000000.0,"falling_per_second":80000000.0,"dwell_ticks":{"0":23,"1":2,"x":0,"z":0}}]},{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":3,"distinct_values_lower_bound":false,"bits":[{"bit":0,"rising":2,"falling":1,"rising_per_second":80000000.0,"falling_per_second":40000000.0,"dwell_ticks":{"0":10,"1":15,"x":0,"z":0}},{"bit":1,"rising":1,"falling":0,"rising_per_second":40000000.0,"falling_per_second":0.0,"dwell_ticks":{"0":15,"1":10,"x":0,"z":0}}]}],"truncated":false}
+
+`top.clk` changed four times in 25 ns, `160000000.0` times a second, and was
+`1` for 2 of the 25 ticks. `top.data[1:0]` changed at 5, 20 and 30; the change
+at the closed end gives no dwell, and the `00` it held before tick 5 is not
+one of its three distinct values, because a write at `t0` replaced it.
+
+- **Selection.** Exactly one of `--signals` and `--scope`. `--signals` names
+  the signals, in the order given, each once however many of its names
+  selected it; `#<n>` selects as everywhere else. `--scope` takes every
+  signal whose scope path is the prefix or lies inside it, in file order,
+  each once however many aliases it has. A `real` or `realtime` variable and
+  an `event` hold no logic value: a signal is reported under its first
+  selected declaration of any other kind, and one selected only as these is
+  passed over and counted in `skipped`.
+- **Window.** `--start` defaults to 0 and `--end` to the last timestamp, both
+  included, and a change at either counts.
+- **Changes.** The value in force just before `t0` is the baseline: a write
+  at `t0` that differs from it is a change. A signal with no value before the
+  window is initialised by its first write inside it, which is no change, and
+  its time before that is `x`. A repeated value is inert, whether a VCD
+  writes it again or an FST record repeats the value its frame holds. Writes
+  at one tick count in file order: of `01`,
+  `00` and `10` written at one tick all three are observed, and the first two
+  are **zero-width**, replaced at the tick that wrote them. They count in
+  `changes` and in `zero_width` and give no dwell. Only `0` to `1` is
+  `rising` and `1` to `0` is `falling`; a change into or out of `x` or `z` is
+  a change without an edge.
+- **Dwell.** Elapsed time: the four `dwell_ticks` of a bit sum to `t1 - t0`,
+  and a window without duration has none.
+- **Distinct values.** The values held in the window and the values written
+  inside it, counted up to `--max-distinct` (1024). Past that,
+  `distinct_values` stays at the capacity with
+  `"distinct_values_lower_bound":true`; every other measurement stays exact.
+- **Rates.** `seconds` is the duration of the window and each `*_per_second`
+  is its count divided by it. All of them are `null` when the window has no
+  duration or the file no timescale.
+- **Limit.** A signal costs its width: `--limit` (1000) bounds the bits the
+  report describes. Signals are summarised whole, in selection order, while
+  the budget lasts, and `truncated` is `true` when a selected signal was left
+  out. Raise `--limit` to at least a wide signal's width to see it.
+
+| Field | Definition |
+| ----- | ---------- |
+| `start`, `end` | the window, in whole ticks |
+| `seconds` | its duration in seconds, or `null` |
+| `limit`, `max_distinct` | the budgets in force |
+| `skipped` | the selected signals that hold no logic value |
+| `signals[i]` | `index` and `name` as `wq signals` spells them, and `width` |
+| `changes`, `zero_width` | the value changes inside the window, and those of zero width |
+| `first_change`, `last_change` | the ticks of the first and the last change; `null` without any |
+| `known_toggles` | `rising` plus `falling` over every bit |
+| `distinct_values`, `distinct_values_lower_bound` | the distinct values observed, and whether more occurred |
+| `bits[j]` | one per bit, least significant first: `bit`, `rising`, `falling` and `dwell_ticks` as `{"0":..,"1":..,"x":..,"z":..}` |
+| `*_per_second` | `changes`, `zero_width`, `known_toggles`, `rising` and `falling` per second, or `null` |
 
 ### Comparing two files
 

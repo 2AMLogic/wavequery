@@ -44,13 +44,14 @@ Also on `main`:
   `wq slew` (#49), `wq diff` (#46) and `wq assert` (#82), which runs an
   assertion manifest with paths taken from the manifest's own directory and
   the exit statuses 0 passed, 1 could not be checked and 3 failed.
+- Switching activity per signal and bit (#88): `wq activity`, over
+  [`activity.rs`](wavequery/src/activity.rs), a summary that holds a fixed
+  amount of state whatever the number of changes.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 
 Not on `main`, and not yet tracked by any issue:
 
-- Bus-transition summaries as a query verb ([`README.md`](README.md) §Why
-  build this item 1); sampling at clock edges landed as `wq sample` (#47).
 - Logic analyzer exports, which the README's opening sentence names as an
   input but §The plan does not.
 

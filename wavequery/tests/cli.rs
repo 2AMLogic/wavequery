@@ -1875,6 +1875,7 @@ fn every_verb_runs_on_every_supported_combination() {
             "signals",
             "slice",
             "transitions",
+            "activity",
             "crossings",
             "measure",
             "slew",
@@ -1891,6 +1892,7 @@ fn every_verb_runs_on_every_supported_combination() {
                         .copied(),
                 ),
                 "transitions" => args.extend(["--signal", "v(in)"].iter().copied()),
+                "activity" => args.extend(["--signals", "v(in)"].iter().copied()),
                 "crossings" => {
                     args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
                 }
@@ -1898,7 +1900,8 @@ fn every_verb_runs_on_every_supported_combination() {
                 _ => {}
             }
             let output = wq(&args);
-            let refused = verb == "transitions" || (complex && analog);
+            let unread = verb == "transitions" || verb == "activity";
+            let refused = unread || (complex && analog);
             assert_eq!(
                 output.status.code(),
                 Some(i32::from(refused)),
@@ -1910,7 +1913,7 @@ fn every_verb_runs_on_every_supported_combination() {
                     serde_json::from_slice(&output.stderr).expect("JSON diagnostic");
                 assert_eq!(
                     diagnostic["error"]["code"],
-                    if verb == "transitions" {
+                    if unread {
                         "unsupported"
                     } else {
                         "complex_signal"
@@ -1936,6 +1939,7 @@ fn every_verb_runs_on_every_supported_combination() {
             "20",
         ],
         vec!["transitions", &file, "--signal", "top.clk"],
+        vec!["activity", &file, "--scope", "top"],
         vec![
             "crossings",
             &file,
@@ -2229,6 +2233,30 @@ fn invalid_options_are_usage_errors() {
             ],
             "`margin` takes no `--threshold`",
         ),
+        (
+            vec!["activity", file],
+            "`activity` needs `--signals` or `--scope`",
+        ),
+        (
+            vec!["activity", file, "--signals", "top.clk", "--scope", "top"],
+            "`activity` takes `--signals` or `--scope`, not both",
+        ),
+        (
+            vec!["activity", file, "--signals", " , "],
+            "`--signals` needs at least one name",
+        ),
+        (
+            vec!["activity", file, "--scope", "top", "--start", "1.5"],
+            "`--start` expects a non-negative whole tick, got `1.5`",
+        ),
+        (
+            vec!["activity", file, "--scope", "top", "--max-distinct", "-1"],
+            "`--max-distinct` expects a non-negative whole number, got `-1`",
+        ),
+        (
+            vec!["activity", file, "--scope", "top", "--threshold", "1"],
+            "`activity` takes no `--threshold`",
+        ),
     ] {
         assert_eq!(
             err(&args, 2, "invalid_arguments"),
@@ -2247,6 +2275,7 @@ fn invalid_options_are_usage_errors() {
         "signals",
         "slice",
         "transitions",
+        "activity",
         "crossings",
         "measure",
         "delay",
@@ -4679,6 +4708,374 @@ fn readme_examples_of_delay_and_margin_match() {
         concat!(
             r#"{"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"clock":{"index":0,"name":"top.clk"},"data":{"index":3,"name":"top.data[1:0]"},"edge":"rising","start":0,"end":40,"limit":1000,"edges":2,"#,
             r#""setup":{"count":2,"min":0,"max":5,"mean":2.5,"min_at":20,"max_at":10},"hold":{"count":2,"min":0,"max":10,"mean":5,"min_at":20,"max_at":10},"rows":[{"at":10,"setup":5,"hold":10},{"at":20,"setup":0,"hold":0}],"truncated":false}"#
+        )
+        .replace("hand.vcd", &file)
+        + "\n"
+    );
+}
+
+/// `s` is written at 3, then at 5 (twice), 8, 10, 12 (repeated) and 15;
+/// `bus[1:0]` is held at `00`, then written `01`, `00`, `10` at 5, `xz` at 7
+/// and `11` at 10; `late` is first written at 12.
+const ACTIVITY: &str = "$timescale 10 ns $end $scope module top $end \
+     $var wire 1 ! s $end $var reg 2 \" bus [1:0] $end $var wire 1 ? late $end \
+     $upscope $end $enddefinitions $end \
+     $dumpvars b00 \" $end \
+     #3 0! #5 1! 1! b01 \" b00 \" b10 \" #7 bxz \" #8 0! #10 1! b11 \" #12 1! 1? #15 0! #20";
+
+fn activity_args<'a>(file: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    with(
+        &["activity", file, "--signals", "top.s,top.bus[1:0],top.late"],
+        extra,
+    )
+}
+
+/// `[changes, zero_width, first_change, last_change]` of a signal.
+fn counts(signal: &Value) -> Value {
+    json!([
+        signal["changes"],
+        signal["zero_width"],
+        signal["first_change"],
+        signal["last_change"]
+    ])
+}
+
+#[test]
+fn activity_reports_hand_checked_counts_dwell_and_rates() {
+    let file = Scratch::write("activity.vcd", ACTIVITY);
+    let file = file.arg();
+    let (stdout, _) = ok(&activity_args(&file, &["--start", "5", "--end", "15"]));
+    assert_eq!(
+        stdout,
+        format!(
+            concat!(
+                r#"{{"format":"vcd","file":"{}","timescale":{{"magnitude":10,"unit":"ns"}},"start":5,"end":15,"seconds":1e-7,"#,
+                r#""limit":1000,"max_distinct":1024,"skipped":0,"signals":[{{"index":0,"name":"top.s","width":1,"#,
+                r#""changes":4,"zero_width":0,"first_change":5,"last_change":15,"changes_per_second":40000000.0,"zero_width_per_second":0.0,"#,
+                r#""known_toggles":4,"toggles_per_second":40000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"#,
+                r#""bits":[{{"bit":0,"rising":2,"falling":2,"rising_per_second":20000000.0,"falling_per_second":20000000.0,"#,
+                r#""dwell_ticks":{{"0":2,"1":8,"x":0,"z":0}}}}]}},"#,
+                r#"{{"index":1,"name":"top.bus[1:0]","width":2,"changes":5,"zero_width":2,"first_change":5,"last_change":10,"#,
+                r#""changes_per_second":50000000.0,"zero_width_per_second":20000000.0,"known_toggles":3,"toggles_per_second":30000000.0,"distinct_values":5,"#,
+                r#""distinct_values_lower_bound":false,"bits":[{{"bit":0,"rising":1,"falling":1,"rising_per_second":10000000.0,"#,
+                r#""falling_per_second":10000000.0,"dwell_ticks":{{"0":2,"1":5,"x":0,"z":3}}}},"#,
+                r#"{{"bit":1,"rising":1,"falling":0,"rising_per_second":10000000.0,"falling_per_second":0.0,"#,
+                r#""dwell_ticks":{{"0":0,"1":7,"x":3,"z":0}}}}]}},"#,
+                r#"{{"index":2,"name":"top.late","width":1,"changes":0,"zero_width":0,"first_change":null,"last_change":null,"#,
+                r#""changes_per_second":0.0,"zero_width_per_second":0.0,"known_toggles":0,"toggles_per_second":0.0,"distinct_values":1,"#,
+                r#""distinct_values_lower_bound":false,"bits":[{{"bit":0,"rising":0,"falling":0,"rising_per_second":0.0,"#,
+                r#""falling_per_second":0.0,"dwell_ticks":{{"0":0,"1":3,"x":7,"z":0}}}}]}}],"truncated":false}}"#
+            ),
+            file
+        ) + "\n"
+    );
+
+    // A start between writes reads the value in force; both ends are closed.
+    let (_, page) = ok(&activity_args(&file, &["--start", "6", "--end", "15"]));
+    assert_eq!(counts(&page["signals"][0]), json!([3, 0, 8, 15]));
+    assert_eq!(
+        page["signals"][0]["bits"][0]["dwell_ticks"],
+        json!({"0": 2, "1": 7, "x": 0, "z": 0})
+    );
+    // A window before a signal is written: unknown throughout, no change.
+    let (_, page) = ok(&activity_args(&file, &["--start", "0", "--end", "2"]));
+    assert_eq!(counts(&page["signals"][2]), json!([0, 0, null, null]));
+    assert_eq!(
+        page["signals"][2]["bits"][0]["dwell_ticks"],
+        json!({"0": 0, "1": 0, "x": 2, "z": 0})
+    );
+    assert_eq!(page["signals"][2]["distinct_values"], 0);
+    assert_eq!(page["signals"][2]["changes_per_second"], 0.0);
+    assert_eq!(
+        page["signals"][0]["bits"][0]["dwell_ticks"],
+        json!({"0": 0, "1": 0, "x": 2, "z": 0})
+    );
+
+    // The bus over [2, 10]: five changes of which two have zero width, five
+    // distinct values and three known toggles.
+    let (_, bus) = ok(&[
+        "activity",
+        &file,
+        "--signals",
+        "top.bus[1:0]",
+        "--start",
+        "2",
+        "--end",
+        "10",
+    ]);
+    let data = &bus["signals"][0];
+    assert_eq!(counts(data), json!([5, 2, 5, 10]));
+    assert_eq!(
+        (&data["known_toggles"], &data["distinct_values"]),
+        (&json!(3), &json!(5))
+    );
+    assert_eq!(
+        data["bits"][1]["dwell_ticks"],
+        json!({"0": 3, "1": 2, "x": 3, "z": 0})
+    );
+    assert_eq!(
+        data["bits"][0]["dwell_ticks"],
+        json!({"0": 5, "1": 0, "x": 0, "z": 3})
+    );
+    assert_eq!(
+        (&data["bits"][1]["rising"], &data["bits"][1]["falling"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(
+        (&data["bits"][0]["rising"], &data["bits"][0]["falling"]),
+        (&json!(1), &json!(1))
+    );
+    // Eight ticks of 10 ns: the rates per second follow.
+    close(&bus["seconds"], 8e-8);
+    close(&data["changes_per_second"], 6.25e7);
+    close(&data["toggles_per_second"], 3.75e7);
+    close(&data["bits"][0]["rising_per_second"], 1.25e7);
+
+    // A window without duration has no dwell and no rates, but counts a
+    // change at its tick; a repeated value there is still no change.
+    let (_, page) = ok(&activity_args(&file, &["--start", "8", "--end", "8"]));
+    assert_eq!(page["seconds"], Value::Null);
+    assert_eq!(
+        page["signals"][0],
+        json!({
+            "index": 0, "name": "top.s", "width": 1, "changes": 1, "zero_width": 0,
+            "first_change": 8, "last_change": 8, "changes_per_second": null, "zero_width_per_second": null,
+            "known_toggles": 1, "toggles_per_second": null, "distinct_values": 1,
+            "distinct_values_lower_bound": false,
+            "bits": [{"bit": 0, "rising": 0, "falling": 1, "rising_per_second": null,
+                      "falling_per_second": null, "dwell_ticks": {"0": 0, "1": 0, "x": 0, "z": 0}}]
+        })
+    );
+    let (_, page) = ok(&activity_args(&file, &["--start", "12", "--end", "12"]));
+    assert_eq!(counts(&page["signals"][0]), json!([0, 0, null, null]));
+    assert_eq!(page["signals"][0]["changes_per_second"], Value::Null);
+    assert_eq!(
+        page["signals"][2]["bits"][0]["dwell_ticks"],
+        json!({"0": 0, "1": 0, "x": 0, "z": 0})
+    );
+
+    // Without a timescale there are no rates, and the counts are the same.
+    let plain = Scratch::write(
+        "plain.vcd",
+        "$var wire 1 ! a $end $enddefinitions $end 0! #3 1! #5",
+    );
+    let (_, page) = ok(&["activity", &plain.arg(), "--signals", "a"]);
+    assert_eq!(page["timescale"], Value::Null);
+    assert_eq!(page["seconds"], Value::Null);
+    assert_eq!(page["signals"][0]["changes"], 1);
+    assert_eq!(page["signals"][0]["changes_per_second"], Value::Null);
+    assert_eq!(
+        page["signals"][0]["bits"][0]["rising_per_second"],
+        Value::Null
+    );
+    assert_eq!(
+        page["signals"][0]["bits"][0]["dwell_ticks"],
+        json!({"0": 3, "1": 2, "x": 0, "z": 0})
+    );
+}
+
+#[test]
+fn activity_selects_by_name_or_scope_within_the_bit_budget() {
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let file = scratch.arg();
+    // Aliases share a timeline, so each signal is summarised once, and the
+    // two reals are one signal: the report passes over it.
+    let (stdout, document) = ok(&["activity", &file, "--scope", "top"]);
+    assert_eq!(
+        names(&document),
+        [
+            "top.clk",
+            "top.ready",
+            "top.count[7:0]",
+            "top.valid",
+            "top.rst_n"
+        ]
+    );
+    assert_eq!(document["signals"][2]["index"], 2);
+    assert_eq!(
+        (&document["skipped"], &document["truncated"]),
+        (&json!(1), &json!(false))
+    );
+    assert_eq!(
+        wq(&["activity", &file, "--scope", "top"]).stdout,
+        stdout.as_bytes()
+    );
+
+    let (_, page) = ok(&["activity", &file, "--scope", "top.sink"]);
+    assert_eq!(names(&page), ["top.sink.clk_in", "top.sink.data[0:7]"]);
+    assert_eq!(page["signals"][0]["index"], 6);
+    assert_eq!(page["skipped"], 1);
+    // A signal costs its width: the 8-bit bus does not fit beside the bit.
+    for (limit, kept, truncated) in [(9, 2, false), (8, 1, true), (0, 0, true)] {
+        let (_, page) = ok(&[
+            "activity",
+            &file,
+            "--scope",
+            "top.sink",
+            "--limit",
+            &limit.to_string(),
+        ]);
+        assert_eq!(names(&page).len(), kept, "limit {limit}");
+        assert_eq!(page["limit"], limit);
+        assert_eq!(page["truncated"], truncated, "limit {limit}");
+    }
+    let (_, page) = ok(&["activity", &file, "--scope", "nomatch"]);
+    assert_eq!(
+        (names(&page).len(), &page["skipped"], &page["truncated"]),
+        (0, &json!(0), &json!(false))
+    );
+
+    // Explicit names keep their order, each signal once, whatever names
+    // selected it; `#n` selects like every other verb.
+    let (_, page) = ok(&[
+        "activity",
+        &file,
+        "--signals",
+        "top.sink.clk_in,top.clk,top.count[7:0],#1",
+    ]);
+    assert_eq!(
+        names(&page),
+        ["top.sink.clk_in", "top.count[7:0]", "top.ready"]
+    );
+    assert_eq!(page["signals"][2]["index"], 1);
+    // An alias reports the activity of the signal, whoever names it.
+    assert_eq!(
+        page["signals"][0]["changes"],
+        document["signals"][0]["changes"]
+    );
+    // A real an explicit name selects is passed over like one in a scope.
+    let (_, page) = ok(&["activity", &file, "--signals", "top.monitor,top.clk"]);
+    assert_eq!(
+        (names(&page), &page["skipped"]),
+        (vec!["top.clk"], &json!(1))
+    );
+    // So are an event and the real kinds of every variable type.
+    let (_, page) = ok(&["activity", &fixture("fst/all_var_types.vcd"), "--scope", ""]);
+    assert_eq!(page["skipped"], 3);
+    assert_eq!(
+        names(&page),
+        [
+            "i[31:0]", "p", "reg", "s0", "s1", "t", "tri", "ta", "to", "tr", "t0", "t1", "wand",
+            "w", "wor", "logic"
+        ]
+    );
+
+    // The distinct values are exact up to --max-distinct, a lower bound past it.
+    let bus = Scratch::write(
+        "bus.vcd",
+        "$var reg 4 ! v [3:0] $end $enddefinitions $end #0 b0000 ! #1 b0001 ! #2 b0010 ! \
+         #3 b0011 ! #4 b0100 !",
+    );
+    for (capacity, count, lower_bound) in [(5, 5, false), (3, 3, true), (1024, 5, false)] {
+        let extra = ["--max-distinct", &capacity.to_string()];
+        let (_, page) = ok(&with(
+            &["activity", &bus.arg(), "--signals", "v[3:0]"],
+            &extra,
+        ));
+        let signal = &page["signals"][0];
+        assert_eq!(
+            (
+                &page["max_distinct"],
+                &signal["distinct_values"],
+                &signal["distinct_values_lower_bound"]
+            ),
+            (&json!(capacity), &json!(count), &json!(lower_bound)),
+            "capacity {capacity}"
+        );
+        // The other measurements stay exact.
+        assert_eq!(
+            (&signal["changes"], &signal["known_toggles"]),
+            (&json!(4), &json!(7))
+        );
+        assert_eq!(signal["bits"][2]["rising"], 1);
+    }
+}
+
+#[test]
+fn activity_keeps_a_digital_alias_that_follows_an_event() {
+    let scratch = Scratch::write(
+        "alias.vcd",
+        "$scope module top $end $var event 1 ! e $end $var wire 1 ! w $end \
+         $var event 1 \" only $end $upscope $end $enddefinitions $end #0 0! #1 1!",
+    );
+    let file = scratch.arg();
+    for selection in [["--scope", "top"], ["--signals", "top.e,top.w,top.only"]] {
+        let (_, page) = ok(&["activity", &file, selection[0], selection[1]]);
+        assert_eq!(names(&page), ["top.w"], "{selection:?}");
+        assert_eq!(page["signals"][0]["changes"], 1, "{selection:?}");
+        assert_eq!(page["skipped"], 1, "{selection:?}");
+    }
+    let (_, page) = ok(&["activity", &file, "--signals", "top.e"]);
+    assert_eq!((names(&page).len(), &page["skipped"]), (0, &json!(1)));
+}
+
+#[test]
+fn activity_refuses_what_it_cannot_summarise() {
+    let scratch = Scratch::write("counter.vcd", counter_trace(4));
+    let file = scratch.arg();
+    assert_eq!(
+        err(
+            &["activity", &fixture("tran_ascii.raw"), "--signals", "v(in)"],
+            1,
+            "unsupported"
+        ),
+        format!(
+            "`activity` reads VCD files; `{}` holds a SPICE rawfile",
+            fixture("tran_ascii.raw")
+        )
+    );
+    assert_eq!(
+        err(
+            &["activity", &file, "--signals", "nope"],
+            1,
+            "unknown_signal"
+        ),
+        format!("no VCD signal named `nope` in `{file}`")
+    );
+    assert_eq!(
+        err(
+            &["activity", &file, "--scope", "top", "--start", "5", "--end", "2"],
+            1,
+            "invalid_window"
+        ),
+        "`--start` 5 is after `--end` 2"
+    );
+    // A window past the end of the trace measures the held values, not an error.
+    let (_, page) = ok(&activity_args(
+        &Scratch::write("activity.vcd", ACTIVITY).arg(),
+        &["--end", "100"],
+    ));
+    assert_eq!(page["end"], 100);
+    assert_eq!(
+        page["signals"][0]["bits"][0]["dwell_ticks"],
+        json!({"0": 89, "1": 8, "x": 3, "z": 0})
+    );
+}
+
+#[test]
+fn readme_example_of_activity_matches() {
+    let file = Scratch::write("hand.vcd", readme_hand_vcd());
+    let file = file.arg();
+    let (stdout, _) = ok(&[
+        "activity",
+        &file,
+        "--signals",
+        "top.clk,top.data[1:0]",
+        "--start",
+        "5",
+        "--end",
+        "30",
+    ]);
+    assert_eq!(
+        stdout,
+        concat!(
+            r#"{"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"start":5,"end":30,"seconds":2.5e-8,"limit":1000,"max_distinct":1024,"skipped":0,"signals":[{"index":0,"name":"top.clk","width":1,"changes":4,"zero_width":0,"first_change":10,"last_change":21,"#,
+            r#""changes_per_second":160000000.0,"zero_width_per_second":0.0,"known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":2,"distinct_values_lower_bound":false,"#,
+            r#""bits":[{"bit":0,"rising":2,"falling":2,"rising_per_second":80000000.0,"falling_per_second":80000000.0,"dwell_ticks":{"0":23,"1":2,"x":0,"z":0}}]},"#,
+            r#"{"index":3,"name":"top.data[1:0]","width":2,"changes":3,"zero_width":0,"first_change":5,"last_change":30,"changes_per_second":120000000.0,"zero_width_per_second":0.0,"#,
+            r#""known_toggles":4,"toggles_per_second":160000000.0,"distinct_values":3,"distinct_values_lower_bound":false,"#,
+            r#""bits":[{"bit":0,"rising":2,"falling":1,"rising_per_second":80000000.0,"falling_per_second":40000000.0,"dwell_ticks":{"0":10,"1":15,"x":0,"z":0}},"#,
+            r#"{"bit":1,"rising":1,"falling":0,"rising_per_second":40000000.0,"falling_per_second":0.0,"dwell_ticks":{"0":15,"1":10,"x":0,"z":0}}]}],"truncated":false}"#
         )
         .replace("hand.vcd", &file)
         + "\n"
