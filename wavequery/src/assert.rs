@@ -2474,6 +2474,20 @@ impl Wave<'_> {
         }
     }
 
+    /// The unrounded band entry of a pair that `settling_time` settles.
+    fn exact_settling_time(
+        &self,
+        start: f64,
+        end: f64,
+        target: f64,
+        tolerance: f64,
+    ) -> Option<(f64, BigRational)> {
+        match self {
+            Self::One(_) => None,
+            Self::Pair(wave) => wave.exact_settling_time(start, end, target, tolerance),
+        }
+    }
+
     fn settling_time(
         &self,
         start: f64,
@@ -2487,8 +2501,8 @@ impl Wave<'_> {
         }
     }
 
-    /// The crossings inside the closed window, decided on the exact
-    /// segment. With `exact` each also carries its unrounded time.
+    /// The crossings inside the closed window, decided on the exact segment
+    /// for a pair and with `exact`, which also gives each its unrounded time.
     fn crossings(
         &self,
         search: &Search,
@@ -2502,6 +2516,7 @@ impl Wave<'_> {
             hysteresis: f64,
             (start, end): Span,
             exact: bool,
+            exact_window: bool,
         ) -> Result<Vec<Instant>, analog::Error> {
             let mut found = wave
                 .crossings(threshold)
@@ -2509,13 +2524,21 @@ impl Wave<'_> {
                 .hysteresis(hysteresis)
                 .iter()?;
             Ok(std::iter::from_fn(move || found.next_crossing())
-                .filter(|hit| !hit.compare_time(start).is_lt() && !hit.compare_time(end).is_gt())
+                .filter(|hit| {
+                    if exact_window {
+                        !hit.compare_time(start).is_lt() && !hit.compare_time(end).is_gt()
+                    } else {
+                        start <= hit.time() && hit.time() <= end
+                    }
+                })
                 .map(|hit| (hit.time(), exact.then(|| hit.exact_time())))
                 .collect())
         }
         match self {
-            Self::One(wave) => inside(wave, *search, hysteresis, span, exact),
-            Self::Pair(wave) => inside(wave, *search, hysteresis, span, exact),
+            // A single signal outside a paired query counts by the rounded
+            // time, as it did before pairs.
+            Self::One(wave) => inside(wave, *search, hysteresis, span, exact, exact),
+            Self::Pair(wave) => inside(wave, *search, hysteresis, span, exact, true),
         }
     }
 
@@ -2863,6 +2886,12 @@ impl<'a, 'f> Analog<'a, 'f> {
             _ if span.0 == span.1 => None,
             _ => real.measured(|wave| wave.moments(span)),
         };
+        // The RMS of a pair is decided on its exact mean square, and can lie
+        // beyond the finite range, so it has no exact value of its own.
+        let pair_rms = match (statistic, &moments) {
+            (Statistic::Rms, Some((_, square))) => Some(square),
+            _ => None,
+        };
         let (low, high) = match statistic {
             Statistic::Bounds => {
                 let extrema = extrema();
@@ -2883,6 +2912,9 @@ impl<'a, 'f> Analog<'a, 'f> {
                         Some((mean, _)) => mean.clone(),
                         None => exact(stats.mean),
                     }
+                } else if pair_rms.is_some() {
+                    // Not compared: the mean square is.
+                    exact(0.0)
                 } else {
                     exact(stats.rms)
                 };
@@ -2894,8 +2926,8 @@ impl<'a, 'f> Analog<'a, 'f> {
             (Violation::BelowMin, min, low, Ordering::Less),
             (Violation::AboveMax, max, high, Ordering::Greater),
         ] {
-            let compare = |bound: f64| match &moments {
-                Some((_, square)) if statistic == Statistic::Rms => {
+            let compare = |bound: f64| match pair_rms {
+                Some(square) => {
                     if bound < 0.0 {
                         Ordering::Greater
                     } else {
@@ -2905,7 +2937,11 @@ impl<'a, 'f> Analog<'a, 'f> {
                 _ => measure.cmp(&exact(bound)),
             };
             if let Some(bound) = bound.filter(|&bound| compare(bound) == side) {
-                violations.push((at, reason, bound, nearest(&measure)));
+                let actual = match pair_rms {
+                    Some(_) => stats.rms,
+                    None => nearest(&measure),
+                };
+                violations.push((at, reason, bound, actual));
             }
         }
         violations.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
@@ -2952,18 +2988,33 @@ impl<'a, 'f> Analog<'a, 'f> {
         let settled = real
             .measured(|wave| wave.settling_time(span.0, span.1, target, tolerance))
             .map_err(|err| measurement_fault(self.frame, real.name(), err));
-        match settled {
-            Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
-            Ok(Some(at)) => self.frame.one_failure(|| {
+        let late = |at: f64, delay: f64| {
+            self.frame.one_failure(|| {
                 self.zoom(
                     &real,
                     span,
                     Some(at),
                     Violation::LateSettle,
                     max_settle_time,
-                    at - span.0,
+                    delay,
                 )
-            }),
+            })
+        };
+        match settled {
+            // A pair meets its deadline on the unrounded band entry.
+            Ok(Some(_)) if real.combine.is_some() => {
+                let (at, entry) = real
+                    .measured(|wave| wave.exact_settling_time(span.0, span.1, target, tolerance))
+                    .expect("a settled pair");
+                let delay = entry - exact(span.0);
+                if delay <= exact(max_settle_time) {
+                    Outcome::Pass
+                } else {
+                    late(at, nearest(&delay))
+                }
+            }
+            Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
+            Ok(Some(at)) => late(at, at - span.0),
             Ok(None) => self.frame.one_failure(|| {
                 let mut failure = self.failure(&real, Violation::NeverSettled);
                 failure.actual = real

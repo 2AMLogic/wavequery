@@ -369,8 +369,9 @@ Without a complete period, `periods` is 0 and every statistic, from `period`
 to the end of the table, is `null`; the same holds for `high_time`, `low_time`
 and `duty_cycle` when no period is paired. Times and durations are **ticks**
 of the reported `timescale` for a VCD and the units of the time scale
-(seconds) for a rawfile. Durations between interpolated edges are differences
-of the rounded crossing times, so an analog clock that is ideal can show
+(seconds) for a rawfile. Durations between interpolated edges of a single
+signal are differences of the rounded crossing times (a pair subtracts the
+unrounded ones), so an analog clock that is ideal can show
 jitter at the level of floating-point rounding.
 
 ### Propagation delay
@@ -486,7 +487,9 @@ are each rounded to an `f64` and the rounded levels are not exactly 1 apart.
   at the right time. So are the time-weighted `mean` and `rms`,
   `peak_to_peak`, the levels `slew` takes from the window ends, a settling
   band, and the order of two `delay` events whose times round to the same
-  `f64`. The library form is
+  `f64`. A paired assertion compares a `settling` deadline with the
+  unrounded band entry, and the `period` durations of a pair (and the high and
+  low times) are differences of unrounded crossing times. The library form is
   [`Waveform::pair`](src/analog.rs), whose samples are kept exact.
 - **Range and change times.** A signal has no value outside its samples, so
   the pair is defined on the overlap of the two sampled ranges and changes

@@ -408,25 +408,58 @@ impl<'a, S: Sample> Waveform<'a, S> {
             return Err(Error::NegativeWidth(tolerance));
         }
         if S::EXACT {
-            // `target ± tolerance` need not be an `f64`, so move the signal
-            // instead of the band.
-            let moved = self.less(&rational(target));
-            let samples: Vec<Exact<'_>> = moved.iter().map(Exact).collect();
-            let moved = Waveform {
-                time: self.time,
-                value: &samples,
-            };
             return Ok(
-                match moved.settled_within(start, end, -tolerance, tolerance) {
-                    None => None,
-                    Some(SettlingEntry::WindowStart) => Some(SettlingEntry::WindowStart),
-                    Some(SettlingEntry::BandEntry(event)) => {
-                        Some(SettlingEntry::BandEntry(event.detach()))
-                    }
-                },
+                self.moved_settling(start, end, target, tolerance, |entry| match entry {
+                    SettlingEntry::WindowStart => SettlingEntry::WindowStart,
+                    SettlingEntry::BandEntry(event) => SettlingEntry::BandEntry(event.detach()),
+                }),
             );
         }
         Ok(self.settled_within(start, end, target - tolerance, target + tolerance))
+    }
+
+    /// The settling entry of a validated window, decided on exact values.
+    /// `target ± tolerance` need not be an `f64`, so the signal is moved
+    /// instead of the band.
+    fn moved_settling<R>(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        target: f64,
+        tolerance: f64,
+        read: impl FnOnce(SettlingEntry<Exact<'_>>) -> R,
+    ) -> Option<R> {
+        let moved = self.less(&rational(target));
+        let samples: Vec<Exact<'_>> = moved.iter().map(Exact).collect();
+        let moved = Waveform {
+            time: self.time,
+            value: &samples,
+        };
+        moved
+            .settled_within(start, end, -tolerance, tolerance)
+            .map(read)
+    }
+
+    /// [`Self::settling_time`] with the entry unrounded as well, to compare
+    /// with a deadline. The level and width are those `settling_time` has
+    /// already accepted.
+    pub(crate) fn exact_settling_time(
+        &self,
+        start: f64,
+        end: f64,
+        target: f64,
+        tolerance: f64,
+    ) -> Option<(f64, BigRational)> {
+        self.moved_settling(
+            TimeBound::Binary(start),
+            TimeBound::Binary(end),
+            target,
+            tolerance,
+            |entry| match entry {
+                SettlingEntry::WindowStart => (start, rational(start)),
+                SettlingEntry::BandEntry(event) => (event.time(), event.exact_time()),
+            },
+        )
     }
 
     /// The last entry into `[low, high]` of a validated window.
@@ -525,8 +558,8 @@ impl<'a, S: Sample> Waveform<'a, S> {
         }
         self.check_window(start, end)?;
 
-        if S::EXACT && spec.levels.is_none() {
-            return self.exact_transition(start, end, spec.fractions);
+        if S::EXACT {
+            return self.exact_transition(start, end, spec);
         }
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
@@ -559,26 +592,31 @@ impl<'a, S: Sample> Waveform<'a, S> {
         })
     }
 
-    /// [`Self::transition_in`] between the values at the window ends, with
-    /// the levels and thresholds kept exact.
+    /// [`Self::transition_in`] on exact samples, with the levels and
+    /// thresholds kept exact.
     fn exact_transition(
         &self,
         start: TimeBound<'_>,
         end: TimeBound<'_>,
-        (low_fraction, high_fraction): (f64, f64),
+        spec: &TransitionSpec,
     ) -> Result<Transition<S>, Error> {
-        let extrema = self.exact_extrema(start, end);
-        let unusable = extrema.no_step();
-        let (first, last) = (extrema.initial, extrema.final_value);
-        let direction = if last > first {
-            Edge::Rising
-        } else {
-            Edge::Falling
-        };
-        let (low, high) = if last > first {
-            (first, last)
-        } else {
-            (last, first)
+        let (low_fraction, high_fraction) = spec.fractions;
+        let ((low, high), directions, unusable): (_, &[Edge], _) = match spec.levels {
+            Some((low, high)) => (
+                (rational(low), rational(high)),
+                &[Edge::Rising, Edge::Falling],
+                None,
+            ),
+            None => {
+                let extrema = self.exact_extrema(start, end);
+                let unusable = extrema.no_step();
+                let (first, last) = (extrema.initial, extrema.final_value);
+                if last > first {
+                    ((first, last), &[Edge::Rising], unusable)
+                } else {
+                    ((last, first), &[Edge::Falling], unusable)
+                }
+            }
         };
         let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
         let edge = match unusable {
@@ -594,7 +632,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
                     value,
                 };
                 let (below, above) = (moved(&from_samples), moved(&to_samples));
-                self.first_edge((&below, 0.0), (&above, 0.0), start, end, &[direction])?
+                self.first_edge((&below, 0.0), (&above, 0.0), start, end, directions)?
                     .map(|found| {
                         let height = nearest(&(&to - &from));
                         found.edge(nearest(&from), nearest(&to), height, EventTime::detach)
@@ -1179,7 +1217,50 @@ fn square_root(value: &BigRational) -> f64 {
     let scaled = BigRational::new_raw(numer, denom);
     let root = scaled.to_f64().expect("scaled value").sqrt();
     let half = (exponent / 2) as i32;
-    root * 2.0_f64.powi(half) * 2.0_f64.powi(exponent as i32 - half)
+    nearest_root(
+        value,
+        root * 2.0_f64.powi(half) * 2.0_f64.powi(exponent as i32 - half),
+    )
+}
+
+/// The `f64` nearest the square root of a positive `value`, from an estimate
+/// a few steps from it. Each step is decided on the exact square of the
+/// midpoint between two adjacent numbers, and a tie goes to the even one.
+fn nearest_root(value: &BigRational, estimate: f64) -> f64 {
+    // The number after `MAX`, for the midpoint at which a root overflows.
+    let exact = |x: f64| {
+        if x.is_finite() {
+            rational(x)
+        } else {
+            // `MAX` plus its last place: 2 to the 1024.
+            rational(f64::MAX) + rational(2.0_f64.powi(971))
+        }
+    };
+    let against_midpoint = |a: f64, b: f64| {
+        let midpoint = (exact(a) + exact(b)) / rational(2.0);
+        value.cmp(&(&midpoint * &midpoint))
+    };
+    let mut root = estimate.min(f64::MAX);
+    loop {
+        let odd = root.to_bits() & 1 == 1;
+        if root.is_finite() {
+            let next = f64::from_bits(root.to_bits() + 1);
+            let order = against_midpoint(root, next);
+            if order.is_gt() || (order.is_eq() && odd) {
+                root = next;
+                continue;
+            }
+        }
+        if root > 0.0 {
+            let previous = f64::from_bits(root.to_bits() - 1);
+            let order = against_midpoint(previous, root);
+            if order.is_lt() || (order.is_eq() && odd) {
+                root = previous;
+                continue;
+            }
+        }
+        return root;
+    }
 }
 
 /// Exact rational value of a finite binary sample or coordinate.
@@ -1368,25 +1449,50 @@ impl<'a, S: Sample> Crossings<'a, S> {
         if !hysteresis.is_finite() || hysteresis < 0.0 {
             return Err(Error::NegativeWidth(hysteresis));
         }
-        let (low, high) = (threshold - hysteresis, threshold + hysteresis);
-        let below = waveform
-            .value
-            .first()
-            .is_some_and(|v| v.against(low) != Ordering::Greater);
-        let above = waveform
-            .value
-            .first()
-            .is_some_and(|v| v.against(high) != Ordering::Less);
+        // The band edges of exact samples need not be `f64` numbers.
+        let band = if S::EXACT {
+            let (level, width) = (rational(threshold), rational(hysteresis));
+            Band::Exact(Box::new((&level - &width, &level + &width)))
+        } else {
+            Band::Rounded(threshold - hysteresis, threshold + hysteresis)
+        };
+        let first = waveform.value.first();
+        let below = first.is_some_and(|v| band.below(v));
+        let above = first.is_some_and(|v| band.above(v));
         Ok(CrossingsIter {
             waveform,
             threshold,
             edge,
-            low,
-            high,
+            band,
             next: 0,
             below,
             above,
         })
+    }
+}
+
+/// The edges of the hysteresis band of a search.
+#[derive(Clone, Debug)]
+enum Band {
+    Rounded(f64, f64),
+    Exact(Box<(BigRational, BigRational)>),
+}
+
+impl Band {
+    /// Whether `value` is at or below the lower edge.
+    fn below<S: Sample>(&self, value: &S) -> bool {
+        match self {
+            Self::Rounded(low, _) => value.against(*low) != Ordering::Greater,
+            Self::Exact(edges) => value.exact() <= edges.0,
+        }
+    }
+
+    /// Whether `value` is at or above the upper edge.
+    fn above<S: Sample>(&self, value: &S) -> bool {
+        match self {
+            Self::Rounded(_, high) => value.against(*high) != Ordering::Less,
+            Self::Exact(edges) => value.exact() >= edges.1,
+        }
     }
 }
 
@@ -1396,8 +1502,7 @@ pub struct CrossingsIter<'a, S: Sample = f64> {
     waveform: Waveform<'a, S>,
     threshold: f64,
     edge: Edge,
-    low: f64,
-    high: f64,
+    band: Band,
     next: usize,
     below: bool,
     above: bool,
@@ -1550,8 +1655,8 @@ impl<S: Sample> CrossingsIter<'_, S> {
             );
             let rising = self.below && starts_low && ends_high;
             let falling = self.above && !ends_high && starts_high;
-            self.below |= v1.against(self.low) != Ordering::Greater;
-            self.above |= v1.against(self.high) != Ordering::Less;
+            self.below |= self.band.below(&v1);
+            self.above |= self.band.above(&v1);
             let hit = match self.edge {
                 Edge::Rising => rising,
                 Edge::Falling => falling,
@@ -2162,6 +2267,61 @@ mod tests {
             assert_close(stats.mean, 3.5, 1e-12);
             assert_close(mean.value_at(2.5).unwrap(), 3.25, 0.0);
         });
+    }
+
+    #[test]
+    fn a_pair_takes_explicit_transition_levels_exactly() {
+        let (time, high) = ([0.0, 1.0], 1.0 + f64::EPSILON);
+        let values = [1.0, high];
+        let a = waveform(&time, &values);
+        let b = waveform(&time, &[0.0, 0.0]);
+        with_pair(&a, &b, Combine::Difference, |ramp| {
+            let spec = TransitionSpec {
+                levels: Some((1.0, high)),
+                ..TransitionSpec::default()
+            };
+            let edge = ramp.transition(0.0, 1.0, &spec).unwrap().edge.unwrap();
+            assert_eq!((edge.from.time(), edge.to.time()), (0.1, 0.9));
+        });
+    }
+
+    #[test]
+    fn a_pair_rms_is_rounded_once() {
+        let time = [0.0, 1.0];
+        let a = waveform(&time, &[1.0, 1.0]);
+        // Just below and just above half a step over one.
+        for under in [1.1102230246251568e-16, 1.1102230246251564e-16] {
+            let values = [-under, -under];
+            let b = waveform(&time, &values);
+            with_pair(&a, &b, Combine::Difference, |constant| {
+                let stats = constant.stats(0.0, 1.0).unwrap();
+                assert_eq!(stats.rms, stats.mean, "{under}");
+            });
+        }
+        let one = rational(1.0);
+        let midpoint = &one + rational(f64::EPSILON) / rational(2.0);
+        let above = &midpoint + rational(2.0_f64.powi(-200));
+        assert_eq!(square_root(&(&midpoint * &midpoint)), 1.0);
+        assert_eq!(square_root(&(&above * &above)), 1.0 + f64::EPSILON);
+        assert_eq!(square_root(&(rational(1e308) * rational(1e308))), 1e308);
+        let beyond = rational(f64::MAX) * rational(2.0);
+        assert_eq!(square_root(&(&beyond * &beyond)), f64::INFINITY);
+    }
+
+    #[test]
+    fn a_pair_period_does_not_depend_on_the_time_origin() {
+        use crate::period::Instant;
+        for origin in [0.0, 2.0_f64.powi(50)] {
+            let time = [0.0, 1.0, 2.0, 3.0].map(|t| origin + t);
+            let a = waveform(&time, &[-1.0, 2.0, -2.0, 1.0]);
+            let b = waveform(&time, &[0.0; 4]);
+            with_pair(&a, &b, Combine::Difference, |wave| {
+                let mut search = wave.crossings(0.0).edge(Edge::Rising).iter().unwrap();
+                let first = search.next_crossing().unwrap();
+                let second = search.next_crossing().unwrap();
+                assert_eq!(second.since(first), 7.0 / 3.0, "{origin}");
+            });
+        }
     }
 
     #[test]

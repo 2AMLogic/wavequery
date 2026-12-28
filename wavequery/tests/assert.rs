@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wavequery::assert::{
-    Check, Combine, Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report,
-    Sample, Target, Time, Violation, Window,
+    Check, Combine, Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record,
+    Report, Sample, Target, Time, Violation, Window,
 };
 
 /// One tick is one nanosecond. `clk` rises at 5, 15, 25 and 35 and falls at
@@ -4048,4 +4048,64 @@ fn a_dropped_neighbour_marks_a_counterexample_truncated() {
         assert_eq!(found[0].samples.len(), max_events);
         assert!(found[0].truncated, "pair: {pair}");
     }
+}
+
+#[test]
+fn a_pair_rms_beyond_the_finite_range_fails_and_is_reported() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[1e308, 1e308], &[-1e308, -1e308]);
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "huge", "kind": "rms", "signal": "v(a)", "with": "v(b)", "max": 1e308 }
+        ]
+    }));
+    let found = failures(&report);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].actual, Some(Sample::Real(f64::INFINITY)));
+    serde_json::to_string(&report).unwrap();
+}
+
+#[test]
+fn a_pair_settles_late_by_less_than_one_step_of_an_f64() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[0.0, 1.0], &[TINY, TINY]);
+    // The band is entered at exactly 0.5 + 2^-55.
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "late", "kind": "settling", "signal": "v(a)", "with": "v(b)", "target": 1.0, "tolerance": 0.5, "max_settle_time": 0.5 }
+        ]
+    }));
+    let found = failures(&report);
+    assert_eq!(found.len(), 1, "{report:?}");
+    assert_eq!(found[0].reason, Violation::LateSettle);
+}
+
+#[test]
+fn a_single_signal_window_counts_crossings_by_their_rounded_time() {
+    let dir = TempDir::new();
+    let raw = columns_raw(&dir, &[0.0, 3.0], &[0.0, 0.0]);
+    let third = 1.0 / 3.0;
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "one", "kind": "crossings", "signal": "v(a)", "threshold": 1.0, "start": third, "end": third, "min_count": 1 }
+        ]
+    }));
+    assert_eq!(report.passed, 1, "{report:?}");
+}
+
+#[test]
+fn a_pair_arms_its_hysteresis_on_the_exact_band_edge() {
+    let dir = TempDir::new();
+    // `v(a) - v(b)` never falls to `1 - 2^-55`.
+    let raw = columns_raw(&dir, &[1.0, 1.0], &[TINY / 2.0, -TINY / 2.0]);
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "none", "kind": "crossings", "signal": "v(a)", "with": "v(b)", "threshold": 1.0, "hysteresis": TINY, "max_count": 0 }
+        ]
+    }));
+    assert_eq!(report.passed, 1, "{report:?}");
 }
