@@ -15,7 +15,8 @@
 //! crossings with a hysteresis band can produce) counts as a period but has
 //! no high or low time.
 
-use crate::analog::{Edge, EventTime};
+use crate::analog::{Edge, EventTime, Sample};
+use num_traits::ToPrimitive;
 use std::fmt;
 
 /// A time coordinate of an edge.
@@ -37,10 +38,18 @@ impl Instant for u64 {
     }
 }
 
-/// Durations are differences of the rounded event times.
-impl Instant for EventTime {
+/// Durations are differences of the rounded event times. Those of exact
+/// samples are differences of the unrounded times, rounded once, so they do
+/// not depend on where the time axis starts.
+impl<S: Sample> Instant for EventTime<S> {
     fn since(self, earlier: Self) -> f64 {
-        self.time() - earlier.time()
+        if S::EXACT {
+            (self.exact_time() - earlier.exact_time())
+                .to_f64()
+                .expect("duration converts to floating point")
+        } else {
+            self.time() - earlier.time()
+        }
     }
 }
 

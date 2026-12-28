@@ -104,11 +104,11 @@ Options may come before or after the verb, written `--flag value` or
 | `slice --signals a,b --start t0 --end t1 [--max-events n]` | what happened in a window? | yes | yes |
 | `transitions --signal s [--start t0] [--end t1] [--max-events n]` | how did one signal change? | yes | no (`unsupported`) |
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
-| `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
-| `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
-| `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
-| `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
-| `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
+| `crossings --signal s --threshold v [--minus s \| --mean s] [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
+| `measure --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
+| `slew --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
+| `period --signal s [--minus s \| --mean s] [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
+| `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--trigger-minus s \| --trigger-mean s] [--response-minus s \| --response-mean s] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
 | `activity (--signals a,b \| --scope p) [--start t0] [--end t1] [--limit n] [--max-distinct n]` | how much did each signal switch? | yes | no (`unsupported`) |
 | `ac --signal s [--reference r] [--at f] [--loop-gain inverted\|direct] [--limit n]` | what are the gain, bandwidth and margins of a frequency response? | no (`unsupported`) | AC plots |
@@ -166,7 +166,7 @@ The cap applies to the combined event list.
     {"format":"vcd",...,"signals":[{"index":0,"name":"top.clk"},{"index":4,"name":"top.valid"},{"index":5,"name":"top.rst_n"}],"start":4,"end":10,"max_events":1000,"initial":[{"index":0,"signal":"top.clk","value":"0"},{"index":4,"signal":"top.valid","value":"1"},{"index":5,"signal":"top.rst_n","value":"1"}],"events":[{"at":4,"index":4,"signal":"top.valid","value":"1"},{"at":4,"index":5,"signal":"top.rst_n","value":"1"},{"at":5,"index":0,"signal":"top.clk","value":"1"},{"at":10,"index":0,"signal":"top.clk","value":"0"}],"truncated":false}
 
     wq slice tran.raw --signals 'v(in),v(out)' --start 5e-7 --end 2e-6 --max-events 3
-    {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.0},{"index":2,"signal":"v(out)","value":0.0}],"events":[{"at":1e-6,"index":1,"signal":"v(in)","value":1.0},{"at":1e-6,"index":2,"signal":"v(out)","value":0.0004998332893615752},{"at":2e-6,"index":1,"signal":"v(in)","value":1.0}],"truncated":true}
+    {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.4309675302776312},{"index":2,"signal":"v(out)","value":0.00009285308587540261}],"events":[{"at":5.509675302776312e-7,"index":1,"signal":"v(in)","value":0.5509675302776312},{"at":5.509675302776312e-7,"index":2,"signal":"v(out)","value":0.0001517545130527826},{"at":6.709675302776312e-7,"index":1,"signal":"v(in)","value":0.6709675302776312}],"truncated":true}
 
 `transitions` lists the changes of one VCD signal. `--start` defaults to 0
 and `--end` to the last timestamp in the file. It reads VCD files only.
@@ -221,7 +221,7 @@ The search starts at the first sample to preserve hysteresis history and
 ends at the first crossing past `--end`.
 
     wq crossings tran.raw --signal 'v(out)' --threshold 0.001 --edge rising
-    {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[1.5006670896914472e-6],"truncated":false}
+    {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555807e-6],"truncated":false}
 
 `measure` returns the statistics of a real signal over the closed window:
 `min`, `max`, `peak_to_peak`, the time-weighted `mean` and `rms`, with the
@@ -369,8 +369,9 @@ Without a complete period, `periods` is 0 and every statistic, from `period`
 to the end of the table, is `null`; the same holds for `high_time`, `low_time`
 and `duty_cycle` when no period is paired. Times and durations are **ticks**
 of the reported `timescale` for a VCD and the units of the time scale
-(seconds) for a rawfile. Durations between interpolated edges are differences
-of the rounded crossing times, so an analog clock that is ideal can show
+(seconds) for a rawfile. Durations between interpolated edges of a single
+signal are differences of the rounded crossing times (a pair subtracts the
+unrounded ones), so an analog clock that is ideal can show
 jitter at the level of floating-point rounding.
 
 ### Propagation delay
@@ -453,6 +454,58 @@ of the axis, and a one-bit edge from 2^53 ticks up, which has no exact
 floating-point time, is `coordinate_precision`. `--limit` (1000) cuts
 `delays` and `unmatched_triggers` each; `unmatched` and `delay` cover the
 whole trace, and `truncated` is `true` when either list was cut.
+
+### Pairs: the difference or the mean of two signals
+
+`crossings`, `measure`, `slew` and `period` measure a pair when `--minus <s>`
+or `--mean <s>` names a second real signal next to `--signal`: the first
+signal minus the second, or the mean of the two, `(a + b) / 2`. `delay` takes
+a pair on either side with `--trigger-minus`, `--trigger-mean`,
+`--response-minus` or `--response-mean`. The pair is one signal: every level,
+window and answer is in its units, and the document names both signals with
+`with` and says which combination was taken in `combine`. Neither key is
+present for one signal.
+
+    wq measure tran.raw --signal 'v(out)' --minus 'v(in)' --start 2e-6 --end 3e-6
+    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","start":2e-6,"end":3e-6,"min":-0.9985011678130131,"max":-0.9975031657281586,"peak_to_peak":0.0009980020848545702,"mean":-0.9980020837767337,"rms":0.9980021253601524}
+
+    wq crossings tran.raw --signal 'v(out)' --minus 'v(in)' --threshold -0.999 --edge rising
+    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","threshold":-0.999,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555816e-6],"truncated":false}
+
+The input steps to 1 V at 1 µs, so the difference crosses -0.999 where
+`v(out)` reaches 1 mV, the time `crossings --signal 'v(out)' --threshold 0.001`
+reports above. The two differ by less than 1e-21 s, because -0.999 and 0.001
+are each rounded to an `f64` and the rounded levels are not exactly 1 apart.
+
+- **Exactness.** The difference of two stored samples is generally not an
+  `f64`, so the pair is not built as a rounded slice. Each value of the pair
+  is the exact difference or mean, and every decision is made on it: whether
+  a sample is above a threshold or inside a band, where a crossing lies on
+  its segment, which sample is the extreme, and whether a window holds a
+  step. A result is rounded once, when it is reported, so a difference
+  smaller than one `f64` step still crosses a threshold it passes through,
+  at the right time. So are the time-weighted `mean` and `rms`,
+  `peak_to_peak`, the levels `slew` takes from the window ends, a settling
+  band, and the order of two `delay` events whose times round to the same
+  `f64`. A paired assertion compares a `settling` deadline with the
+  unrounded band entry, and the `period` durations of a pair (and the high and
+  low times) are differences of unrounded crossing times. The library form is
+  [`Waveform::pair`](src/analog.rs), whose samples are kept exact.
+- **Range and change times.** A signal has no value outside its samples, so
+  the pair is defined on the overlap of the two sampled ranges and changes
+  wherever either signal does, the other interpolated on its own segment. A
+  rawfile pair shares the plot's scale, so it has the scale as its time axis
+  and each value combines the two stored samples. A VCD pair has a sample at
+  every tick either variable changes, in whole ticks. The default window is
+  the overlap; a window outside it is `invalid_window`, and two signals whose
+  ranges do not overlap are `invalid_window` too, not an empty answer.
+- **What is refused.** Both names must be real signals of the one selected
+  plot: a one-bit signal, including in `period` and on either side of
+  `delay`, is `not_a_real_signal`; a complex plot is `complex_signal`; a
+  name no other plot or signal has is `unknown_signal`. `--minus` and `--mean`
+  go alone: giving both is `invalid_arguments`. In an `assert` record, a
+  `delay` with a pair on either side names the response in `to_signal`,
+  `to_with` and `to_combine`.
 
 ### Setup and hold margin
 
@@ -840,7 +893,13 @@ manifest, the checks and the report are those of the library's
 - **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
   signals as `wq signals` spells them. **Analog checks** (`bounds`,
   `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
-  real rawfile plot. **Frequency-response checks** (`gain`, `bandwidth`,
+  real rawfile plot, and a pair when `with` names a second variable of the
+  plot: `signal` minus `with`, or their mean with `"combine": "mean"`, as
+  exact as the `--minus` and `--mean` of the verbs. A `delay` check pairs
+  each side with `from_with` and `to_with`, each with its own `from_combine`
+  or `to_combine`; a `combine` without its `with` is invalid. A failure
+  record repeats `with` and `combine`, and its samples list both variables.
+  **Frequency-response checks** (`gain`, `bandwidth`,
   `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
   **`diff`** compares with a reference file, whose `reference` path
   resolves like a target path. An unknown key, an unknown check kind or a
