@@ -702,7 +702,10 @@ is 0 and `snr_db` is `"Infinity"`.
   clock's last edge is the last point of the record). A clock edge at the
   capture's last tick is included by default. An explicit `--end` excludes
   the edge at that tick. The resampler can interpolate toward the nearest
-  selected edges outside the window. VCD bounds keep their decimal
+  selected edges outside the window; where the grid needs one whose word has
+  no exact number, the error names that edge. Interpolation is taken about
+  the record's median sample, so a DC offset does not round the signal away.
+  VCD bounds keep their decimal
   precision, else `coordinate_precision`. A clocked
   record also reports `coordinate_precision` if rounding its default end
   would change the last interval beyond the precision of the record. The

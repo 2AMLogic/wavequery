@@ -1407,6 +1407,103 @@ fn exact_clocked_codes_keep_their_ac_amplitude_across_offsets_and_word_sizes() {
 }
 
 #[test]
+fn a_dc_offset_does_not_change_a_record_interpolated_between_edges() {
+    let offset = (1_u64 << 52) + 32;
+    // Every grid point of [2, 130) lies halfway between two rising edges.
+    for codes in [[0, 1, 2, 1], [0, 1, 0, 0]] {
+        for taper in ["rectangular", "hann"] {
+            let [plain, shifted] = [0, offset].map(|offset| {
+                let mut vcd = String::from(
+                    "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 53 \" code $end $enddefinitions $end\n",
+                );
+                for k in 0..68 {
+                    let code = offset + codes[k % codes.len()];
+                    vcd.push_str(&format!("#{} 0! b{code:b} \"\n#{} 1!\n", 2 * k, 2 * k + 1));
+                }
+                let file = Scratch::write("offset.vcd", vcd.into_bytes());
+                ok(&[
+                    "spectrum",
+                    &file.arg(),
+                    "--clock",
+                    "clk",
+                    "--signal",
+                    "code",
+                    "--start",
+                    "2",
+                    "--end",
+                    "130",
+                    "--taper",
+                    taper,
+                ])
+                .1
+            });
+            assert_eq!(plain["resample"]["interpolated"], 64);
+            for key in ["signal_power", "harmonic_power", "harmonics", "warning"] {
+                assert_eq!(shifted[key], plain[key], "{key}, {codes:?}, {taper}");
+            }
+            let dc = plain["dc"].as_f64().expect("a dc") + offset as f64;
+            assert_eq!(shifted["dc"].as_f64(), Some(dc), "{codes:?}, {taper}");
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_edge_the_grid_interpolates_towards_is_named() {
+    // Rising edges at ticks 1, 3, ..., 131; the word at one of them is `x`.
+    let capture = |unknown: u32| {
+        let mut vcd = String::from(
+            "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 8 \" code $end $enddefinitions $end\n",
+        );
+        for k in 0..66u32 {
+            let code = if 2 * k + 1 == unknown {
+                "x".to_owned()
+            } else {
+                format!("{:b}", [1, 2, 3, 2][k as usize % 4])
+            };
+            vcd.push_str(&format!("#{} 0! b{code} \"\n#{} 1!\n", 2 * k, 2 * k + 1));
+        }
+        Scratch::write("unknown_edge.vcd", vcd.into_bytes())
+    };
+    for (unknown, start, end) in [(1, "2", "130"), (129, "2", "130")] {
+        let file = capture(unknown);
+        let message = err(
+            &[
+                "spectrum",
+                &file.arg(),
+                "--clock",
+                "clk",
+                "--signal",
+                "code",
+                "--start",
+                start,
+                "--end",
+                end,
+            ],
+            1,
+            "invalid_waveform",
+        );
+        assert!(
+            message.to_string().contains(&format!("tick {unknown}")),
+            "{message}"
+        );
+    }
+    // A window on the edges needs no neighbour.
+    let file = capture(1);
+    ok(&[
+        "spectrum",
+        &file.arg(),
+        "--clock",
+        "clk",
+        "--signal",
+        "code",
+        "--start",
+        "3",
+        "--end",
+        "131",
+    ]);
+}
+
+#[test]
 fn a_vcd_bound_that_a_float_cannot_hold_is_refused() {
     let origin = 1u64 << 52;
     let mut vcd = String::from("$timescale 1 ns $end $var real 64 ! v $end $enddefinitions $end\n");

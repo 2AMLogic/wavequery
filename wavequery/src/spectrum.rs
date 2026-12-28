@@ -331,7 +331,10 @@ pub fn analyze(
     if final_offset - (last_sample - start) > roundoff {
         return Err(Error::Window { start, end });
     }
-    let (mut record, resample) = resample(time, value, start, interval, first, last);
+    // Interpolate and analyze about a level of the record: values formed at
+    // the height of a large offset would round the signal away.
+    let level = reference_level(value, first, last);
+    let (mut record, resample) = resample(time, value, level, start, interval, first, last);
     if record.iter().all(|&x| x == record[0]) {
         return Err(Error::ConstantInput);
     }
@@ -350,7 +353,7 @@ pub fn analyze(
     // Removing the rounded mean can leave a fractional sample unit of DC.
     // Subtract that residual before tapering, where it would leak into bin 1.
     let remainder = compensated_sum(record.iter().map(|x| x - mean)) / points as f64;
-    let dc = mean * scale;
+    let dc = level + mean * scale;
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(points);
     let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
@@ -712,12 +715,28 @@ fn greatest(range: impl Iterator<Item = usize>, value: impl Fn(usize) -> f64) ->
     best
 }
 
-/// The record on its uniform grid: the samples in `[first, last)`, and every
+/// The level the record `[first, last)` is taken about: its median sample,
+/// which a few outliers such as a reset value do not move. It is zero when a
+/// sample the grid may use lies too far from the median for an `f64`.
+fn reference_level(value: &[f64], first: usize, last: usize) -> f64 {
+    let mut sorted = value[first..last].to_vec();
+    let middle = sorted.len() / 2;
+    let level = *sorted.select_nth_unstable_by(middle, f64::total_cmp).1;
+    let used = &value[first.saturating_sub(1)..value.len().min(last + 1)];
+    if used.iter().all(|&x| (x - level).is_finite()) {
+        level
+    } else {
+        0.0
+    }
+}
+
+/// The record on its uniform grid, less `level`: the samples in `[first, last)`, and every
 /// grid point between two of them, interpolated linearly. A grid point
 /// within [`ON_SAMPLE`] of an interval of a sample is that sample.
 fn resample(
     time: &[f64],
     value: &[f64],
+    level: f64,
     start: f64,
     interval: f64,
     first: usize,
@@ -737,12 +756,13 @@ fn resample(
             next += 1;
         }
         // Past the final sample only by roundoff, as `analyze` checked.
+        let offset = |index: usize| value[index] - level;
         let on_sample = if next == time.len() {
-            value.last().copied()
+            Some(offset(next - 1))
         } else if since(next) - at <= tolerance {
-            Some(value[next])
+            Some(offset(next))
         } else if next > 0 && at - since(next - 1) <= tolerance {
-            Some(value[next - 1])
+            Some(offset(next - 1))
         } else {
             None
         };
@@ -754,8 +774,8 @@ fn resample(
                     at,
                     since(before),
                     since(after),
-                    value[before],
-                    value[after],
+                    offset(before),
+                    offset(after),
                 ));
                 interpolated += 1;
                 // The error of linear interpolation at `at` is bounded by

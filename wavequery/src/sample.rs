@@ -257,7 +257,8 @@ fn real_sample(
 /// The samples that [`real_samples`] would give at the last edge before
 /// `start` and at the first edge from the exclusive `end` on, if supplied.
 /// These let a resampler interpolate up to the ends of a window. An entry
-/// is `None` when there is no such edge or it has no exact sample.
+/// is `None` when there is no such edge, and the error when that edge has no
+/// exact sample, for a caller whose window needs it.
 #[allow(clippy::too_many_arguments)]
 pub fn neighbouring_samples(
     trace: &Trace,
@@ -268,13 +269,12 @@ pub fn neighbouring_samples(
     start: u64,
     end: Option<u64>,
     signed: bool,
-) -> [Option<(f64, f64)>; 2] {
+) -> [Option<Result<(f64, f64), SampleError>>; 2] {
     let before = start
         .checked_sub(1)
         .and_then(|last| clock_edges(trace, clock, edge, 0, last).last());
     let after = end.and_then(|end| clock_edges(trace, clock, edge, end, trace.end_time).next());
-    [before, after]
-        .map(|at| at.and_then(|at| real_sample(trace, signal, at.time, reading, signed).ok()))
+    [before, after].map(|at| at.map(|at| real_sample(trace, signal, at.time, reading, signed)))
 }
 
 /// The values of `signal` at the edges of `clock` from `start` inclusive to

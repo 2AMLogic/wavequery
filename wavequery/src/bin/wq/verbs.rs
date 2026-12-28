@@ -3209,18 +3209,44 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 end_tick,
                 query.signed,
             );
-            if let Some((tick, number)) = before {
-                time.insert(0, tick);
-                value.insert(0, number);
+            // An unreadable neighbour matters only if the grid reaches it.
+            let needs_before = start < first_edge;
+            let needs_after =
+                start + (end - start) / points as f64 * (points - 1) as f64 > last_edge;
+            let mut unread_before = None;
+            match before {
+                Some(Ok((tick, number))) => {
+                    time.insert(0, tick);
+                    value.insert(0, number);
+                }
+                Some(Err(error)) => unread_before = Some(error),
+                None => {}
             }
-            if let Some((tick, number)) = after {
-                time.push(tick);
-                value.push(number);
+            let mut unread_after = None;
+            match after {
+                Some(Ok((tick, number))) => {
+                    time.push(tick);
+                    value.push(number);
+                }
+                Some(Err(error)) => unread_after = Some(error),
+                None => {}
             }
             let found = Wave::Owned(time, value)
                 .validated(&selection.name, &source.file)?
                 .spectrum(start, end, &spec)
-                .map_err(failure)?;
+                .map_err(|error| {
+                    let unread = if needs_before {
+                        unread_before
+                    } else {
+                        unread_after.filter(|_| needs_after)
+                    };
+                    match (&error, unread) {
+                        (spectrum::Error::Window { .. }, Some(unread)) => {
+                            sample_failure(&selection.name, &source.file, unread)
+                        }
+                        _ => failure(error),
+                    }
+                })?;
             let coordinate = |at: f64| {
                 if at >= 0.0 && at.fract() == 0.0 {
                     Coordinate::Tick(at as u64)
