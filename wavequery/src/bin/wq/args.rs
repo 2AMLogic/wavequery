@@ -744,7 +744,7 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Crossings {
         signal: required("crossings", "signal", signal)?,
-        pair: pair("crossings", minus, mean)?,
+        pair: pair("crossings", "", minus, mean)?,
         threshold: required("crossings", "threshold", threshold)?,
         edge,
         hysteresis,
@@ -800,7 +800,7 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Measure {
         signal: required("measure", "signal", signal)?,
-        pair: pair("measure", minus, mean)?,
+        pair: pair("measure", "", minus, mean)?,
         start,
         end,
         settling,
@@ -837,7 +837,7 @@ fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     };
     Ok(Verb::Slew {
         signal: required("slew", "signal", signal)?,
-        pair: pair("slew", minus, mean)?,
+        pair: pair("slew", "", minus, mean)?,
         start,
         end,
         spec,
@@ -876,7 +876,7 @@ fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Period {
         signal: required("period", "signal", signal)?,
-        pair: pair("period", minus, mean)?,
+        pair: pair("period", "", minus, mean)?,
         threshold,
         hysteresis,
         edge,
@@ -918,13 +918,13 @@ fn delay(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     Ok(Verb::Delay(Delay {
         trigger: Side {
             signal: required("delay", "trigger", trigger)?,
-            pair: pair("delay", trigger_minus, trigger_mean)?,
+            pair: pair("delay", "trigger-", trigger_minus, trigger_mean)?,
             edge: trigger_edge,
             threshold: trigger_threshold,
         },
         response: Side {
             signal: required("delay", "response", response)?,
-            pair: pair("delay", response_minus, response_mean)?,
+            pair: pair("delay", "response-", response_minus, response_mean)?,
             edge: response_edge,
             threshold: response_threshold,
         },
@@ -1077,9 +1077,10 @@ fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
     }
 }
 
-/// The pair `--minus` or `--mean` names: at most one of the two.
+/// The pair `--<prefix>minus` or `--<prefix>mean` names: at most one of the two.
 fn pair(
     verb: &str,
+    prefix: &str,
     minus: Option<String>,
     mean: Option<String>,
 ) -> Result<Option<Pair>, Diagnostic> {
@@ -1094,7 +1095,7 @@ fn pair(
             combine: Combine::Mean,
         })),
         (Some(_), Some(_)) => Err(Diagnostic::usage(format!(
-            "`{verb}` takes `--minus` or `--mean`, not both"
+            "`{verb}` takes `--{prefix}minus` or `--{prefix}mean`, not both"
         ))),
     }
 }

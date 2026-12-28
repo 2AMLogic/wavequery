@@ -165,7 +165,7 @@ The cap applies to the combined event list.
     {"format":"vcd",...,"signals":[{"index":0,"name":"top.clk"},{"index":4,"name":"top.valid"},{"index":5,"name":"top.rst_n"}],"start":4,"end":10,"max_events":1000,"initial":[{"index":0,"signal":"top.clk","value":"0"},{"index":4,"signal":"top.valid","value":"1"},{"index":5,"signal":"top.rst_n","value":"1"}],"events":[{"at":4,"index":4,"signal":"top.valid","value":"1"},{"at":4,"index":5,"signal":"top.rst_n","value":"1"},{"at":5,"index":0,"signal":"top.clk","value":"1"},{"at":10,"index":0,"signal":"top.clk","value":"0"}],"truncated":false}
 
     wq slice tran.raw --signals 'v(in),v(out)' --start 5e-7 --end 2e-6 --max-events 3
-    {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.0},{"index":2,"signal":"v(out)","value":0.0}],"events":[{"at":1e-6,"index":1,"signal":"v(in)","value":1.0},{"at":1e-6,"index":2,"signal":"v(out)","value":0.0004998332893615752},{"at":2e-6,"index":1,"signal":"v(in)","value":1.0}],"truncated":true}
+    {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.4309675302776312},{"index":2,"signal":"v(out)","value":0.00009285308587540261}],"events":[{"at":5.509675302776312e-7,"index":1,"signal":"v(in)","value":0.5509675302776312},{"at":5.509675302776312e-7,"index":2,"signal":"v(out)","value":0.0001517545130527826},{"at":6.709675302776312e-7,"index":1,"signal":"v(in)","value":0.6709675302776312}],"truncated":true}
 
 `transitions` lists the changes of one VCD signal. `--start` defaults to 0
 and `--end` to the last timestamp in the file. It reads VCD files only.
@@ -220,7 +220,7 @@ The search starts at the first sample to preserve hysteresis history and
 ends at the first crossing past `--end`.
 
     wq crossings tran.raw --signal 'v(out)' --threshold 0.001 --edge rising
-    {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":2e-6,"limit":1000,"crossings":[1.5006670896914472e-6],"truncated":false}
+    {"format":"raw",...,"signal":"v(out)","threshold":0.001,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555807e-6],"truncated":false}
 
 `measure` returns the statistics of a real signal over the closed window:
 `min`, `max`, `peak_to_peak`, the time-weighted `mean` and `rms`, with the
@@ -471,8 +471,9 @@ present for one signal.
     {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","threshold":-0.999,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555816e-6],"truncated":false}
 
 The input steps to 1 V at 1 µs, so the difference crosses -0.999 where
-`v(out)` reaches 1 mV: the time `crossings --signal 'v(out)' --threshold 0.001`
-reports for this trace, to the last bit.
+`v(out)` reaches 1 mV, the time `crossings --signal 'v(out)' --threshold 0.001`
+reports above. The two differ by less than 1e-21 s, because -0.999 and 0.001
+are each rounded to an `f64` and the rounded levels are not exactly 1 apart.
 
 - **Exactness.** The difference of two stored samples is generally not an
   `f64`, so the pair is not built as a rounded slice. Each value of the pair

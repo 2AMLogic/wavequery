@@ -5645,3 +5645,64 @@ fn a_pair_refuses_what_a_single_signal_refuses_and_what_is_not_real() {
     let (_, single) = ok(&["measure", &fixture("tran_ascii.raw"), "--signal", "v(out)"]);
     assert!(single.get("with").is_none() && single.get("combine").is_none());
 }
+
+/// Every `tran.raw` example in the README is the output of `wq` on the one
+/// transient fixture, so the examples can be compared with each other.
+#[test]
+fn the_readme_transient_examples_are_those_of_the_fixture() {
+    let readme = include_str!("../README.md");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tran_ascii.raw");
+    let mut lines = readme.lines();
+    let mut examples = 0;
+    while let Some(line) = lines.next() {
+        let Some(command) = line.strip_prefix("    wq ") else {
+            continue;
+        };
+        if !command.contains(" tran.raw ") {
+            continue;
+        }
+        // No argument of these examples holds a space.
+        let args = command.split_whitespace().map(|arg| match arg {
+            "tran.raw" => fixture.to_owned(),
+            other => other.trim_matches('\'').to_owned(),
+        });
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wq"))
+            .args(args)
+            .output()
+            .expect("wq runs");
+        let printed = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let shown = lines.next().expect("an example shows its output");
+        let (_, tail) = shown.split_once("...,").expect("the head is elided");
+        assert!(printed.trim_end().ends_with(tail), "{command}: {printed}");
+        examples += 1;
+    }
+    assert_eq!(examples, 5);
+}
+
+#[test]
+fn delay_names_its_own_flags_when_a_side_is_given_both_combinations() {
+    for side in ["trigger", "response"] {
+        let minus = format!("--{side}-minus");
+        let mean = format!("--{side}-mean");
+        let message = err(
+            &[
+                "delay",
+                "t.raw",
+                "--trigger",
+                "a",
+                "--response",
+                "b",
+                &minus,
+                "c",
+                &mean,
+                "c",
+            ],
+            2,
+            "invalid_arguments",
+        );
+        assert_eq!(
+            message,
+            format!("`delay` takes `{minus}` or `{mean}`, not both")
+        );
+    }
+}

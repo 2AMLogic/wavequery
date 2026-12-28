@@ -2383,6 +2383,8 @@ struct Real<'a> {
     /// Each operand: its name and its samples against `time`. A pair has
     /// two, a signal on its own one.
     operands: Vec<(String, &'a [f64])>,
+    /// Each operand as a waveform, validated once at load.
+    waves: Vec<Waveform<'a>>,
     samples: Samples<'a>,
     combine: Option<Combine>,
 }
@@ -2440,6 +2442,7 @@ impl<'a> Real<'a> {
         Ok(Self {
             time: scale.expect("a subject names a signal"),
             operands,
+            waves,
             samples,
             combine: subject.with.map(|_| subject.combine()),
         })
@@ -2514,15 +2517,11 @@ impl<'a> Real<'a> {
     fn events_at(&self, at: f64) -> Vec<Event> {
         self.operands
             .iter()
-            .map(|(name, value)| Event {
+            .zip(&self.waves)
+            .map(|((name, _), wave)| Event {
                 at: Time::Real(at),
                 signal: name.clone(),
-                value: Sample::Real(
-                    Waveform::new(self.time, value)
-                        .expect("validated at load")
-                        .value_at(at)
-                        .expect("event in the sampled range"),
-                ),
+                value: Sample::Real(wave.value_at(at).expect("event in the sampled range")),
             })
             .collect()
     }
@@ -2666,10 +2665,13 @@ impl<'a, 'f> Analog<'a, 'f> {
             (window.start.real(), window.end.real()),
             self.frame.limits.events,
         );
-        let events = real.events_at(at);
+        let mut events = real.events_at(at);
+        // A pair has an event per operand, which the cap may not have room for.
+        let events_cut = events.len() > self.frame.limits.events;
+        events.truncate(self.frame.limits.events);
         samples.retain(|sample| sample.at != Time::Real(at));
         let context_limit = self.frame.limits.events.saturating_sub(events.len());
-        failure.truncated = samples.len() > context_limit;
+        failure.truncated = events_cut || samples.len() > context_limit;
         samples.truncate(context_limit);
         samples.extend(events);
         samples.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
@@ -3481,6 +3483,7 @@ mod tests {
         let real = Real {
             time: &time,
             operands: vec![("v(out)".to_owned(), &value[..])],
+            waves: vec![Waveform::new(&time, &value).unwrap()],
             samples: Samples::One(Waveform::new(&time, &value).unwrap()),
             combine: None,
         };

@@ -3493,3 +3493,23 @@ fn a_combine_needs_a_with_and_its_value_is_known() {
     }));
     assert_eq!(parsed.run().passed, 2);
 }
+
+#[test]
+fn max_events_bounds_the_samples_of_a_pair_at_a_counterexample() {
+    let dir = TempDir::new();
+    let raw = pair_raw(&dir);
+    for max_events in 1..=3 {
+        let report = run(&json!({
+            "max_events": max_events,
+            "targets": files(&[&raw]),
+            "assertions": [
+                { "id": "too_high", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "max": 2.5 }
+            ]
+        }));
+        let found = failures(&report);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].at.is_some());
+        assert_eq!(found[0].samples.len(), max_events);
+        assert!(found[0].truncated, "{max_events}");
+    }
+}
