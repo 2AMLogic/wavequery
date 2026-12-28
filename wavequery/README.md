@@ -489,7 +489,8 @@ whole trace, and `truncated` is `true` when either list was cut.
 
 `margin` measures, at each edge of a one-bit clock, how long a data signal had
 held its value before the edge (**setup**) and holds it after (**hold**). It
-reads VCD and FST files.
+reads VCD and FST files. If the FST reader skipped the clock or data values,
+`margin` reports `unsupported` and names the signal and the skip reason.
 
     wq margin hand.vcd --clock top.clk --data 'top.data[1:0]'
     {"format":"vcd","file":"hand.vcd","timescale":{"magnitude":1,"unit":"ns"},"clock":{"index":0,"name":"top.clk"},"data":{"index":3,"name":"top.data[1:0]"},"edge":"rising","start":0,"end":40,"limit":1000,"edges":2,"setup":{"count":2,"min":0,"max":5,"mean":2.5,"min_at":20,"max_at":10},"hold":{"count":2,"min":0,"max":10,"mean":5,"min_at":20,"max_at":10},"rows":[{"at":10,"setup":5,"hold":10},{"at":20,"setup":0,"hold":0}],"truncated":false}
@@ -550,11 +551,12 @@ one of its three distinct values, because a write at `t0` replaced it.
   the signals, in the order given, each once however many of its names
   selected it; `#<n>` selects as everywhere else. `--scope` takes every
   signal whose scope path is the prefix or lies inside it, in file order,
-  each once however many aliases it has. A real variable (`real`,
-  `real_parameter`, `realtime` or `shortreal`) and an `event` hold no logic
-  value: a signal is reported under its first selected declaration of any
-  other kind, and one selected only as these is passed over and counted in
-  `skipped`.
+  each once however many aliases it has. Each timeline is reported under
+  its first selected declaration with readable logic values. Real variables
+  (`real`, `real_parameter`, `realtime` or `shortreal`), events and
+  declarations whose values the reader skipped are ineligible.
+  A timeline with no eligible declaration counts once in `skipped` and
+  consumes none of the bit budget.
 - **Window.** `--start` defaults to 0 and `--end` to the last timestamp, both
   included, and a change at either counts.
 - **Changes.** The value in force just before `t0` is the baseline: a write
@@ -762,8 +764,9 @@ manifest, the checks and the report are those of the library's
   and per error, in trace path, plot and manifest order. A failure carries
   the counterexample: `at`, `expected`, `actual` and the `window` it was
   found in, with up to `max_events` samples around it. An error carries a
-  `reason` and a `message`. A `diff` check on a signal whose values the
-  reader skipped records an `unsupported` error. `pass` is `true` only when
+  `reason` and a `message`. If the reader skipped a selected signal's values,
+  `diff`, `no_x_z` and `equals` record an `unsupported` error. This also
+  applies to the clock of an `equals` check. `pass` is `true` only when
   nothing failed, no check went unevaluated and at least one trace was found.
   The report includes `"nine_value":true` when any target or diff reference
   contains mapped `std_logic` values, even when all checks pass.

@@ -583,18 +583,20 @@ fn a_vcd_real_of_width_zero_is_not_listed_as_skipped() {
 }
 
 fn string_trace(hierarchy_length: u32, initial_text: &[u8]) -> Vec<u8> {
-    // An FST laid out by hand: a string beside a clock and a bus. The
-    // frame holds no bytes for the string, and each of its changes is a
+    // An FST laid out by hand with strings beside a clock and a bus. The
+    // frame holds no bytes for a string, and each of its changes is a
     // length and that many bytes.
     const WIRE: u8 = 16;
     const STRING: u8 = 21;
     const REG: u8 = 5;
-    let widths = [1u32, u32::MAX, 8];
+    let widths = [1u32, u32::MAX, 8, u32::MAX];
     let mut hier = Vec::new();
     w::scope(&mut hier, 0, "top");
     w::var(&mut hier, WIRE, "clk", 1, 0);
     w::var(&mut hier, STRING, "text", hierarchy_length, 0);
     w::var(&mut hier, REG, "data [7:0]", 8, 0);
+    w::var(&mut hier, STRING, "caption", 0, 0);
+    w::var(&mut hier, STRING, "text_alias", 0, 2);
     w::upscope(&mut hier);
     let records: Vec<(usize, Vec<u8>)> = vec![
         (0, [w::one_bit(0, b'1'), w::one_bit(1, b'0')].concat()),
@@ -606,6 +608,7 @@ fn string_trace(hierarchy_length: u32, initial_text: &[u8]) -> Vec<u8> {
             2,
             [w::vector(0, b"00000001"), w::vector(1, b"00000010")].concat(),
         ),
+        (3, w::string(1, b"ready")),
     ];
     let frame = w::frame_of(&[1, 8]);
     let data = w::section(0, 10, &widths, &[5, 10], Some(&frame), &records);
@@ -649,7 +652,7 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
     }
 
     // `wq signals` lists the string with the reason it holds nothing, and
-    // the other two as usual.
+    // the clock and the bus as usual.
     let fst = Scratch::write("strings.fst", &file);
     let page = signals(&fst.arg());
     assert_eq!(
@@ -683,10 +686,7 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
     let text = "top.text";
     for args in [
         vec!["transitions", &fst.arg(), "--signal", text],
-        vec!["activity", &fst.arg(), "--signals", text],
         vec!["period", &fst.arg(), "--signal", text],
-        vec!["margin", &fst.arg(), "--clock", text, "--data", "top.clk"],
-        vec!["margin", &fst.arg(), "--clock", "top.clk", "--data", text],
         vec![
             "delay",
             &fst.arg(),
@@ -727,6 +727,85 @@ fn a_variable_length_string_is_listed_and_its_changes_skipped() {
         matches!(error.kind, wavequery::fst::ErrorKind::Corrupt(ref text) if text.contains("`text` is declared one way")),
         "{error}"
     );
+}
+
+#[test]
+fn activity_counts_skipped_strings_once_per_timeline() {
+    let fst = Scratch::write("activity.fst", string_trace(0, b"hello"));
+    for (flag, selection, truncated) in [
+        (
+            "--signals",
+            "top.text,top.clk,top.text_alias,top.caption",
+            false,
+        ),
+        // The eight-bit bus also falls in this scope, beyond the one-bit budget.
+        ("--scope", "top", true),
+    ] {
+        let (status, page) = wq(&["activity", &fst.arg(), flag, selection, "--limit", "1"]);
+        assert_eq!(status, 0, "{page}");
+        assert_eq!(page["skipped"], 2, "{page}");
+        assert_eq!(page["truncated"], truncated);
+        let rows = page["signals"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "top.clk");
+        assert_eq!(rows[0]["last_change"], 10);
+    }
+}
+
+#[test]
+fn margin_rejects_skipped_data_and_clocks() {
+    let fst = Scratch::write("margin.fst", string_trace(0, b"hello"));
+    for (clock, data) in [("top.clk", "top.text"), ("top.text", "top.clk")] {
+        let (status, page) = wq(&[
+            "margin",
+            &fst.arg(),
+            "--clock",
+            clock,
+            "--data",
+            data,
+            "--edge",
+            "falling",
+        ]);
+        assert_eq!(status, 1, "{page}");
+        assert_eq!(page["error"]["code"], "unsupported");
+        let message = page["error"]["message"].as_str().unwrap();
+        assert!(message.contains("top.text"), "{message}");
+        assert!(message.contains("variable_length_string"), "{message}");
+    }
+}
+
+#[test]
+fn four_state_checks_report_skipped_values_as_errors() {
+    let fst = Scratch::write("assert.fst", string_trace(0, b"hello"));
+    for check in [
+        json!({"id": "text_known", "kind": "no_x_z", "signal": "top.text"}),
+        json!({"id": "text_value", "kind": "equals", "signal": "top.text", "expected": "1", "times": [5]}),
+        json!({"id": "text_clock", "kind": "equals", "signal": "top.clk", "expected": "1", "clock": "top.text"}),
+    ] {
+        let manifest = Scratch::write(
+            "assert.json",
+            json!({
+                "targets": [{"source": "files", "paths": [fst.arg()]}],
+                "assertions": [check, {"id": "clk_known", "kind": "no_x_z", "signal": "top.clk", "start": 5}]
+            })
+            .to_string(),
+        );
+        let (status, report) = wq(&["assert", &manifest.arg()]);
+        assert_eq!(status, 1, "{report}");
+        assert_eq!(report["passed"], 1);
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["errored"], 1);
+        let records = report["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record["assertion"], check["id"]);
+        assert_eq!(record["status"], "errored");
+        assert_eq!(record["reason"], "unsupported");
+        assert_eq!(record["signal"], "top.text");
+        let message = record["message"].as_str().unwrap();
+        assert!(message.contains("top.text"), "{message}");
+        assert!(message.contains("variable_length_string"), "{message}");
+    }
 }
 
 #[test]

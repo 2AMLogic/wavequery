@@ -2006,8 +2006,7 @@ fn digital_signal<'a>(
     trace: &'a model::Trace,
     name: &str,
 ) -> Result<&'a Declaration, Fault> {
-    let found = find_declaration(trace, name);
-    let unknown = |reason| {
+    let declaration = find_declaration(trace, name).map_err(|reason| {
         frame.fault(
             Some(name),
             reason,
@@ -2018,12 +2017,18 @@ fn digital_signal<'a>(
                 _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
             },
         )
-    };
-    let declaration = match found {
-        Ok(declaration) => declaration,
-        Err(Problem::UnknownSignal) => return Err(unknown(Problem::UnknownSignal)),
-        Err(_) => return Err(unknown(Problem::AmbiguousSignal)),
-    };
+    })?;
+    if let Some(reason) = declaration.skipped {
+        return Err(frame.fault(
+            Some(name),
+            Problem::Unsupported,
+            format!(
+                "values of `{name}` in `{}` were skipped ({})",
+                frame.path,
+                reason.name()
+            ),
+        ));
+    }
     if declaration.kind.is_real() {
         Err(frame.fault(
             Some(name),

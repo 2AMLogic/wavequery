@@ -2218,7 +2218,7 @@ fn known(value: &Value) -> bool {
 
 fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("margin")?;
-    let clock = vcd.select(&source.file, &query.clock)?;
+    let clock = vcd.select_readable(&source.file, &query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 || clock.kind == VarKind::Event {
         let what = if clock.real {
@@ -2233,7 +2233,7 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
             clock.name
         )));
     }
-    let data = vcd.select(&source.file, &query.data)?;
+    let data = vcd.select_readable(&source.file, &query.data)?;
     if data.real || data.kind == VarKind::Event {
         let what = if data.real {
             "a real signal"
@@ -2346,7 +2346,7 @@ fn activity<'a>(
             .collect::<Result<_, _>>()?,
         Selection::Scope(prefix) => vcd.scope(prefix),
     };
-    let (selected, skipped) = one_per_timeline(selected);
+    let (selected, skipped) = one_per_timeline(&vcd.trace, selected);
     let duration = end - start;
     // The window in femtoseconds, once it has a duration and a timescale.
     let femtoseconds = vcd
@@ -2420,13 +2420,13 @@ fn activity<'a>(
     }))
 }
 
-/// The declarations to summarise: for each selected timeline its first one
-/// that holds a logic value, whatever `real` or `event` alias precedes it.
-/// With them, the number of timelines selected only as a `real` or an `event`.
-fn one_per_timeline(selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
-    let (mut digital, other): (Vec<_>, Vec<_>) = selected
-        .into_iter()
-        .partition(|selection| !selection.real && selection.kind != VarKind::Event);
+/// Keep the first readable logic declaration for each selected timeline.
+/// Count timelines with no such declaration once, including their aliases.
+fn one_per_timeline(trace: &Trace, selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
+    let (mut digital, other): (Vec<_>, Vec<_>) = selected.into_iter().partition(|selection| {
+        let decl = &trace.declarations()[selection.index];
+        decl.skipped.is_none() && !decl.kind.is_real() && decl.kind != VarKind::Event
+    });
     let mut seen = HashSet::new();
     digital.retain(|selection| seen.insert(selection.signal));
     let skipped = other
