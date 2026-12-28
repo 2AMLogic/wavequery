@@ -248,8 +248,17 @@ impl<T: Instant> Accumulator<T> {
             period: self.period.spread(),
             high_time: self.high.spread(),
             low_time: self.low.spread(),
-            duty_cycle: (self.paired > 0.0).then(|| self.high.sum / self.paired),
-            period_population_stddev: (periods > 0).then(|| (self.squares / periods as f64).sqrt()),
+            // Divided only when the divisor is positive, so the lazy form.
+            duty_cycle: if self.paired > 0.0 {
+                Some(self.high.sum / self.paired)
+            } else {
+                None
+            },
+            period_population_stddev: if periods > 0 {
+                Some((self.squares / periods as f64).sqrt())
+            } else {
+                None
+            },
             max_adjacent_period_change: self.largest_change,
             shortest_period_start: self.shortest,
             longest_period_start: self.longest,

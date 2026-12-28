@@ -47,6 +47,11 @@ Also on `main`:
 - Switching activity per signal and bit (#88): `wq activity`, over
   [`activity.rs`](wavequery/src/activity.rs), a summary that holds a fixed
   amount of state whatever the number of changes.
+- Spectrum of a record (#97): `Waveform::spectrum` over
+  [`spectrum.rs`](wavequery/src/spectrum.rs) and `wq spectrum`, the
+  harmonics of a supplied or detected fundamental with THD, SNR, SINAD, SFDR
+  and effective bits, of a real signal or of a clocked word, checked against
+  analytical tones and ngspice's `fourier`.
 - The licence boundary as a CI gate (#1): `cargo deny` and
   [`scripts/check-licence-boundary.sh`](scripts/check-licence-boundary.sh).
 

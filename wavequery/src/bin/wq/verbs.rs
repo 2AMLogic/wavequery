@@ -17,7 +17,8 @@ use wavequery::analog::{
 };
 use wavequery::model::{BitRange, Logic, SignalId, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
-use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
+use wavequery::sample::{self, clock_edges, sample as sample_edges, Reading};
+use wavequery::spectrum::{self, Origin, Spec, Taper};
 use wavequery::spice_raw::{Plot, Signal};
 
 pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
@@ -120,6 +121,21 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Delay(query) => delay(source, query),
         Verb::Margin(query) => margin(source, query),
+        Verb::Spectrum(query) => spectrum(
+            source,
+            &SpectrumQuery {
+                signal: &query.signal,
+                clock: query.clock.as_deref(),
+                edge: query.edge,
+                reading: query.reading,
+                signed: query.signed,
+                fundamental: query.fundamental,
+                taper: query.taper,
+                start: query.start.as_ref(),
+                end: query.end.as_ref(),
+                limit: query.limit,
+            },
+        ),
         Verb::Activity {
             selection,
             start,
@@ -153,6 +169,80 @@ enum Report<'a> {
     Delay(DelayReport<'a>),
     Margin(MarginReport<'a>),
     Activity(Activity<'a>),
+    Spectrum(Box<Spectrum<'a>>),
+}
+
+#[derive(Serialize)]
+struct Spectrum<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    /// Present with `--clock`, as are `edge`, `reading` and `signed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock: Option<SliceSignal>,
+    signal: SliceSignal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge: Option<Edge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reading: Option<Reading>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed: Option<bool>,
+    start: Coordinate,
+    end: Coordinate,
+    limit: usize,
+    taper: Taper,
+    points: usize,
+    /// In the units of `start` and `end`: ticks for a VCD, seconds for a
+    /// rawfile.
+    interval: Number,
+    nyquist_hz: Number,
+    fundamental_hz: Number,
+    #[serde(rename = "fundamental_source")]
+    origin: Origin,
+    cycles: Number,
+    /// `fractional_cycles` when the given fundamental does not fit the
+    /// window a whole number of times.
+    warning: Option<&'static str>,
+    dc: Number,
+    harmonics: Vec<Harmonic>,
+    truncated: bool,
+    harmonic_count: usize,
+    signal_power: Number,
+    harmonic_power: Number,
+    noise_power: Number,
+    spur: Option<Spur>,
+    thd_db: Number,
+    snr_db: Number,
+    sinad_db: Number,
+    sfdr_db: Number,
+    enob: Number,
+    resample: Resample,
+}
+
+#[derive(Serialize)]
+struct Harmonic {
+    /// 1 is the fundamental.
+    n: usize,
+    bin: usize,
+    hz: Number,
+    amplitude: Number,
+    /// Of the cosine at `start`.
+    phase_rad: Number,
+}
+
+#[derive(Serialize)]
+struct Spur {
+    bin: usize,
+    hz: Number,
+    amplitude: Number,
+    /// The harmonic it is, or `null` for a tone that is no harmonic.
+    harmonic: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct Resample {
+    method: &'static str,
+    interpolated: usize,
+    estimated_error: Number,
 }
 
 #[derive(Serialize)]
@@ -2247,6 +2337,289 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
 /// The switching activity of the selected logic signals over a closed tick
 /// window: what each signal and bit did, with rates per second when the
 /// trace has a timescale and the window a duration.
+/// A `spectrum` query as the command line asks it.
+struct SpectrumQuery<'q> {
+    signal: &'q str,
+    clock: Option<&'q str>,
+    edge: Edge,
+    reading: Reading,
+    signed: bool,
+    /// In hertz; `None` detects the fundamental.
+    fundamental: Option<f64>,
+    taper: Taper,
+    start: Option<&'q Bound>,
+    end: Option<&'q Bound>,
+    limit: usize,
+}
+
+/// Hertz per unit of the time axis: a VCD tick is as long as its timescale
+/// says, a rawfile's time scale is in seconds. `None`, with the diagnostic
+/// of a file whose axis is not time.
+fn hertz_per_unit(source: &Source) -> Result<f64, Diagnostic> {
+    match &source.data {
+        Data::Vcd(vcd) => vcd.trace.timescale.map_or_else(
+            || {
+                Err(Code::Unsupported.with(format!(
+                    "`spectrum` needs a timescale; `{}` has none",
+                    source.file
+                )))
+            },
+            |scale| Ok(1e15 / scale.tick_fs() as f64),
+        ),
+        Data::Raw(raw) => {
+            let scale = raw.plot().variables().first();
+            let kind = scale.map_or("", |variable| variable.kind());
+            if !kind.eq_ignore_ascii_case("time") {
+                return Err(Code::Unsupported.with(format!(
+                    "`spectrum` needs a time scale; the scale of `{}` plot {} is of kind `{kind}`",
+                    source.file, raw.index
+                )));
+            }
+            Ok(1.0)
+        }
+    }
+}
+
+fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<'a>, Diagnostic> {
+    let hz_per_unit = hertz_per_unit(source)?;
+    let spec = Spec {
+        fundamental: query.fundamental.map(|hz| hz / hz_per_unit),
+        taper: query.taper,
+        limit: query.limit,
+    };
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let (signal, clock, start, end, found) = match query.clock {
+        Some(clock_name) => {
+            let vcd = source.vcd("spectrum")?;
+            let clock = vcd.select(&source.file, clock_name)?;
+            let width = vcd.trace.declarations()[clock.index].width;
+            if clock.real || width != 1 {
+                let what = if clock.real {
+                    "a real signal".to_owned()
+                } else {
+                    format!("{width} bits wide")
+                };
+                return Err(Code::Unsupported.with(format!(
+                    "`{}` is {what}; a clock is a one-bit signal",
+                    clock.name
+                )));
+            }
+            let (first, last) = window(
+                query
+                    .start
+                    .map(|bound| bound.tick("start"))
+                    .transpose()?
+                    .unwrap_or(0),
+                query
+                    .end
+                    .map(|bound| bound.tick("end"))
+                    .transpose()?
+                    .unwrap_or(vcd.trace.end_time),
+            )?;
+            let selection = vcd.select(&source.file, query.signal)?;
+            let (time, value) = sample::real_samples(
+                &vcd.trace,
+                clock.signal,
+                selection.signal,
+                query.edge,
+                query.reading,
+                first,
+                last,
+                query.signed,
+            )
+            .map_err(|error| sample_failure(&selection.name, &source.file, error))?;
+            let Some(&first_edge) = time.first() else {
+                let edge = match query.edge {
+                    Edge::Rising => "rising",
+                    Edge::Falling => "falling",
+                    Edge::Either => "rising or falling",
+                };
+                return Err(Code::InvalidWindow.with(format!(
+                    "`{}` of `{}`: no {edge} edge of `{}` in the window to sample",
+                    selection.name, source.file, clock.name
+                )));
+            };
+            // The period is one record: from the first edge to one mean edge
+            // interval past the last one, where the window is not given.
+            let count = time.len();
+            let past = || {
+                let last_edge = time[count - 1];
+                last_edge + (last_edge - first_edge) / (count.max(2) - 1) as f64
+            };
+            let (start, end) = match (query.start, query.end) {
+                (Some(bound), Some(other)) => {
+                    (bound.tick("start")? as f64, other.tick("end")? as f64)
+                }
+                (Some(bound), None) => (bound.tick("start")? as f64, past()),
+                (None, Some(bound)) => (first_edge, bound.tick("end")? as f64),
+                (None, None) => (first_edge, past()),
+            };
+            let waveform = Waveform::new(&time, &value)
+                .map_err(|error| analog_failure(&selection.name, &source.file, error))?;
+            let found = waveform.spectrum(start, end, &spec).map_err(|error| {
+                spectrum_failure(&selection.name, &source.file, hz_per_unit, error)
+            })?;
+            let coordinate = |at: f64| {
+                if at >= 0.0 && at.fract() == 0.0 {
+                    Coordinate::Tick(at as u64)
+                } else {
+                    Coordinate::Real(at)
+                }
+            };
+            (
+                SliceSignal {
+                    index: selection.index,
+                    name: selection.name,
+                },
+                Some(SliceSignal {
+                    index: clock.index,
+                    name: clock.name,
+                }),
+                coordinate(start),
+                coordinate(end),
+                found,
+            )
+        }
+        None => {
+            let (name, wave) = waveform(source, "spectrum", query.signal)?;
+            let (time, value) = wave.parts();
+            let start = query.start.map(|bound| bound.real);
+            let end = query.end.map(|bound| bound.real);
+            if let (Some(start), Some(end)) = (start, end) {
+                window(start, end)?;
+            }
+            let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
+                return Err(Code::InvalidWindow.with(format!(
+                    "`{name}` of `{}` holds no samples to measure",
+                    source.file
+                )));
+            };
+            let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(&name, &source.file, error))?;
+            let found = waveform
+                .spectrum(start, end, &spec)
+                .map_err(|error| spectrum_failure(&name, &source.file, hz_per_unit, error))?;
+            let index = match &source.data {
+                Data::Vcd(vcd) => vcd.select(&source.file, query.signal)?.index,
+                Data::Raw(raw) => raw.select(&source.file, query.signal)?.index,
+            };
+            (
+                SliceSignal { index, name },
+                None,
+                reported_bound(vcd, start, None),
+                reported_bound(vcd, end, None),
+                found,
+            )
+        }
+    };
+    let hz = |frequency: f64| Number(frequency * hz_per_unit);
+    let harmonics = found
+        .harmonics
+        .iter()
+        .map(|tone| Harmonic {
+            n: tone.harmonic,
+            bin: tone.bin,
+            hz: hz(tone.frequency),
+            amplitude: Number(tone.amplitude),
+            phase_rad: Number(tone.phase),
+        })
+        .collect();
+    Ok(Report::Spectrum(Box::new(Spectrum {
+        context: source.context(),
+        clock,
+        signal,
+        edge: query.clock.map(|_| query.edge),
+        reading: query.clock.map(|_| query.reading),
+        signed: query.clock.map(|_| query.signed),
+        start,
+        end,
+        limit: query.limit,
+        taper: query.taper,
+        points: found.points,
+        interval: Number(found.interval),
+        nyquist_hz: hz(found.nyquist),
+        fundamental_hz: hz(found.fundamental),
+        origin: found.origin,
+        cycles: Number(found.cycles),
+        warning: found.fractional_cycles.then_some("fractional_cycles"),
+        dc: Number(found.dc),
+        harmonics,
+        truncated: found.harmonics_truncated,
+        harmonic_count: found.harmonic_count,
+        signal_power: Number(found.signal_power),
+        harmonic_power: Number(found.harmonic_power),
+        noise_power: Number(found.noise_power),
+        spur: found.spur.map(|spur| Spur {
+            bin: spur.bin,
+            hz: hz(spur.frequency),
+            amplitude: Number(spur.amplitude),
+            harmonic: spur.harmonic,
+        }),
+        thd_db: Number(found.thd_db),
+        snr_db: Number(found.snr_db),
+        sinad_db: Number(found.sinad_db),
+        sfdr_db: Number(found.sfdr_db),
+        enob: Number(found.enob),
+        resample: Resample {
+            method: "linear",
+            interpolated: found.resample.interpolated,
+            estimated_error: Number(found.resample.estimated_error),
+        },
+    })))
+}
+
+fn sample_failure(signal: &str, file: &str, error: sample::SampleError) -> Diagnostic {
+    let at = format!("`{signal}` of `{file}`: {error}");
+    match error {
+        sample::SampleError::InexactTick(_) => Code::CoordinatePrecision.with(at),
+        sample::SampleError::Unknown(_) | sample::SampleError::TooManySamples => {
+            Code::InvalidWaveform.with(at)
+        }
+    }
+}
+
+/// The failure of a spectrum with its frequencies in hertz, as the command
+/// line gives them, where the library's are in inverse axis units.
+fn spectrum_failure(
+    signal: &str,
+    file: &str,
+    hz_per_unit: f64,
+    error: spectrum::Error,
+) -> Diagnostic {
+    use spectrum::Error;
+    let message = match error {
+        Error::AboveNyquist {
+            fundamental,
+            nyquist,
+        } => format!(
+            "fundamental {} is at or above the Nyquist frequency {}",
+            fundamental * hz_per_unit,
+            nyquist * hz_per_unit
+        ),
+        Error::FundamentalTooLow {
+            fundamental,
+            lowest,
+            taper,
+        } => format!(
+            "fundamental {} rounds to a DC bin; the {taper} taper measures from {}",
+            fundamental * hz_per_unit,
+            lowest * hz_per_unit
+        ),
+        other => other.to_string(),
+    };
+    let at = format!("`{signal}` of `{file}`: {message}");
+    match error {
+        spectrum::Error::Window { .. } => Code::InvalidWindow.with(at),
+        spectrum::Error::InsufficientPoints { .. }
+        | spectrum::Error::TooManyPoints { .. }
+        | spectrum::Error::ConstantInput
+        | spectrum::Error::InvalidFundamental(_)
+        | spectrum::Error::AboveNyquist { .. }
+        | spectrum::Error::FundamentalTooLow { .. } => Code::InvalidMeasurement.with(at),
+    }
+}
+
 fn activity<'a>(
     source: &'a Source,
     selection: &Selection,

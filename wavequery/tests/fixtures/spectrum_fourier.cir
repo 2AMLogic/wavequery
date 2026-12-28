@@ -1,0 +1,6 @@
+wavequery spectrum fixture: ngspice fourier of the last period of spectrum_ascii.raw
+.control
+load spectrum_ascii.raw
+fourier 100k v(out)
+.endc
+.end

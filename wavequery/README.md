@@ -37,12 +37,16 @@ accident. `wq --help` prints the synopsis.
   document reports, or `null` when the file has none. `slice`, `transitions`,
   `sample`, `margin` and `activity` take whole ticks, as `period` does for a
   one-bit signal, and as the window of a one-bit `delay` trigger does.
-  `crossings`, `measure`, `slew` and `period` on a `real` signal, and `delay`
+  `crossings`, `measure`, `slew` and `period` on a `real` signal, `spectrum`
+  of a `real` signal, and `delay`
   on a `real` trigger, take tick counts
-  as numbers, because an interpolated time falls between ticks. They report
+  as numbers, because an interpolated time falls between ticks, as `spectrum`
+  of a clocked word takes whole ticks, like `sample`. They report
   `coordinate_precision` when a sample tick or a window bound
   loses precision during conversion. For `measure`, this includes a fractional
-  bound whose conversion changes the interpolated value. Window statistics
+  bound whose conversion changes the interpolated value; `spectrum` rounds a
+  fractional bound like any number, since it moves one grid point at most,
+  and refuses a clock edge from 2^53 ticks up. Window statistics
   use the requested duration of each segment. Settling includes both decimal
   bounds and reports the requested start when the signal stays in band
   throughout the window.
@@ -111,6 +115,7 @@ Options may come before or after the verb, written `--flag value` or
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
 | `activity (--signals a,b \| --scope p) [--start t0] [--end t1] [--limit n] [--max-distinct n]` | how much did each signal switch? | yes | no (`unsupported`) |
+| `spectrum --signal s [--clock c] [--signed] [--edge e] [--reading r] [--fundamental f] [--taper rectangular\|hann] [--start t0] [--end t1] [--limit n]` | what are the harmonics, noise and spurs of a period? | real variables, clocked words | real transient plots |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
 | `assert <manifest> [--limit n] [--max-events n]` | do the assertions hold on every trace? | the traces the manifest names | the plots the manifest names |
 
@@ -563,6 +568,112 @@ one of its three distinct values, because a write at `t0` replaced it.
 | `bits[j]` | one per bit, least significant first: `bit`, `rising`, `falling` and `dwell_ticks` as `{"0":..,"1":..,"x":..,"z":..}` |
 | `*_per_second` | `changes`, `zero_width`, `known_toggles`, `rising` and `falling` per second, or `null` |
 
+### Spectrum of a record
+
+`spectrum` measures the harmonics of a fundamental over one period of a
+signal, and the distortion, noise and spurious figures of the record. The
+library form is [`Waveform::spectrum`](src/spectrum.rs). On the rectifier of
+[tests/fixtures/spectrum.cir](tests/fixtures/spectrum.cir), two periods of it:
+
+    wq spectrum tests/fixtures/spectrum_ascii.raw --signal 'v(out)' --fundamental 100000 --limit 2
+    {"format":"raw",...,"signal":{"index":2,"name":"v(out)"},"start":0.0,"end":0.00002,"limit":2,"taper":"rectangular","points":2007,"interval":9.965122072745393e-9,"nyquist_hz":50174999.99999999,"fundamental_hz":100000.0,"fundamental_source":"supplied","cycles":2.0,"warning":null,"dc":0.07356044749639425,"harmonics":[{"n":1,"bin":2,"hz":100000.0,"amplitude":0.1340985099141888,"phase_rad":-1.5707967418252888},{"n":2,"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"phase_rad":3.1415921064401937}],"truncated":true,"harmonic_count":501,"signal_power":0.008991205180602896,"harmonic_power":0.006951851481441473,"noise_power":8.479187029805973e-13,"spur":{"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"harmonic":2},"thd_db":-1.1171742311912587,"snr_db":100.25463693613175,"sinad_db":1.1171742306615486,"sfdr_db":2.5435862833887706,"enob":-0.10678168925887897,"resample":{"method":"linear","interpolated":2006,"estimated_error":0.000017891638412006147}}
+
+The spectrum is that of the half-wave rectified sine: a fundamental of
+134 mV whose second harmonic is nearly as large, hence a SINAD of 1.1 dB and
+a negative effective number of bits. A pure record with a given fundamental
+at bin 1, as one period of it has, puts every bin on a harmonic: `noise_power`
+is 0 and `snr_db` is `"Infinity"`.
+
+- **Signal.** `--signal` names a real signal: a rawfile variable against the
+  plot's time scale, or a VCD or FST `real` variable at its ticks. With
+  `--clock`, it names a logic word read at each edge of the one-bit clock as
+  `sample` reads it: at the edges `--edge` selects (`rising`, the default),
+  under `--reading` (`before`, the default), as an unsigned number unless
+  `--signed` reads it as a two's complement one, whatever the declared range.
+  `--edge`, `--reading` and `--signed` go with `--clock`. A word with an `x`
+  or `z` digit at a selected edge, or no value yet, is refused:
+  `invalid_waveform` names the tick; there is no gap-filling. The file needs
+  a timescale (a VCD or FST file) or a time scale (a rawfile) for hertz;
+  `unsupported` otherwise. A logic signal without `--clock` is
+  `not_a_real_signal`.
+- **Window.** One period `[t0, t1]`: `--start` defaults to the first sample
+  (with a clock: the first selected edge) and `--end` to the last sample
+  (with a clock: one mean edge interval past the last edge, so that a uniform
+  clock's last edge is the last point of the record). The window is divided
+  into `N` equal intervals, `N` the number of samples from `t0` inclusive to
+  `t1` exclusive, and the record is the signal at `t0 + k (t1 − t0)/N` for
+  `k < N`, `interval` that step in the units of `t0` and `t1`. A uniformly
+  sampled signal whose window ends on a sample is resampled onto its own
+  samples. Uneven timestamps, as ngspice's adaptive steps above, are
+  interpolated linearly: `resample.interpolated` counts the grid points that
+  fell between samples and `resample.estimated_error` is the largest error
+  estimated for them, in signal units, from the error bound of linear
+  interpolation with the second difference of the neighbouring samples for
+  the second derivative. On this record the estimate is 18 µV, 0.01 % of the
+  fundamental, and ngspice's `fourier` of the same period agrees with these
+  amplitudes within 0.01 %. The first grid point must fall at or after the
+  first sample and the last on or before the last; a record holds 16 to
+  1048576 points, else `invalid_measurement`.
+- **Fundamental.** `--fundamental <hz>` gives it and the harmonics are
+  measured at the nearest bins. Without it the fundamental is the greatest
+  tone besides DC, the lowest bin of equals, and `fundamental_source` says
+  `detected`. `fundamental_hz` is the frequency given, or that of the
+  detected bin; `cycles` is it times the window duration, and `warning` is
+  `fractional_cycles` when that is not within 10⁻⁶ of a whole number: the
+  tones then do not lie on bins, each spreads into its neighbours, and the
+  amplitudes fall by up to 4 dB. Widen the window or choose the fundamental
+  so that the period is whole. A given fundamental at or above `nyquist_hz`
+  is refused.
+- **Taper.** `--taper rectangular` (the default) leaves the record as it is:
+  its kernel is one bin wide, so every harmonic is its own bin and DC is bin
+  0. `--taper hann` multiplies the record, after its mean is removed, by
+  `0.5 (1 − cos 2πn/N)`: the kernel is three bins wide, so each harmonic is
+  its bin and the two beside it, DC is bins 0 and 1, and a tone within two
+  bins of a harmonic merges with it; the fundamental must lie at bin 3 or
+  above and its last harmonic one bin below Nyquist. The hann taper leaks
+  less on a fractional number of cycles.
+- **Harmonics.** The harmonics `k f0` for `k = 1, 2, ...` up to the Nyquist
+  frequency, each with `n`, its `bin`, `hz`, its peak `amplitude` and its
+  `phase_rad`: the phase of the cosine at `t0`, the DFT convention, so that
+  ngspice's `fourier` phase, that of the sine in degrees, is 90° less.
+  `--limit` (1000) bounds the list, and `truncated` is `true` when
+  `harmonic_count`, the harmonics below Nyquist, is more; the figures cover
+  them all. A harmonic above Nyquist is not followed to its alias: it counts
+  as noise.
+- **Figures.** Every ratio is of powers, in decibels, and `enob` is
+  `(sinad_db − 1.76) / 6.02`. A ratio whose denominator is zero is
+  `"Infinity"` or `"-Infinity"`, and `"NaN"` when the signal has no power
+  either.
+
+| Field | Definition |
+| ----- | ---------- |
+| `dc` | the mean of the record |
+| `signal_power` | the power of the fundamental's bins |
+| `harmonic_power` | the power of every harmonic from the second up |
+| `noise_power` | the power of every bin that is neither DC nor a harmonic: noise and tones that are no harmonic |
+| `spur` | the largest component other than DC and the fundamental: `bin`, `hz`, `amplitude`, and `harmonic`, the harmonic it is or `null`; `null` when every bin is taken |
+| `thd_db` | harmonic power over signal power |
+| `snr_db` | signal power over noise power |
+| `sinad_db` | signal power over harmonic and noise power |
+| `sfdr_db` | signal power over the spur's power |
+| `enob` | effective bits from `sinad_db` |
+
+An ideal quantizer's 6.02 N + 1.76 dB is the ratio of its signal to all of
+its quantization error, which is `sinad_db` here: coherent with the signal,
+the error lies in the harmonics, and the part above Nyquist in the noise.
+`tests/spectrum.rs` and the unit tests of [`spectrum.rs`](src/spectrum.rs)
+check the amplitudes and phases of a sum of tones to 10⁻¹², the figures
+against the component powers, the error estimate against the observed
+interpolation error, SINAD of an ideally quantized full-scale sine within
+0.2 dB of the formula for 8, 10 and 12 bits, the same clocked word in a VCD
+and an FST, and the nine harmonics of the fixture against ngspice.
+
+- **Platforms.** The transform is `rustfft`, which chooses its kernels by
+  target: AVX with fused multiply-adds on x86_64, NEON on arm64, so sums are
+  rounded in another order. The same query gives the same bytes on one
+  platform; between x86_64 and arm64 the figures can differ in their last
+  digits, at the level of 10⁻¹⁵ relative. Compare spectra with a tolerance.
+
 ### Comparing two files
 
     wq diff <reference> <candidate> [--signals a,b] [--abs-tol v] [--rel-tol r]
@@ -643,12 +754,12 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_fst`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal |
-| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, or `diff` has no range to compare |
-| 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period` |
-| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal; `spectrum` on a file without a time scale, or with `--clock` on a rawfile |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples; `spectrum` on logic values without `--clock`, or on complex samples |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, or a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge |
+| 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or a `spectrum` word sampled on a clock is unknown at an edge |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a clock edge of `spectrum` lies at 2^53 ticks or beyond |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,

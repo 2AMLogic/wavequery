@@ -10,6 +10,7 @@
 use crate::analog::Edge;
 use crate::model::{Logic, SignalId, Trace, Transition, Value};
 use serde::Serialize;
+use std::fmt;
 
 /// One edge of a clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +134,109 @@ pub fn sample<'a>(
     }
 }
 
+/// The most samples [`real_samples`] gathers, so a spectrum over them stays
+/// bounded however long the window is.
+pub const MAX_REAL_SAMPLES: usize = crate::spectrum::MAX_POINTS;
+
+/// Why the samples of a word on a clock are not a real signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleError {
+    /// The signal holds no value yet, or a value with an `x` or `z` digit,
+    /// at this tick.
+    Unknown(u64),
+    /// A tick from 2^53 up, which has no exact floating-point time.
+    InexactTick(u64),
+    /// More than [`MAX_REAL_SAMPLES`] edges lie in the window.
+    TooManySamples,
+}
+
+impl fmt::Display for SampleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(at) => write!(f, "has no known value at tick {at}"),
+            Self::InexactTick(at) => {
+                write!(f, "tick {at} cannot be represented exactly as a time")
+            }
+            Self::TooManySamples => write!(
+                f,
+                "the window holds more than {MAX_REAL_SAMPLES} clock edges"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SampleError {}
+
+/// A sampled value as a number. A vector is its digits, most significant
+/// first: an unsigned one is the binary number they spell, a signed one the
+/// two's complement number, whatever the declared range. A one-bit value is
+/// `0` or `1`, and a real value is itself. `None` when a digit is `x` or `z`.
+pub fn real_value(value: &Value, signed: bool) -> Option<f64> {
+    match value {
+        Value::Real(real) => Some(*real),
+        Value::Scalar(logic) => Some(match logic {
+            Logic::Zero => 0.0,
+            Logic::One => 1.0,
+            Logic::X | Logic::Z => return None,
+        }),
+        Value::Vector(bits) => {
+            let width = bits.width();
+            let mut magnitude = 0.0;
+            for index in (0..width).rev() {
+                magnitude = magnitude * 2.0
+                    + match bits.bit(index)? {
+                        Logic::Zero => 0.0,
+                        Logic::One => 1.0,
+                        Logic::X | Logic::Z => return None,
+                    };
+            }
+            let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
+            Some(if negative {
+                magnitude - 2.0_f64.powi(width as i32)
+            } else {
+                magnitude
+            })
+        }
+    }
+}
+
+/// The values of `signal` at the edges of `clock` from `start` inclusive to
+/// `end` exclusive, as a real signal: the tick of each edge and its value
+/// under [`real_value`]. The edges are those of [`sample`] with the same
+/// arguments, read the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn real_samples(
+    trace: &Trace,
+    clock: SignalId,
+    signal: SignalId,
+    edge: Edge,
+    reading: Reading,
+    start: u64,
+    end: u64,
+    signed: bool,
+) -> Result<(Vec<f64>, Vec<f64>), SampleError> {
+    let mut time = Vec::new();
+    let mut value = Vec::new();
+    for at in clock_edges(trace, clock, edge, start, end) {
+        if at.time >= end {
+            break;
+        }
+        if time.len() == MAX_REAL_SAMPLES {
+            return Err(SampleError::TooManySamples);
+        }
+        let tick = at.time as f64;
+        if tick as u128 != u128::from(at.time) {
+            return Err(SampleError::InexactTick(at.time));
+        }
+        let found = value_at_edge(trace, signal, at.time, reading)
+            .and_then(|value| real_value(value, signed))
+            .ok_or(SampleError::Unknown(at.time))?;
+        time.push(tick);
+        value.push(found);
+    }
+    Ok((time, value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +247,76 @@ mod tests {
         let trace = parse_vcd(input.as_bytes()).unwrap();
         let clock = trace.declarations()[0].signal;
         (trace, clock)
+    }
+
+    fn word(digits: &str) -> Value {
+        parse_vcd(format!("$var wire 8 ! w $end $enddefinitions $end {digits} !").as_bytes())
+            .unwrap()
+            .transitions(SignalId::from_index(0))
+            .unwrap()[0]
+            .value
+            .clone()
+    }
+
+    #[test]
+    fn words_are_unsigned_or_two_s_complement_numbers() {
+        assert_eq!(real_value(&word("b00000111"), false), Some(7.0));
+        assert_eq!(real_value(&word("b00000111"), true), Some(7.0));
+        assert_eq!(real_value(&word("b11111111"), false), Some(255.0));
+        assert_eq!(real_value(&word("b11111111"), true), Some(-1.0));
+        assert_eq!(real_value(&word("b10000000"), false), Some(128.0));
+        assert_eq!(real_value(&word("b10000000"), true), Some(-128.0));
+        assert_eq!(real_value(&word("b111111x"), false), None);
+        assert_eq!(real_value(&word("bz111111"), true), None);
+        assert_eq!(real_value(&Value::Scalar(Logic::One), true), Some(1.0));
+        assert_eq!(real_value(&Value::Scalar(Logic::Z), false), None);
+        assert_eq!(real_value(&Value::Real(-2.5), true), Some(-2.5));
+    }
+
+    #[test]
+    fn real_samples_read_the_word_at_each_edge_up_to_the_end() {
+        // The code is first written at 10, is `x` from 20 to 25, and `11` after.
+        let input = "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end \
+                     $enddefinitions $end #0 0! #5 1! #10 0! b01 \" #15 1! b10 \" #20 0! bx \" \
+                     #25 1! b11 \" #30 0! #35 1! #40";
+        let trace = parse_vcd(input.as_bytes()).unwrap();
+        let (clock, code) = (
+            trace.declarations()[0].signal,
+            trace.declarations()[1].signal,
+        );
+        let samples = |start, end| {
+            real_samples(
+                &trace,
+                clock,
+                code,
+                Edge::Rising,
+                Reading::Before,
+                start,
+                end,
+                true,
+            )
+        };
+        assert_eq!(samples(10, 20).unwrap(), (vec![15.0], vec![1.0]));
+        // The edge at 35 reads `11`, which is −1 signed; the one at 5 a
+        // code not written yet; the one at 25 the `x` written at 20.
+        assert_eq!(samples(26, 40).unwrap(), (vec![35.0], vec![-1.0]));
+        assert_eq!(samples(0, 20).unwrap_err(), SampleError::Unknown(5));
+        assert_eq!(samples(10, 30).unwrap_err(), SampleError::Unknown(25));
+        // The end is excluded: it is the first edge of the next period.
+        assert_eq!(samples(10, 15).unwrap(), (vec![], vec![]));
+        // After the tick, the edge at 25 reads the `11` written there.
+        let after = real_samples(
+            &trace,
+            clock,
+            code,
+            Edge::Rising,
+            Reading::After,
+            15,
+            30,
+            false,
+        )
+        .unwrap();
+        assert_eq!(after, (vec![15.0, 25.0], vec![2.0, 3.0]));
     }
 
     /// `(tick, rising, clean)` of every edge in the window.

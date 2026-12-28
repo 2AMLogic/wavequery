@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use wavequery::activity::DEFAULT_MAX_DISTINCT;
 use wavequery::analog::{Edge, TransitionSpec};
 use wavequery::sample::Reading;
+use wavequery::spectrum::Taper;
 
 pub const USAGE: &str = r#"wq: query VCD, FST and SPICE raw waveforms as bounded JSON
 
@@ -25,6 +26,9 @@ usage: wq [options] info <file> [--limit <n>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
        wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
                     [--edge rising|falling] [--start <t0>] [--end <t1>]
+       wq [options] spectrum <file> --signal <s> [--clock <c>] [--signed] [--edge rising|falling|either]
+                    [--reading before|after] [--fundamental <hz>] [--taper rectangular|hann]
+                    [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] delay <file> --trigger <s> --response <s> [--trigger-edge rising|falling|either]
                     [--response-edge rising|falling|either] [--trigger-threshold <v>]
                     [--response-threshold <v>] [--start <t0>] [--end <t1>] [--limit <n>]
@@ -51,6 +55,16 @@ See wavequery/README.md for the JSON documents.
 `slew` times one edge between the thresholds at `--low-fraction` (0.1) and
 `--high-fraction` (0.9) of the way from `--low` to `--high`, which are the
 values at the window ends unless given.
+
+`spectrum` measures the harmonics of a fundamental over one period,
+`[--start, --end]`: the window is resampled at equal intervals from
+`--start` inclusive to `--end` exclusive, and its spectrum gives the
+harmonics, THD, SNR, SINAD, SFDR and effective bits. `--signal` names a real
+signal; with `--clock` it names a VCD or FST word read at each clock edge, as
+`sample` reads it, as an unsigned number unless `--signed`. `--fundamental`
+gives the fundamental in hertz; without it the greatest tone besides DC is
+taken. `--taper` selects the spectral window. `--limit` bounds the harmonic
+list, never the figures.
 
 `delay` measures, for each edge of `--trigger` in the window, the time to the
 next edge of `--response`. Each side takes its own `--trigger-edge` or
@@ -111,7 +125,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 35] = [
+const FLAGS: [&str; 38] = [
     "format",
     "plot",
     "limit",
@@ -147,12 +161,15 @@ const FLAGS: [&str; 35] = [
     "response-edge",
     "trigger-threshold",
     "response-threshold",
+    "fundamental",
+    "taper",
+    "signed",
 ];
 
 /// The flags that stand alone and take no value.
-const SWITCHES: [&str; 1] = ["overshoot"];
+const SWITCHES: [&str; 2] = ["overshoot", "signed"];
 
-const VERBS: [&str; 14] = [
+const VERBS: [&str; 15] = [
     "info",
     "signals",
     "slice",
@@ -165,6 +182,7 @@ const VERBS: [&str; 14] = [
     "delay",
     "margin",
     "activity",
+    "spectrum",
     "diff",
     "assert",
 ];
@@ -253,12 +271,35 @@ pub enum Verb {
         /// The most distinct values counted for one signal.
         max_distinct: usize,
     },
+    Spectrum(Spectrum),
     /// The file of [`Cli`] is the reference.
     Diff(Diff),
     Delay(Delay),
     Margin(Margin),
     /// The file of [`Cli`] is the manifest.
     Assert(Assert),
+}
+
+/// A `spectrum` query: the signal, the clock it is read on if any, the
+/// fundamental and the window of one period.
+#[derive(Debug)]
+pub struct Spectrum {
+    pub signal: String,
+    /// The one-bit clock whose edges sample `signal`; `None` for a real
+    /// signal, sampled against the axis.
+    pub clock: Option<String>,
+    /// The clock edges that count: rising unless given.
+    pub edge: Edge,
+    pub reading: Reading,
+    /// Whether a sampled word is read as a two's complement number.
+    pub signed: bool,
+    /// The fundamental in hertz; `None` detects it.
+    pub fundamental: Option<f64>,
+    pub taper: Taper,
+    pub start: Option<Bound>,
+    pub end: Option<Bound>,
+    /// The most harmonics listed.
+    pub limit: usize,
 }
 
 /// The signals an `activity` query summarises.
@@ -388,6 +429,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "delay" => delay(&own),
         "margin" => margin(&own),
         "activity" => activity(&own),
+        "spectrum" => spectrum(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -951,6 +993,65 @@ fn activity(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     })
 }
 
+fn spectrum(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut clock = None;
+    let mut edge = Edge::Rising;
+    let mut reading = Reading::Before;
+    let (mut edge_given, mut reading_given, mut signed) = (false, false, false);
+    let mut fundamental = None;
+    let mut taper = Taper::Rectangular;
+    let mut start = None;
+    let mut end = None;
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "clock" => clock = Some(name(flag, value)?),
+            "edge" => {
+                edge = edge_value(flag, value)?;
+                edge_given = true;
+            }
+            "reading" => {
+                reading = reading_value(flag, value)?;
+                reading_given = true;
+            }
+            "signed" => signed = true,
+            "fundamental" => fundamental = Some(positive_number(flag, value)?),
+            "taper" => taper = taper_value(flag, value)?,
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("spectrum", flag)),
+        }
+    }
+    if clock.is_none() {
+        for (flag, given) in [
+            ("edge", edge_given),
+            ("reading", reading_given),
+            ("signed", signed),
+        ] {
+            if given {
+                return Err(Diagnostic::usage(format!(
+                    "`--{flag}` of `spectrum` goes with `--clock`"
+                )));
+            }
+        }
+    }
+    Ok(Verb::Spectrum(Spectrum {
+        signal: required("spectrum", "signal", signal)?,
+        clock,
+        edge,
+        reading,
+        signed,
+        fundamental,
+        taper,
+        start,
+        end,
+        limit,
+    }))
+}
+
 fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
     let mut request = Diff {
         candidate,
@@ -1073,6 +1174,29 @@ fn finite(flag: &str, value: &str) -> Result<f64, Diagnostic> {
         .ok_or_else(|| {
             Diagnostic::usage(format!("`--{flag}` expects a finite number, got `{value}`"))
         })
+}
+
+/// A finite number above zero, for a frequency.
+fn positive_number(flag: &str, value: &str) -> Result<f64, Diagnostic> {
+    value
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite() && *number > 0.0)
+        .ok_or_else(|| {
+            Diagnostic::usage(format!(
+                "`--{flag}` expects a finite positive number, got `{value}`"
+            ))
+        })
+}
+
+fn taper_value(flag: &str, value: &str) -> Result<Taper, Diagnostic> {
+    match value {
+        "rectangular" => Ok(Taper::Rectangular),
+        "hann" => Ok(Taper::Hann),
+        _ => Err(Diagnostic::usage(format!(
+            "`--{flag}` expects rectangular or hann, got `{value}`"
+        ))),
+    }
 }
 
 fn non_negative(flag: &str, value: &str) -> Result<f64, Diagnostic> {

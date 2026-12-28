@@ -1879,9 +1879,10 @@ fn every_verb_runs_on_every_supported_combination() {
             "crossings",
             "measure",
             "slew",
+            "spectrum",
         ] {
             let mut args = vec![verb, file.as_str()];
-            let analog = matches!(verb, "crossings" | "measure" | "slew");
+            let analog = matches!(verb, "crossings" | "measure" | "slew" | "spectrum");
             if name.starts_with("multi_") && analog {
                 args.extend(["--plot", "2"].iter().copied());
             }
@@ -1896,12 +1897,16 @@ fn every_verb_runs_on_every_supported_combination() {
                 "crossings" => {
                     args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
                 }
-                "measure" | "slew" => args.extend(["--signal", "v(in)"].iter().copied()),
+                "measure" | "slew" | "spectrum" => {
+                    args.extend(["--signal", "v(in)"].iter().copied())
+                }
                 _ => {}
             }
             let output = wq(&args);
-            let unread = verb == "transitions" || verb == "activity";
-            let refused = unread || (complex && analog);
+            // A sweep has no time axis for a spectrum of.
+            let sweep = verb == "spectrum" && (name.starts_with("dc_") || name.starts_with("ac_"));
+            let unread = verb == "transitions" || verb == "activity" || sweep;
+            let refused = unread || (complex && analog && verb != "spectrum");
             assert_eq!(
                 output.status.code(),
                 Some(i32::from(refused)),
@@ -2257,6 +2262,50 @@ fn invalid_options_are_usage_errors() {
             vec!["activity", file, "--scope", "top", "--threshold", "1"],
             "`activity` takes no `--threshold`",
         ),
+        (vec!["spectrum", file], "`spectrum` needs `--signal`"),
+        (
+            vec!["spectrum", file, "--signal", "top.monitor", "--clock", ""],
+            "`--clock` needs a name",
+        ),
+        (
+            vec![
+                "spectrum",
+                file,
+                "--clock",
+                "top.clk",
+                "--signal",
+                "top.count[7:0]",
+                "--start",
+                "1.5",
+            ],
+            "`--start` expects whole ticks for a VCD file, got `1.5`",
+        ),
+        (
+            vec![
+                "spectrum",
+                file,
+                "--signal",
+                "top.monitor",
+                "--fundamental",
+                "inf",
+            ],
+            "`--fundamental` expects a finite positive number, got `inf`",
+        ),
+        (
+            vec![
+                "spectrum",
+                file,
+                "--signal",
+                "top.monitor",
+                "--taper",
+                "Hann",
+            ],
+            "`--taper` expects rectangular or hann, got `Hann`",
+        ),
+        (
+            vec!["spectrum", file, "--signal", "top.monitor", "--overshoot"],
+            "`spectrum` takes no `--overshoot`",
+        ),
     ] {
         assert_eq!(
             err(&args, 2, "invalid_arguments"),
@@ -2280,6 +2329,7 @@ fn invalid_options_are_usage_errors() {
         "measure",
         "delay",
         "margin",
+        "spectrum",
     ] {
         assert!(help.contains(verb), "{verb}");
     }

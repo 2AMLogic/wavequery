@@ -15,11 +15,23 @@ with `.options filetype=ascii` inserted after the title line. `<name>_binary.raw
 | `tran.cir`        | `Transient Analysis`                   | real     | 63       | `time`, `v(in)`, `v(out)`, `i(v1)`      |
 | `multi.cir`       | the three plots above, consecutively   | mixed    | 2, 3, 69 | as `ac.cir` and `tran.cir`              |
 | `tran_interp.cir` | `Transient Analysis`                   | real     | 3        | as `tran.cir`                           |
+| `spectrum.cir`    | `Transient Analysis`                   | real     | 2008     | `time`, `v(in)`, `v(out)`, `i(v1)`      |
 
 `ac.cir` is an RC low-pass with the corner at 159 Hz, so `v(out)` is `1 / (1 + j·2πf·RC)`.
 `dc.cir` sweeps the source from 0 V to 1 V in four steps, so `v(in)` equals the sweep
 and `i(v1)` is `-v(in) / 1 kΩ`. `tran.cir` drives the same RC with a 1 µs rise-time
 pulse.
+
+`spectrum.cir` drives a 1 V 100 kHz sine through a 1N914 diode into 1 kΩ for 20 µs with
+`.tran 0.01u 20u 0 0.01u`: the solver's steps are uneven, about a thousand a period,
+and the rectified `v(out)` is rich in harmonics. `spectrum.fourier` is the log of
+`ngspice -b -o spectrum.fourier spectrum_fourier.cir`, run in this directory: that
+netlist loads `spectrum_ascii.raw` and runs `fourier 100k v(out)`, ngspice's own
+analysis of the last period, which it resamples onto its grid and prints as peak
+magnitudes with sine phases in degrees. `tests/spectrum.rs` compares `wq spectrum` of
+the last period against it, harmonic by harmonic, and runs the same command where
+ngspice is on `PATH`. ngspice exits 1 for the control-only netlist, having done the
+work; the log keeps that message.
 
 `assert.json` is not simulator output: it is an assertion manifest over `tran_ascii.raw`,
 the example `wavequery/README.md` §Checking traces against assertions shows.
