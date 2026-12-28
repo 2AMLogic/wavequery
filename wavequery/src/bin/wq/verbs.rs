@@ -8,8 +8,7 @@ use num_rational::BigRational;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Display;
 use wavequery::ac::{self, LoopGain, Reason};
 use wavequery::activity::summarize;
@@ -17,7 +16,7 @@ use wavequery::analog::{
     self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
     TransitionSpec, Waveform,
 };
-use wavequery::model::{BitRange, Logic, SignalId, Transition, Value, VarKind};
+use wavequery::model::{BitRange, Logic, SignalId, SkipReason, Trace, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
 use wavequery::spice_raw::{Complex, Plot, Signal};
@@ -235,6 +234,11 @@ struct SignalsVcd<'a> {
     context: Context<'a>,
     limit: usize,
     signals: Vec<DeclarationOut<'a>>,
+    /// The enumeration tables the listed signals refer to, each once, in the
+    /// order first referred to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enums: Vec<EnumOut<'a>>,
+    /// Whether `--limit` cut the signals or the labels of a table.
     truncated: bool,
 }
 
@@ -247,6 +251,87 @@ struct DeclarationOut<'a> {
     width: usize,
     /// The declared bit range, `{"left":..,"right":..}` or `{"index":..}`.
     range: Option<BitRangeOut>,
+    /// The enumeration the variable takes its values from, where the file
+    /// says so: a position in the document's `enums`.
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    enumeration: Option<usize>,
+    /// Present when a nine-value digit of this signal was read as a four-state one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    nine_value: bool,
+    /// Why the signal holds no values, where the reader skipped them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct EnumOut<'a> {
+    name: &'a str,
+    /// Each value with its label, in the file's order.
+    labels: Vec<EnumLabelOut<'a>>,
+    /// Present when `--limit` cut the labels.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct EnumLabelOut<'a> {
+    value: &'a str,
+    label: &'a str,
+}
+
+impl<'a> DeclarationOut<'a> {
+    fn new(index: usize, name: &'a str, declaration: &'a wavequery::model::Declaration) -> Self {
+        Self {
+            index,
+            name,
+            kind: declaration.kind.name(),
+            width: declaration.width,
+            range: declaration.range.map(BitRangeOut::from),
+            enumeration: declaration.enum_table,
+            nine_value: declaration.nine_value,
+            skipped: declaration.skipped.map(SkipReason::name),
+        }
+    }
+}
+
+/// The tables `signals` refer to, each once, with every reference rewritten
+/// from a position in [`Trace::enums`] to one in the returned list. `limit`
+/// bounds the labels of all of them together, so a large table, or many,
+/// cannot make an unbounded document.
+fn enum_tables<'a>(
+    signals: &mut [DeclarationOut<'a>],
+    trace: &'a Trace,
+    limit: usize,
+) -> Vec<EnumOut<'a>> {
+    let mut positions = HashMap::new();
+    let mut tables = Vec::new();
+    let mut budget = limit;
+    for signal in signals {
+        let Some(at) = signal.enumeration else {
+            continue;
+        };
+        let position = *positions.entry(at).or_insert_with(|| {
+            let table = &trace.enums[at];
+            let labels: Vec<EnumLabelOut> = table
+                .labels
+                .iter()
+                .take(budget)
+                .map(|label| EnumLabelOut {
+                    value: &label.value,
+                    label: &label.label,
+                })
+                .collect();
+            budget -= labels.len();
+            tables.push(EnumOut {
+                name: &table.name,
+                truncated: labels.len() < table.labels.len(),
+                labels,
+            });
+            tables.len() - 1
+        });
+        signal.enumeration = Some(position);
+    }
+    tables
 }
 
 #[derive(Clone, Copy)]
@@ -752,21 +837,18 @@ fn signals<'a>(
                     scope.is_none_or(|prefix| in_scope(&vcd.trace, declaration, prefix))
                         && matching(name)
                 })
-                .map(|(index, (name, declaration))| DeclarationOut {
-                    index,
-                    name,
-                    kind: declaration.kind.name(),
-                    width: declaration.width,
-                    range: declaration.range.map(BitRangeOut::from),
-                })
+                .map(|(index, (name, declaration))| DeclarationOut::new(index, name, declaration))
                 .take(limit.saturating_add(1))
                 .collect();
-            let truncated = signals.len() > limit;
+            let cut = signals.len() > limit;
             signals.truncate(limit);
+            let enums = enum_tables(&mut signals, &vcd.trace, limit);
+            let truncated = cut || enums.iter().any(|table| table.truncated);
             Report::SignalsVcd(SignalsVcd {
                 context: source.context(),
                 limit,
                 signals,
+                enums,
                 truncated,
             })
         }
@@ -930,7 +1012,7 @@ struct Sampling<'q> {
 
 fn sample_vcd<'a>(source: &'a Source, query: &Sampling<'_>) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("sample")?;
-    let clock = vcd.select(&source.file, query.clock)?;
+    let clock = vcd.select_readable(&source.file, query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 {
         let what = if clock.real {
@@ -1849,7 +1931,7 @@ fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>,
     // A pair needs two real signals, whatever the first one is on its own.
     let digital = match &source.data {
         Data::Vcd(vcd) if query.pair.is_none() => {
-            let selection = vcd.select(&source.file, query.signal)?;
+            let selection = vcd.select_readable(&source.file, query.signal)?;
             (!selection.real).then_some((vcd, selection))
         }
         _ => None,
@@ -2434,7 +2516,7 @@ fn delay_side<'a>(
 ) -> Result<(usize, SideSource<'a>), Diagnostic> {
     let (index, name, real) = match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select(&source.file, &side.signal)?;
+            let selection = vcd.select_readable(&source.file, &side.signal)?;
             (selection.index, selection.name, selection.real)
         }
         Data::Raw(raw) => {
@@ -2780,7 +2862,7 @@ fn known(value: &Value) -> bool {
 
 fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("margin")?;
-    let clock = vcd.select(&source.file, &query.clock)?;
+    let clock = vcd.select_readable(&source.file, &query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 || clock.kind == VarKind::Event {
         let what = if clock.real {
@@ -2795,7 +2877,7 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
             clock.name
         )));
     }
-    let data = vcd.select(&source.file, &query.data)?;
+    let data = vcd.select_readable(&source.file, &query.data)?;
     if data.real || data.kind == VarKind::Event {
         let what = if data.real {
             "a real signal"
@@ -2908,7 +2990,7 @@ fn activity<'a>(
             .collect::<Result<_, _>>()?,
         Selection::Scope(prefix) => vcd.scope(prefix),
     };
-    let (selected, skipped) = one_per_timeline(selected);
+    let (selected, skipped) = one_per_timeline(&vcd.trace, selected);
     let duration = end - start;
     // The window in femtoseconds, once it has a duration and a timescale.
     let femtoseconds = vcd
@@ -2982,13 +3064,13 @@ fn activity<'a>(
     }))
 }
 
-/// The declarations to summarise: for each selected timeline its first one
-/// that holds a logic value, whatever `real` or `event` alias precedes it.
-/// With them, the number of timelines selected only as a `real` or an `event`.
-fn one_per_timeline(selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
-    let (mut digital, other): (Vec<_>, Vec<_>) = selected
-        .into_iter()
-        .partition(|selection| !selection.real && selection.kind != VarKind::Event);
+/// Keep the first readable logic declaration for each selected timeline.
+/// Count timelines with no such declaration once, including their aliases.
+fn one_per_timeline(trace: &Trace, selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
+    let (mut digital, other): (Vec<_>, Vec<_>) = selected.into_iter().partition(|selection| {
+        let decl = &trace.declarations()[selection.index];
+        decl.skipped.is_none() && !decl.kind.is_real() && decl.kind != VarKind::Event
+    });
     let mut seen = HashSet::new();
     digital.retain(|selection| seen.insert(selection.signal));
     let skipped = other
@@ -3176,7 +3258,7 @@ fn waveform<'a>(
 ) -> Result<(String, Wave<'a>), Diagnostic> {
     match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select(&source.file, name)?;
+            let selection = vcd.select_readable(&source.file, name)?;
             if !selection.real {
                 return Err(Code::NotARealSignal.with(format!(
                     "`{}` of `{}` is a {}; `{verb}` needs a real signal",

@@ -961,24 +961,17 @@ fn constructs_the_model_cannot_hold_are_typed_errors() {
         );
     };
     let mut sv = hier.clone();
-    sv[7] = 22;
-    unsupported("a bit variable", build(&sv, &widths, &records));
+    sv[7] = 30;
+    unsupported(
+        "a variable type the reader does not know",
+        build(&sv, &widths, &records),
+    );
     let mut scope = hier.clone();
-    scope[1] = 5;
-    unsupported("a generate scope", build(&scope, &widths, &records));
-    unsupported("a string signal", build(&hier, &[1, 8, u32::MAX], &records));
-    let mut strings = hier.clone();
-    strings.truncate(strings.len() - 1);
-    w::var(&mut strings, 21, "text", 0, 0);
-    w::upscope(&mut strings);
-    let text_records: Vec<(usize, Vec<u8>)> = vec![(2, w::string(0, b"hello"))];
-    let frame = [w::frame_of(&widths[..2]), b"x".to_vec()].concat();
-    let data = w::section(0, 10, &[1, 8, 1], &times, Some(&frame), &text_records);
-    let mut file = w::header(10, -9, "writer", "");
-    file.extend(data);
-    file.extend(w::geometry(&[1, 8, u32::MAX]));
-    file.extend(w::hierarchy(&strings));
-    unsupported("a string signal", w::finish(file));
+    scope[1] = 23;
+    unsupported(
+        "a scope type the reader does not know",
+        build(&scope, &widths, &records),
+    );
     let mut fastlz = build(&hier, &widths, &records);
     let position = fastlz.iter().position(|&b| b == b'Z').unwrap();
     fastlz[position] = b'F';
@@ -996,8 +989,8 @@ fn constructs_the_model_cannot_hold_are_typed_errors() {
         .windows(4)
         .position(|bytes| bytes == [b'Z', 0, 0x04, 0x06])
         .unwrap();
-    weak[at + 3] = (1 << 3) | (2 << 1) | 1;
-    unsupported("a weak one-bit value", weak);
+    weak[at + 3] = (1 << 3) | (7 << 1) | 1;
+    unsupported("a one-bit value with no nine-value form", weak);
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub use vcd::{
     VcdMismatch, VcdMismatchKind,
 };
 
-use crate::{analog, spice_raw::Complex};
+use crate::{analog, model::SkipReason, spice_raw::Complex};
 use std::fmt;
 
 /// A counterexample in femtoseconds (VCD) or in the units of the sampled axis.
@@ -50,6 +50,11 @@ pub enum DiffError {
     KindMismatch,
     UnknownSignal(String),
     AmbiguousSignal(String),
+    /// A selected declaration's values were skipped by a trace reader.
+    SkippedSignal {
+        path: String,
+        reason: SkipReason,
+    },
     InvalidCaptureOptions(String),
     InvalidMarker(String),
     InvalidSamples(analog::Error),
@@ -65,6 +70,13 @@ impl fmt::Display for DiffError {
             Self::KindMismatch => f.write_str("cannot compare a real plot with a complex plot"),
             Self::UnknownSignal(path) => write!(f, "unknown signal {path}"),
             Self::AmbiguousSignal(path) => write!(f, "multiple signals declared at {path}"),
+            Self::SkippedSignal { path, reason } => {
+                write!(
+                    f,
+                    "cannot compare signal {path}: values skipped ({})",
+                    reason.name()
+                )
+            }
             Self::InvalidCaptureOptions(message) | Self::InvalidMarker(message) => {
                 f.write_str(message)
             }
