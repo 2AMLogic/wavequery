@@ -164,6 +164,73 @@ $end
         assert!(json.contains(events), "{json}");
     }
 
+    /// `minAt` and `maxAt` come from `Waveform::extrema_at`, so the workbench
+    /// and the library name the same coordinate for an extreme.
+    #[test]
+    fn spice_raw_query_reports_the_first_coordinate_of_each_extreme() {
+        // A peak at 1, a floor held from 2 to 3, the peak again at 4, then a
+        // fall to the end.
+        let mut raw = String::from(
+            "Title: extrema\n\
+             Plotname: Transient Analysis\n\
+             Flags: real\n\
+             No. Variables: 2\n\
+             No. Points: 7\n\
+             Variables:\n\
+             \t0\ttime\ttime\n\
+             \t1\tv(out)\tvoltage\n\
+             Values:\n",
+        );
+        for (i, v) in [0.0, 3.0, -1.0, -1.0, 3.0, 2.0, 1.0].iter().enumerate() {
+            raw.push_str(&format!("{i}\t{i}\n\t{v}\n"));
+        }
+        let extrema = |t_start: f64, t_end: f64| -> (f64, f64) {
+            let payload = format!(
+                "===FORMAT===\nspice_raw\n===T_START===\n{t_start}\n===T_END===\n{t_end}\n===DATA===\n{raw}"
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(&run_request(payload.as_bytes())).unwrap();
+            assert_eq!(json["ok"], true, "{json}");
+            let extrema = &json["agentSummary"]["measurements"]["extrema"];
+            (
+                extrema["minAt"].as_f64().unwrap(),
+                extrema["maxAt"].as_f64().unwrap(),
+            )
+        };
+        assert_eq!(extrema(0.0, 6.0), (2.0, 1.0));
+        // A window that cuts a monotonic segment takes both extrema from its
+        // interpolated edges.
+        assert_eq!(extrema(4.25, 4.75), (4.75, 4.25));
+        assert_eq!(extrema(1.5, 2.5), (2.0, 1.5));
+        // A zero-length window holds one value, at its coordinate.
+        assert_eq!(extrema(1.5, 1.5), (1.5, 1.5));
+    }
+
+    #[test]
+    fn spice_raw_query_extrema_prefer_a_sample_to_a_rounded_tie_at_an_edge() {
+        // v(t) rises from 1 - ε to 1, so v(0.875) rounds to the value of the
+        // sample at 1. Only that sample holds the maximum.
+        let mut raw = String::from(
+            "Title: rounded tie\n\
+             Plotname: Transient Analysis\n\
+             Flags: real\n\
+             No. Variables: 2\n\
+             No. Points: 3\n\
+             Variables:\n\
+             \t0\ttime\ttime\n\
+             \t1\tv(out)\tvoltage\n\
+             Values:\n",
+        );
+        for (i, v) in [1.0 - f64::EPSILON, 1.0, 0.0].iter().enumerate() {
+            raw.push_str(&format!("{i}\t{i}\n\t{v}\n"));
+        }
+        let payload = format!(
+            "===FORMAT===\nspice_raw\n===T_START===\n0.875\n===T_END===\n2\n===DATA===\n{raw}"
+        );
+        let json = run_request(payload.as_bytes());
+        assert!(json.contains(r#""minAt":2.0,"maxAt":1.0,"#), "{json}");
+    }
+
     #[test]
     fn vcd_diff_query_reports_mismatches_and_respects_time_tolerance() {
         let golden = "\
