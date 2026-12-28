@@ -398,7 +398,7 @@ fn unusable_records_and_fundamentals_are_refused_with_a_reason() {
         "invalid_measurement",
     );
     assert!(
-        message.contains("rounds to a DC bin; the hann taper measures from 3000"),
+        message.contains("is too low; the hann taper measures from 3000"),
         "{message}"
     );
     // The window must lie inside the sampled range.
@@ -1173,11 +1173,10 @@ fn the_harmonics_match_ngspice_fourier_on_the_last_period() {
             {
                 near(&harmonic["hz"], *hz, 1e-12, "frequency");
                 // The bound: 0.01 % of each amplitude.
-                near(
-                    &harmonic["amplitude"],
-                    *magnitude,
-                    1e-4,
-                    &format!("{what} amplitude at {hz} Hz"),
+                let amplitude = harmonic["amplitude"].as_f64().expect("an amplitude");
+                assert!(
+                    (amplitude - magnitude).abs() <= 1e-4 * magnitude.abs(),
+                    "{what}: amplitude {amplitude} at {hz} Hz is not within 0.01 % of {magnitude}"
                 );
                 // ngspice's phase is the sine's at the window start, `wq`'s
                 // the cosine's: 90° apart, here within 0.01°.
@@ -1207,4 +1206,29 @@ fn the_harmonics_match_ngspice_fourier_on_the_last_period() {
             );
         }
     }
+}
+
+#[test]
+fn a_capture_ending_on_an_edge_samples_it_unless_an_end_excludes_it() {
+    // Sixteen rising edges, the last at the last tick of the trace.
+    let mut vcd = String::from(
+        "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end \
+         $enddefinitions $end #0 0! b00 \" ",
+    );
+    for k in 0..16 {
+        let at = 10 * k + 5;
+        let code = ["b00", "b01", "b10", "b01"][k % 4];
+        vcd.push_str(&format!("#{} {code} \" #{at} 1! ", at - 2));
+        if k < 15 {
+            vcd.push_str(&format!("#{} 0! ", at + 5));
+        }
+    }
+    let file = Scratch::write("last_edge.vcd", vcd.into_bytes());
+    let path = file.arg();
+    let args = ["spectrum", &path, "--clock", "clk", "--signal", "code"];
+    let (_, document) = ok(&args);
+    assert_eq!(document["points"], 16);
+    let excluded = [&args[..], &["--end", "155"]].concat();
+    let message = err(&excluded, 1, "invalid_measurement");
+    assert!(message.contains("holds 15 samples"), "{message}");
 }

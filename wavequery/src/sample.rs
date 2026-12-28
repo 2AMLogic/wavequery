@@ -181,18 +181,22 @@ pub fn real_value(value: &Value, signed: bool) -> Option<f64> {
         }),
         Value::Vector(bits) => {
             let width = bits.width();
+            let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
+            // A negative word is −1 less the number its complemented digits
+            // spell: the sign is decoded first, so that no low bit is lost to
+            // rounding the unsigned number.
+            let (zero, one) = if negative { (1.0, 0.0) } else { (0.0, 1.0) };
             let mut magnitude = 0.0;
             for index in (0..width).rev() {
                 magnitude = magnitude * 2.0
                     + match bits.bit(index)? {
-                        Logic::Zero => 0.0,
-                        Logic::One => 1.0,
+                        Logic::Zero => zero,
+                        Logic::One => one,
                         Logic::X | Logic::Z => return None,
                     };
             }
-            let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
             Some(if negative {
-                magnitude - 2.0_f64.powi(width as i32)
+                -1.0 - magnitude
             } else {
                 magnitude
             })
@@ -266,6 +270,13 @@ mod tests {
         assert_eq!(real_value(&word("b11111111"), true), Some(-1.0));
         assert_eq!(real_value(&word("b10000000"), false), Some(128.0));
         assert_eq!(real_value(&word("b10000000"), true), Some(-128.0));
+        let wide = format!(
+            "$var wire 64 ! w $end $enddefinitions $end b{}10 !",
+            "1".repeat(62)
+        );
+        let wide = parse_vcd(wide.as_bytes()).unwrap();
+        let wide = &wide.transitions(SignalId::from_index(0)).unwrap()[0].value;
+        assert_eq!(real_value(wide, true), Some(-2.0));
         assert_eq!(real_value(&word("b111111x"), false), None);
         assert_eq!(real_value(&word("bz111111"), true), None);
         assert_eq!(real_value(&Value::Scalar(Logic::One), true), Some(1.0));

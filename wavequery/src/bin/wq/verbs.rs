@@ -382,7 +382,7 @@ struct SliceSignal {
 #[derive(Serialize)]
 struct Initial<'a> {
     index: usize,
-    signal: String,
+    signal: &'a str,
     /// `null` before the signal's first sample.
     value: Option<Sample<'a>>,
 }
@@ -391,7 +391,7 @@ struct Initial<'a> {
 struct Event<'a> {
     at: Coordinate,
     index: usize,
-    signal: String,
+    signal: &'a str,
     value: Sample<'a>,
 }
 
@@ -895,7 +895,7 @@ fn vcd_slice<'a>(
         .iter()
         .map(|selection| Initial {
             index: selection.index,
-            signal: selection.name.clone(),
+            signal: vcd.names[selection.index].as_str(),
             value: trace.value_at(selection.signal, start).map(Sample::Logic),
         })
         .collect();
@@ -921,7 +921,7 @@ fn vcd_slice<'a>(
         events.push(Event {
             at: Coordinate::Tick(at),
             index: selected[order].index,
-            signal: selected[order].name.clone(),
+            signal: vcd.names[selected[order].index].as_str(),
             value: Sample::Logic(&changes[index].value),
         });
         if let Some(next) = changes.get(index + 1).filter(|change| change.time <= end) {
@@ -1073,7 +1073,7 @@ fn raw_slice<'a>(
         .zip(&selected_samples)
         .map(|(selection, signal)| Initial {
             index: selection.index,
-            signal: selection.name.clone(),
+            signal: plot.variables()[selection.index].name(),
             value: initial_point.and_then(|(point, _)| sample((*signal)?, point)),
         })
         .collect();
@@ -1096,7 +1096,7 @@ fn raw_slice<'a>(
                 events.push(Event {
                     at,
                     index: selection.index,
-                    signal: selection.name.clone(),
+                    signal: plot.variables()[selection.index].name(),
                     value,
                 });
             }
@@ -2414,7 +2414,8 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                     .end
                     .map(|bound| bound.tick("end"))
                     .transpose()?
-                    .unwrap_or(vcd.trace.end_time),
+                    // The exclusive cutoff keeps an edge at the last tick.
+                    .unwrap_or(vcd.trace.end_time.saturating_add(1)),
             )?;
             let selection = vcd.select(&source.file, query.signal)?;
             let (time, value) = sample::real_samples(
@@ -2602,7 +2603,7 @@ fn spectrum_failure(
             lowest,
             taper,
         } => format!(
-            "fundamental {} rounds to a DC bin; the {taper} taper measures from {}",
+            "fundamental {} is too low; the {taper} taper measures from {}",
             fundamental * hz_per_unit,
             lowest * hz_per_unit
         ),

@@ -15,9 +15,10 @@
 //! # Bins
 //!
 //! The fundamental is supplied or detected as the greatest tone besides DC,
-//! and measured at the nearest bin `M`. The harmonics are the bins `kM` for
-//! `k = 1, 2, ...` up to the Nyquist frequency; a harmonic above it is not
-//! followed to its alias and counts as noise. Under the rectangular taper a
+//! and spans `c` cycles of the record, a whole number or not. Harmonic `k` is
+//! measured at the bin nearest to `kc`, for `k = 1, 2, ...` while `kc` is at
+//! or below the Nyquist frequency; a harmonic above it is not followed to its
+//! alias and counts as noise. Under the rectangular taper a
 //! tone is its one bin; under the Hann taper, whose kernel is three bins
 //! wide, it is the bin and its two neighbours, and DC is bins 0 and 1. Every
 //! other bin is noise, which includes tones that are no harmonic. A tone's
@@ -52,6 +53,9 @@ const ON_SAMPLE: f64 = 1e-9;
 /// A window spans a whole number of periods when its cycle count is within
 /// this of a whole number.
 const WHOLE_CYCLE: f64 = 1e-6;
+/// A detected tone estimated to lie within this of a bin is on it: noise and
+/// quantization move the estimate of a coherent tone by less.
+const DETECTED_WHOLE_CYCLE: f64 = 0.01;
 /// The SINAD of an ideal quantizer, in decibels: `1.76 + 6.02 N` for `N` bits.
 const IDEAL_SINAD_OFFSET_DB: f64 = 1.76;
 const IDEAL_SINAD_PER_BIT_DB: f64 = 6.02;
@@ -143,7 +147,8 @@ pub struct Spectrum {
     pub interval: f64,
     /// Half the sampling rate: the greatest frequency a bin holds.
     pub nyquist: f64,
-    /// The fundamental: the given one, or the frequency of the detected bin.
+    /// The fundamental: the given one, or that estimated for the detected
+    /// tone.
     pub fundamental: f64,
     /// The bin the fundamental was measured at.
     pub fundamental_bin: usize,
@@ -195,10 +200,10 @@ pub enum Error {
     ConstantInput,
     /// The fundamental is not finite or not positive. Holds it.
     InvalidFundamental(f64),
-    /// The fundamental, rounded to a bin, is at or beyond the Nyquist
-    /// frequency. Holds both.
+    /// The fundamental is at or beyond the Nyquist frequency, or rounds to a
+    /// bin the taper cannot measure below it. Holds both.
     AboveNyquist { fundamental: f64, nyquist: f64 },
-    /// The fundamental, rounded to a bin, is a DC bin of the taper. Holds it,
+    /// The fundamental is below what the taper can tell from DC. Holds it,
     /// the lowest frequency the taper measures and the taper.
     FundamentalTooLow {
         fundamental: f64,
@@ -239,7 +244,7 @@ impl fmt::Display for Error {
                 taper,
             } => write!(
                 f,
-                "fundamental {fundamental} rounds to a DC bin; the {taper} taper measures from {lowest}"
+                "fundamental {fundamental} is too low; the {taper} taper measures from {lowest}"
             ),
         }
     }
@@ -288,7 +293,9 @@ pub fn analyze(
     let interval = duration / points as f64;
     // The end is the period boundary, not a sample: the last grid point
     // must still be on or before the last sample.
-    if start + (points - 1) as f64 * interval > last_sample + ON_SAMPLE * interval {
+    // Far from the origin, rounding alone exceeds a fraction of an interval.
+    let roundoff = ON_SAMPLE * interval + 4.0 * f64::EPSILON * last_sample.abs();
+    if start + (points - 1) as f64 * interval > last_sample + roundoff {
         return Err(Error::Window { start, end });
     }
     let (record, resample) = resample(time, value, start, interval, first, last);
@@ -332,50 +339,50 @@ pub fn analyze(
     let zone = |bin: usize| (bin - width..=bin + width).map(|k| power[k]).sum::<f64>();
     let nyquist = 1.0 / (2.0 * interval);
 
-    let (fundamental_bin, origin, fundamental, cycles) = match spec.fundamental {
+    // The Nyquist frequency in cycles of the record.
+    let limit = points as f64 / 2.0;
+    let too_low = |fundamental| Error::FundamentalTooLow {
+        fundamental,
+        lowest: lowest_bin as f64 / duration,
+        taper: spec.taper,
+    };
+    let above = |fundamental| Error::AboveNyquist {
+        fundamental,
+        nyquist,
+    };
+    let (origin, fundamental, cycles) = match spec.fundamental {
         Some(given) => {
             if !given.is_finite() || given <= 0.0 {
                 return Err(Error::InvalidFundamental(given));
             }
-            if given > nyquist {
-                return Err(Error::AboveNyquist {
-                    fundamental: given,
-                    nyquist,
-                });
-            }
-            let cycles = given * duration;
-            let bin = cycles.round() as usize;
-            if bin > highest_bin {
-                return Err(Error::AboveNyquist {
-                    fundamental: given,
-                    nyquist,
-                });
-            }
-            if bin < lowest_bin {
-                return Err(Error::FundamentalTooLow {
-                    fundamental: given,
-                    lowest: lowest_bin as f64 / duration,
-                    taper: spec.taper,
-                });
-            }
-            (bin, Origin::Supplied, given, cycles)
+            (Origin::Supplied, given, given * duration)
         }
         None => {
             // Under the hann taper the kernel of a tone in the first bins
             // would reach into DC: the greatest one must be above them.
             let peak = greatest(1..=half, |k| power[k]);
             if peak < lowest_bin {
-                return Err(Error::FundamentalTooLow {
-                    fundamental: peak as f64 / duration,
-                    lowest: lowest_bin as f64 / duration,
-                    taper: spec.taper,
-                });
+                return Err(too_low(peak as f64 / duration));
+            }
+            if 2 * peak == points {
+                return Err(above(peak as f64 / duration));
             }
             let bin = greatest(lowest_bin..=highest_bin, zone);
-            let frequency = bin as f64 / duration;
-            (bin, Origin::Detected, frequency, bin as f64)
+            let cycles = bin as f64 + detected_offset(&transform, bin, spec.taper);
+            (Origin::Detected, cycles / duration, cycles)
         }
     };
+    if cycles >= limit - WHOLE_CYCLE {
+        return Err(above(fundamental));
+    }
+    // Below this, neighbouring harmonics would share bins.
+    if cycles < lowest_bin as f64 - WHOLE_CYCLE {
+        return Err(too_low(fundamental));
+    }
+    let fundamental_bin = cycles.round() as usize;
+    if fundamental_bin > highest_bin {
+        return Err(above(fundamental));
+    }
     let fractional_cycles = (cycles - cycles.round()).abs() > WHOLE_CYCLE;
 
     let mut assigned = vec![false; half + 1];
@@ -390,13 +397,23 @@ pub fn analyze(
             worst = Some((power, spur));
         }
     };
+    // The bin at Nyquist has no mirror image: a tone there is all in it.
+    let peak_amplitude = |bin: usize, power: f64| {
+        let sides = if width == 0 && 2 * bin == points {
+            1.0
+        } else {
+            2.0
+        };
+        (sides * power).sqrt()
+    };
     for harmonic in 1.. {
-        let bin = harmonic * fundamental_bin;
-        if bin > highest_bin {
+        let at = harmonic as f64 * cycles;
+        let bin = at.round() as usize;
+        if at > limit + WHOLE_CYCLE || bin > highest_bin {
             break;
         }
         let power = zone(bin);
-        let amplitude = (2.0 * power).sqrt();
+        let amplitude = peak_amplitude(bin, power);
         let frequency = harmonic as f64 * fundamental;
         assigned[bin - width..=bin + width].fill(true);
         if harmonic >= 2 {
@@ -442,7 +459,7 @@ pub fn analyze(
                 Spur {
                     bin,
                     frequency: bin as f64 / duration,
-                    amplitude: (2.0 * power).sqrt(),
+                    amplitude: peak_amplitude(bin, power),
                     harmonic: None,
                 },
             );
@@ -475,6 +492,35 @@ pub fn analyze(
         enob: (sinad_db - IDEAL_SINAD_OFFSET_DB) / IDEAL_SINAD_PER_BIT_DB,
         resample,
     })
+}
+
+/// How far the detected tone lies from `bin`, in bins, from the transform
+/// there and beside it; 0 within [`DETECTED_WHOLE_CYCLE`]. A coherent tone
+/// leaves its neighbours empty under the rectangular taper and half its size
+/// under the hann taper. At bin 1 a neighbour is the second harmonic, which
+/// cannot be told from a fraction of a period, so the tone is taken as whole.
+fn detected_offset(transform: &[Complex<f64>], bin: usize, taper: Taper) -> f64 {
+    if bin < 2 || bin + 1 >= transform.len() {
+        return 0.0;
+    }
+    let (below, at, above) = (transform[bin - 1], transform[bin], transform[bin + 1]);
+    let offset = match taper {
+        Taper::Rectangular => ((below - above) / (at * 2.0 - below - above)).re,
+        Taper::Hann => {
+            let (side, neighbour) = if above.norm() >= below.norm() {
+                (1.0, above)
+            } else {
+                (-1.0, below)
+            };
+            let ratio = neighbour.norm() / at.norm();
+            side * (2.0 * ratio - 1.0) / (ratio + 1.0)
+        }
+    };
+    if offset.is_finite() && offset.abs() > DETECTED_WHOLE_CYCLE {
+        offset.clamp(-0.5, 0.5)
+    } else {
+        0.0
+    }
 }
 
 /// The first index of `range` at which `value` is greatest.
@@ -510,7 +556,10 @@ fn resample(
         while next < last && time[next] < at {
             next += 1;
         }
-        let on_sample = if time[next] - at <= tolerance {
+        // Past the final sample only by roundoff, as `analyze` checked.
+        let on_sample = if next == time.len() {
+            value.last().copied()
+        } else if time[next] - at <= tolerance {
             Some(value[next])
         } else if next > 0 && at - time[next - 1] <= tolerance {
             Some(value[next - 1])
@@ -935,7 +984,94 @@ mod tests {
             // harmonic and counts as noise, so the SNR stays near SINAD.
             assert!(found.snr_db > found.sinad_db, "snr {}", found.snr_db);
             assert!(found.snr_db < ideal + 2.0, "snr {}", found.snr_db);
+            // With 8191 cycles the harmonics below Nyquist are few, so the
+            // noise holds nearly all of the error and SNR meets the figure.
+            let many =
+                |t: f64| (amplitude * (TAU * 8191.0 * t / POINTS as f64 + 0.3).cos()).round();
+            let found = window_of(
+                POINTS + 1,
+                many,
+                0.0,
+                POINTS as f64,
+                &spec(Taper::Rectangular, None),
+            )
+            .unwrap();
+            assert_close(found.snr_db, ideal, 0.2, "snr");
         }
+    }
+
+    /// One second at 128 Hz.
+    fn second(signal: impl Fn(f64) -> f64, spec: &Spec) -> Result<Spectrum, Error> {
+        window_of(129, |t| signal(t / 128.0), 0.0, 128.0, spec)
+    }
+
+    #[test]
+    fn harmonics_of_a_fractional_record_lie_at_their_own_frequencies() {
+        let signal = |t: f64| (TAU * 8.4 * t).cos() + 0.25 * (TAU * 42.0 * t + 0.5).cos();
+        let found = second(signal, &spec(Taper::Rectangular, Some(8.4 / 128.0))).unwrap();
+        let fifth = found.harmonics[4];
+        assert_eq!((fifth.harmonic, fifth.bin), (5, 42));
+        // The fundamental's leakage falls in the same bin.
+        assert_close(fifth.amplitude, 0.25, 0.02, "amplitude");
+        assert_close(fifth.phase, 0.5, 0.1, "phase");
+        assert_close(
+            found.harmonic_power,
+            found
+                .harmonics
+                .iter()
+                .skip(1)
+                .map(|tone| tone.amplitude * tone.amplitude / 2.0)
+                .sum(),
+            1e-12,
+            "harmonic power",
+        );
+        // 7 × 8.4 = 58.8 Hz is below Nyquist and 8 × 8.4 = 67.2 Hz above.
+        assert_eq!(found.harmonic_count, 7);
+    }
+
+    #[test]
+    fn detection_flags_a_tone_between_bins() {
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            for cycles in [8.4, 8.6] {
+                let found = second(|t| (TAU * cycles * t).cos(), &spec(taper, None)).unwrap();
+                assert!(found.fractional_cycles, "{taper} {cycles}");
+                assert_close(found.cycles, cycles, 0.05, "cycles");
+            }
+            let whole = second(|t| (TAU * 8.0 * t).cos(), &spec(taper, None)).unwrap();
+            assert!(!whole.fractional_cycles);
+            assert_eq!(whole.cycles, 8.0);
+        }
+    }
+
+    #[test]
+    fn the_nyquist_frequency_is_refused_and_a_harmonic_there_is_one_sided() {
+        let alternating = |t: f64| (TAU * 64.0 * t).cos();
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            for fundamental in [None, Some(0.5)] {
+                assert_eq!(
+                    second(alternating, &spec(taper, fundamental)).unwrap_err(),
+                    Error::AboveNyquist {
+                        fundamental: 0.5,
+                        nyquist: 0.5
+                    }
+                );
+            }
+        }
+        let signal = |t: f64| (TAU * 32.0 * t).cos() + 0.25 * (TAU * 64.0 * t).cos();
+        let found = second(signal, &spec(Taper::Rectangular, None)).unwrap();
+        assert_close(found.harmonics[1].amplitude, 0.25, 1e-12, "amplitude");
+        assert_close(found.spur.unwrap().amplitude, 0.25, 1e-12, "spur");
+    }
+
+    #[test]
+    fn a_last_grid_point_past_the_final_sample_by_roundoff_is_that_sample() {
+        let (time, value) = uniform(20, |t| (TAU * t / 5.0).cos());
+        let end = 20.0 + 1e-10;
+        let found = Waveform::new(&time, &value)
+            .unwrap()
+            .spectrum(0.0, end, &spec(Taper::Rectangular, None))
+            .unwrap();
+        assert_eq!(found.points, 20);
     }
 
     #[test]
@@ -1006,8 +1142,13 @@ mod tests {
             }
         );
         // At Nyquist itself, which is a bin of an even record.
-        let at_nyquist = whole(41, 0.0, 40.0, Some(0.5)).unwrap();
-        assert_eq!(at_nyquist.fundamental_bin, 20);
+        assert_eq!(
+            whole(41, 0.0, 40.0, Some(0.5)).unwrap_err(),
+            Error::AboveNyquist {
+                fundamental: 0.5,
+                nyquist: 0.5
+            }
+        );
         assert_eq!(
             whole(41, 0.0, 40.0, Some(0.5000001)).unwrap_err(),
             Error::AboveNyquist {
@@ -1138,7 +1279,7 @@ mod tests {
             lowest: 0.2,
             taper: Taper::Hann
         })
-        .contains("DC bin"));
+        .contains("too low"));
         assert!(words(Error::InvalidFundamental(-1.0)).contains("positive"));
         assert!(words(Error::Window {
             start: 1.0,
