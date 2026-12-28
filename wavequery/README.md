@@ -630,7 +630,7 @@ library form is [`Waveform::spectrum`](src/spectrum.rs). On the rectifier of
 [tests/fixtures/spectrum.cir](tests/fixtures/spectrum.cir), two periods of it:
 
     wq spectrum tests/fixtures/spectrum_ascii.raw --signal 'v(out)' --fundamental 100000 --limit 2
-    {"format":"raw",...,"signal":{"index":2,"name":"v(out)"},"start":0.0,"end":0.00002,"limit":2,"taper":"rectangular","points":2007,"interval":9.965122072745393e-9,"nyquist_hz":50174999.99999999,"fundamental_hz":100000.0,"fundamental_source":"supplied","cycles":2.0,"warning":null,"dc":0.07356044749639425,"harmonics":[{"n":1,"bin":2,"hz":100000.0,"amplitude":0.1340985099141888,"phase_rad":-1.5707967418252888},{"n":2,"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"phase_rad":3.1415921064401937}],"truncated":true,"harmonic_count":501,"signal_power":0.008991205180602896,"harmonic_power":0.006951851481441473,"noise_power":8.479187029805973e-13,"spur":{"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"harmonic":2},"thd_db":-1.1171742311912587,"snr_db":100.25463693613175,"sinad_db":1.1171742306615486,"sfdr_db":2.5435862833887706,"enob":-0.10678168925887897,"resample":{"method":"linear","interpolated":2006,"estimated_error":0.000017891638412006147}}
+    {"format":"raw",...,"signal":{"index":2,"name":"v(out)"},"start":0.0,"end":0.00002,"limit":2,"taper":"rectangular","points":2007,"interval":9.965122072745393e-9,"nyquist_hz":50174999.99999999,"fundamental_hz":100000.0,"fundamental_source":"supplied","cycles":2.0,"warning":null,"dc":0.07356044749639437,"harmonics":[{"n":1,"bin":2,"hz":100000.0,"amplitude":0.1340985099141888,"phase_rad":-1.5707967418252888},{"n":2,"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"phase_rad":3.1415921064401937}],"truncated":true,"harmonic_count":501,"signal_power":0.008991205180602896,"harmonic_power":0.006951851481441471,"noise_power":8.479187029793601e-13,"spur":{"bin":4,"hz":200000.0,"amplitude":0.10005634582260158,"harmonic":2},"thd_db":-1.1171742311912591,"snr_db":100.25463693613807,"sinad_db":1.1171742306615495,"sfdr_db":2.5435862833887715,"enob":-0.10678168925887882,"resample":{"method":"linear","interpolated":2006,"estimated_error":0.000017891638412006147}}
 
 The spectrum is that of the half-wave rectified sine: a fundamental of
 134 mV whose second harmonic is nearly as large, hence a SINAD of 1.1 dB and
@@ -644,8 +644,11 @@ is 0 and `snr_db` is `"Infinity"`.
   `sample` reads it: at the edges `--edge` selects (`rising`, the default),
   under `--reading` (`before`, the default), as an unsigned number unless
   `--signed` reads it as a two's complement one, whatever the declared range
-  (a signed one-bit high is −1). A word with more than 53 significant digits
-  has no exact floating-point value and is `invalid_waveform` too.
+  (a signed one-bit high is −1). Words must have an exact, finite
+  floating-point value. The magnitude can use up to 53 bits from its least
+  significant set bit to its most significant set bit, at positions 0
+  through 1023. Values outside that range give `invalid_waveform` at the
+  tick.
   `--edge`, `--reading` and `--signed` go with `--clock`. A word with an `x`
   or `z` digit at a selected edge, or no value yet, is refused:
   `invalid_waveform` names the tick; there is no gap-filling. The file needs
@@ -672,15 +675,15 @@ is 0 and `snr_db` is `"Infinity"`.
   amplitudes within 0.01 %. The first grid point must fall at or after the
   first sample and the last on or before the last; a record holds 16 to
   1048576 points, else `invalid_measurement`.
-- **Fundamental.** `--fundamental <hz>` gives it. Without it the fundamental
-  is the greatest tone besides DC, the lowest bin of equals, and
-  `fundamental_source` says `detected`; how far it lies from its bin is
-  found by fitting one sinusoid to that bin and the two beside it, and taken
-  as 0 within 0.01 bin. When no one sinusoid leaves less than 10⁻⁴ of their
-  power unexplained, as with another tone next to the fundamental, it is
-  taken as on its bin and `warning` is `unresolved_fundamental`: supply the
-  fundamental. `fundamental_hz` is the frequency given or estimated;
-  `cycles` is it times the window duration, and `warning` is otherwise
+- **Fundamental.** `--fundamental <hz>` gives it. Automatic detection starts
+  at the strongest nonzero-frequency bin, taking the lowest bin in a tie,
+  and `fundamental_source` says `detected`. A sinusoid fitted to that bin and
+  its neighbours estimates the offset within half a bin, rounded to zero
+  within 0.01 bin. If the fit leaves more than 10⁻⁴ of their power unexplained,
+  as with a neighbouring tone, detection uses the peak bin and sets
+  `warning` to `unresolved_fundamental`. `fundamental_hz` is the frequency
+  given or estimated, and `cycles` is that frequency times the window
+  duration. For a supplied frequency or a resolved fit, `warning` is
   `fractional_cycles` when that is not within 10⁻⁶ of a whole number: the
   tones then do not lie on bins, each spreads into its neighbours, and the
   amplitudes fall by up to 4 dB. Widen the window or choose the fundamental
@@ -697,12 +700,15 @@ is 0 and `snr_db` is `"Infinity"`.
   that overlaps its own negative frequency, so as a fundamental it is refused
   and as a harmonic it counts as noise. The hann taper leaks less on a
   fractional number of cycles.
-- **Harmonics.** The harmonics `k f0` for `k = 1, 2, ...` up to the Nyquist
-  frequency, each measured at the bin nearest to its own frequency, with `n`, its `bin`, `hz`, its peak `amplitude` and its
-  `phase_rad`: the phase of the cosine at `t0`, the DFT convention, so that
-  ngspice's `fourier` phase, that of the sine in degrees, is 90° more. A
-  harmonic at Nyquist has one bin and no mirror image, so its amplitude is
-  the square root of its power.
+- **Harmonics.** For each harmonic `k f0` up to the Nyquist frequency, the
+  report gives `n`, the nearest `bin`, `hz`, peak `amplitude` and
+  `phase_rad`. Amplitude comes from the assigned bin power and can be
+  reduced by leakage for off-bin tones. Phase is the phase of the cosine at
+  `t0` at the listed frequency. For an off-bin harmonic, it comes from
+  fitting a sinusoid at that frequency to the nearest bin and its neighbours.
+  An unidentifiable off-bin phase is `"NaN"`. The sine phase used by ngspice
+  `fourier` is 90° more after converting to degrees. A rectangular harmonic
+  at Nyquist has one bin, so its amplitude is the square root of its power.
   `--limit` (1000) bounds the list, and `truncated` is `true` when
   `harmonic_count`, the harmonics below Nyquist, is more; the figures cover
   them all. A harmonic above Nyquist is not followed to its alias: it counts
@@ -710,7 +716,14 @@ is 0 and `snr_db` is `"Infinity"`.
 - **Figures.** Every ratio is of powers, in decibels, and `enob` is
   `(sinad_db − 1.76) / 6.02`. A ratio whose denominator is zero is
   `"Infinity"` or `"-Infinity"`, and `"NaN"` when the signal has no power
-  either.
+  either. Amplitudes and powers are reported in signal units and squared
+  signal units. The ratios use scaled powers, so they still work when a
+  reported power is too large or too small for a floating-point number.
+  Hann spur candidates are peaks with a bin group free of DC and harmonics.
+  At Nyquist this group is the endpoint and its one neighbour, and the
+  spur's amplitude is the square root of their combined power. Other
+  Hann spur peaks in the last two bins use a sinusoidal fit for amplitude
+  to account for overlap with their negative-frequency image.
 
 | Field | Definition |
 | ----- | ---------- |
@@ -718,7 +731,7 @@ is 0 and `snr_db` is `"Infinity"`.
 | `signal_power` | the power of the fundamental's bins |
 | `harmonic_power` | the power of every harmonic from the second up |
 | `noise_power` | the power of every bin that is neither DC nor a harmonic: noise and tones that are no harmonic |
-| `spur` | the largest component other than DC and the fundamental: `bin`, `hz`, `amplitude`, and `harmonic`, the harmonic it is or `null`; `null` when every bin is taken |
+| `spur` | the largest isolated component other than DC and the fundamental: `bin`, `hz`, `amplitude`, and `harmonic`, the harmonic it is or `null`; `null` when no such component is isolated |
 | `thd_db` | harmonic power over signal power |
 | `snr_db` | signal power over noise power |
 | `sinad_db` | signal power over harmonic and noise power |

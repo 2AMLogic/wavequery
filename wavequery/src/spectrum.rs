@@ -22,11 +22,11 @@
 //! tone is its one bin; under the Hann taper, whose kernel is three bins
 //! wide, it is the bin and its two neighbours, and DC is bins 0 and 1. Every
 //! other bin is noise, which includes tones that are no harmonic. Under the
-//! Hann taper the two highest bins cannot be measured: the kernel of a tone
-//! in them overlaps that of its negative frequency. A tone's
-//! amplitude is the square root of twice the power in its bins, which is the
-//! peak amplitude of a sinusoid, and its phase is that of the cosine at
-//! `start`, in radians.
+//! Hann taper the two highest bins are excluded from the harmonic figures:
+//! the kernel of a tone there overlaps that of its negative frequency.
+//! Harmonic amplitudes come from their assigned bin power. The phase is
+//! that of the cosine at `start`, in radians, fitted at the listed frequency
+//! for off-bin harmonics.
 //!
 //! # Figures
 //!
@@ -86,7 +86,7 @@ pub enum Taper {
 pub enum Origin {
     /// Given, and measured at the nearest bin.
     Supplied,
-    /// The greatest tone besides DC, the lowest bin of equals.
+    /// The strongest bin besides bin zero, the lowest bin of equals.
     Detected,
 }
 
@@ -120,7 +120,8 @@ pub struct Tone {
     pub frequency: f64,
     /// The peak amplitude, in signal units.
     pub amplitude: f64,
-    /// Of the cosine at the window start, in radians.
+    /// Of the cosine at the listed frequency and window start, in radians.
+    /// NaN when a phase cannot be fitted to an off-bin harmonic.
     pub phase: f64,
 }
 
@@ -181,7 +182,7 @@ pub struct Spectrum {
     pub harmonic_power: f64,
     /// The power of every bin that is neither DC nor a harmonic.
     pub noise_power: f64,
-    /// `None` when every bin is DC, the fundamental or a harmonic.
+    /// `None` when no component other than DC and the fundamental is isolated.
     pub spur: Option<Spur>,
     /// Harmonic power over signal power.
     pub thd_db: f64,
@@ -319,19 +320,37 @@ pub fn analyze(
     }
     let duration = end - start;
     let interval = duration / points as f64;
-    // The end is the period boundary, not a sample: the last grid point
-    // must still be on or before the last sample.
-    // Far from the origin, rounding alone exceeds a fraction of an interval.
-    let roundoff = ON_SAMPLE * interval + 4.0 * f64::EPSILON * last_sample.abs();
-    if (points - 1) as f64 * interval > (last_sample - start) + roundoff {
+    if !duration.is_finite() || interval <= 0.0 {
         return Err(Error::Window { start, end });
     }
-    let (record, resample) = resample(time, value, start, interval, first, last);
+    // The end is the period boundary, not a sample: the last grid point
+    // must still be on or before the last sample. Allow roundoff only at the
+    // scale of the grid offsets.
+    let final_offset = (points - 1) as f64 * interval;
+    let roundoff = ON_SAMPLE * interval + 4.0 * f64::EPSILON * final_offset;
+    if final_offset - (last_sample - start) > roundoff {
+        return Err(Error::Window { start, end });
+    }
+    let (mut record, resample) = resample(time, value, start, interval, first, last);
     if record.iter().all(|&x| x == record[0]) {
         return Err(Error::ConstantInput);
     }
 
-    let dc = record.iter().sum::<f64>() / points as f64;
+    // Use a power of two from the largest sample's exponent. Scaling is
+    // exact for values near the peak and keeps the FFT, its fit, and all
+    // power ratios in range even when the reported power overflows.
+    let peak = record.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    let exponent_mask = 0x7ff_u64 << 52;
+    let exponent = peak.to_bits() & exponent_mask;
+    let scale = f64::from_bits(exponent).max(f64::MIN_POSITIVE);
+    for x in &mut record {
+        *x /= scale;
+    }
+    let mean = compensated_sum(record.iter().copied()) / points as f64;
+    // Removing the rounded mean can leave a fractional sample unit of DC.
+    // Subtract that residual before tapering, where it would leak into bin 1.
+    let remainder = compensated_sum(record.iter().map(|x| x - mean)) / points as f64;
+    let dc = mean * scale;
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(points);
     let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
@@ -345,7 +364,7 @@ pub fn analyze(
                 Taper::Hann => 0.5 - 0.5 * (TAU * n as f64 / points as f64).cos(),
             };
             weight_square_sum += weight * weight;
-            Complex::new((x - dc) * weight, 0.0)
+            Complex::new(((x - mean) - remainder) * weight, 0.0)
         })
         .collect();
     fft.process_with_scratch(&mut transform, &mut scratch);
@@ -364,7 +383,8 @@ pub fn analyze(
         Taper::Hann => (2, 1, 3),
     };
     let highest_bin = half - 2 * width;
-    let zone = |bin: usize| (bin - width..=bin + width).map(|k| power[k]).sum::<f64>();
+    let bins = |bin: usize| bin - width..=(bin + width).min(half);
+    let zone = |bin| bins(bin).map(|k| power[k]).sum::<f64>();
     let nyquist = 1.0 / (2.0 * interval);
 
     // The Nyquist frequency in cycles of the record.
@@ -404,13 +424,12 @@ pub fn analyze(
             if peak > highest_bin {
                 return Err(too_high(peak as f64 / duration));
             }
-            let bin = greatest(lowest_bin..=highest_bin, zone);
-            let fit = Fit::new(&transform, bin, spec.taper);
+            let fit = Fit::new(&transform, peak, spec.taper);
             let cycles = match fit.cycles() {
                 Some(cycles) => cycles,
                 None => {
                     unresolved_fundamental = true;
-                    bin as f64
+                    peak as f64
                 }
             };
             (Origin::Detected, cycles / duration, cycles)
@@ -441,14 +460,10 @@ pub fn analyze(
             worst = Some((power, spur));
         }
     };
-    // The bin at Nyquist has no mirror image: a tone there is all in it.
+    // A Nyquist tone has no distinct mirror image.
     let peak_amplitude = |bin: usize, power: f64| {
-        let sides = if width == 0 && 2 * bin == points {
-            1.0
-        } else {
-            2.0
-        };
-        (sides * power).sqrt()
+        let sides = if 2 * bin == points { 1.0 } else { 2.0 };
+        (sides * power).sqrt() * scale
     };
     for harmonic in 1.. {
         let at = harmonic as f64 * cycles;
@@ -459,7 +474,7 @@ pub fn analyze(
         let power = zone(bin);
         let amplitude = peak_amplitude(bin, power);
         let frequency = harmonic as f64 * fundamental;
-        assigned[bin - width..=bin + width].fill(true);
+        assigned[bins(bin)].fill(true);
         if harmonic >= 2 {
             harmonic_power += power;
             note(
@@ -473,12 +488,19 @@ pub fn analyze(
             );
         }
         if harmonics.len() < spec.limit {
+            let phase = if (at - bin as f64).abs() <= 4.0 * f64::EPSILON * at {
+                transform[bin].arg()
+            } else {
+                Fit::new(&transform, bin, spec.taper)
+                    .solve(at)
+                    .map_or(f64::NAN, |(coefficient, _)| coefficient.arg())
+            };
             harmonics.push(Tone {
                 harmonic,
                 bin,
                 frequency,
                 amplitude,
-                phase: transform[bin].im.atan2(transform[bin].re),
+                phase,
             });
         }
         harmonic_count += 1;
@@ -493,25 +515,44 @@ pub fn analyze(
         noise_power += power[bin];
         // A tone that is no harmonic gets its own bins; one next to a
         // harmonic would take in that harmonic's bins.
-        let apart = bin >= dc_bins + width
-            && bin + width <= half
-            && (bin - width..=bin + width).all(|k| !assigned[k]);
-        if apart {
-            let power = zone(bin);
-            note(
-                power,
-                Spur {
-                    bin,
-                    frequency: bin as f64 / duration,
-                    amplitude: peak_amplitude(bin, power),
-                    harmonic: None,
-                },
-            );
+        if bin < dc_bins + width || bins(bin).any(|k| assigned[k]) {
+            continue;
         }
+        // A Hann zone must be centered on a peak. In particular a Nyquist
+        // spur peaks at the endpoint, with only one neighbour in the
+        // one-sided spectrum.
+        if width != 0
+            && (power[bin] <= power[bin - 1] || (bin < half && power[bin] < power[bin + 1]))
+        {
+            continue;
+        }
+        let spur_power = zone(bin);
+        let amplitude = if bin > highest_bin && 2 * bin != points {
+            // Close to Nyquist, a Hann tone overlaps its negative image.
+            // The fit accounts for both when estimating the amplitude.
+            Fit::new(&transform, bin, spec.taper)
+                .solve(bin as f64)
+                .map_or(f64::NAN, |(coefficient, _)| {
+                    2.0 * coefficient.norm() * scale
+                })
+        } else {
+            peak_amplitude(bin, spur_power)
+        };
+        note(
+            spur_power,
+            Spur {
+                bin,
+                frequency: bin as f64 / duration,
+                amplitude,
+                harmonic: None,
+            },
+        );
     }
 
-    let decibels = |ratio: f64| 10.0 * ratio.log10();
-    let sinad_db = decibels(signal_power / (harmonic_power + noise_power));
+    let decibels =
+        |numerator: f64, denominator: f64| 10.0 * (numerator.log10() - denominator.log10());
+    let sinad_db = decibels(signal_power, harmonic_power + noise_power);
+    let in_signal_units = |power| (power * scale) * scale;
     Ok(Spectrum {
         points,
         interval,
@@ -526,21 +567,36 @@ pub fn analyze(
         harmonics_truncated: harmonic_count > harmonics.len(),
         harmonics,
         harmonic_count,
-        signal_power,
-        harmonic_power,
-        noise_power,
+        signal_power: in_signal_units(signal_power),
+        harmonic_power: in_signal_units(harmonic_power),
+        noise_power: in_signal_units(noise_power),
         spur: worst.map(|(_, spur)| spur),
-        thd_db: decibels(harmonic_power / signal_power),
-        snr_db: decibels(signal_power / noise_power),
+        thd_db: decibels(harmonic_power, signal_power),
+        snr_db: decibels(signal_power, noise_power),
         sinad_db,
-        sfdr_db: worst.map_or(f64::INFINITY, |(power, _)| decibels(signal_power / power)),
+        sfdr_db: worst.map_or(f64::INFINITY, |(power, _)| decibels(signal_power, power)),
         enob: (sinad_db - IDEAL_SINAD_OFFSET_DB) / IDEAL_SINAD_PER_BIT_DB,
         resample,
     })
 }
 
-/// One sinusoid fitted to the transform at the detected bin and the bins
-/// beside it, with its negative frequency and the removal of the mean.
+/// Sum while keeping the rounding error of each addition (Neumaier).
+fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut error) = (0.0_f64, 0.0);
+    for value in values {
+        let next = sum + value;
+        error += if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        sum = next;
+    }
+    sum + error
+}
+
+/// One sinusoid fitted to the transform at a bin and the bins beside it,
+/// with its negative frequency and the removal of the mean.
 struct Fit<'a> {
     transform: &'a [Complex<f64>],
     points: usize,
@@ -564,7 +620,12 @@ impl<'a> Fit<'a> {
     /// `None` when no one sinusoid near it explains them.
     fn cycles(&self) -> Option<f64> {
         let whole = self.bin as f64;
-        if self.residual(whole) <= FIT_RESIDUAL {
+        let residual = |at| {
+            self.solve(at)
+                .map_or(f64::INFINITY, |(_, residual)| residual)
+        };
+        let mut best_residual = residual(whole);
+        if best_residual <= FIT_RESIDUAL {
             return Some(whole);
         }
         // Search half a bin either side, ten times finer at each pass.
@@ -573,13 +634,18 @@ impl<'a> Fit<'a> {
             let centre = best;
             for k in -10..=10 {
                 let at = centre + f64::from(k) * step;
-                if self.residual(at) < self.residual(best) {
+                if (at - whole).abs() >= 0.5 {
+                    continue;
+                }
+                let error = residual(at);
+                if error < best_residual {
                     best = at;
+                    best_residual = error;
                 }
             }
             step /= 10.0;
         }
-        if self.residual(best) > FIT_RESIDUAL {
+        if best_residual > FIT_RESIDUAL {
             None
         } else if (best - whole).abs() <= DETECTED_WHOLE_CYCLE {
             Some(whole)
@@ -588,9 +654,9 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// The share of the power of the fitted bins that a sinusoid of `cycles`,
-    /// of the amplitude and phase that suit them best, leaves unexplained.
-    fn residual(&self, cycles: f64) -> f64 {
+    /// The complex coefficient of the best-fitting sinusoid of `cycles`
+    /// and the share of the fitted bins' power that it leaves unexplained.
+    fn solve(&self, cycles: f64) -> Option<(Complex<f64>, f64)> {
         let n = self.points as f64;
         // The sum of `e^(2πixm/N)` over the record.
         let sum = |x: f64| {
@@ -625,11 +691,12 @@ impl<'a> Fit<'a> {
             xx += dot(x, x);
         }
         let determinant = uu * vv - uv * uv;
-        if determinant <= 1e-12 * uu * vv {
-            return f64::INFINITY;
+        if xx == 0.0 || determinant <= 1e-12 * uu * vv {
+            return None;
         }
-        let explained = (vv * ux * ux - 2.0 * uv * ux * vx + uu * vx * vx) / determinant;
-        (xx - explained) / xx
+        let re = (vv * ux - uv * vx) / determinant;
+        let im = (uu * vx - uv * ux) / determinant;
+        Some((Complex::new(re, im), (xx - (re * ux + im * vx)) / xx))
     }
 }
 
@@ -875,6 +942,7 @@ mod tests {
         assert_eq!(off.fundamental_bin, 16);
         assert!(off.fractional_cycles);
         assert_close(off.cycles, 16.4, 1e-12, "cycles");
+        assert_close(off.harmonics[0].phase, 0.3, 1e-10, "off-bin phase");
         assert!(
             off.harmonics[0].amplitude < 0.8,
             "{}",
@@ -1157,6 +1225,60 @@ mod tests {
     }
 
     #[test]
+    fn hann_detection_starts_at_the_strongest_bin() {
+        let signal = |t: f64| {
+            (TAU * 8.0 * t).cos() + 0.8 * ((TAU * 31.0 * t).cos() + (TAU * 33.0 * t).cos())
+        };
+        let found = second(signal, &spec(Taper::Hann, None)).unwrap();
+        assert_eq!(found.fundamental_bin, 8);
+        assert_eq!(found.cycles, 8.0);
+        assert!(!found.unresolved_fundamental);
+        assert_close(found.harmonics[0].amplitude, 1.0, 1e-12, "amplitude");
+    }
+
+    #[test]
+    fn off_bin_harmonic_phase_is_at_its_listed_frequency() {
+        // Isolate the second harmonic to measure its phase without leakage
+        // from any other tone. It lies 0.2 bin below bin 17.
+        let signal = |t: f64| (TAU * 16.8 * t - 0.7).cos();
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            let found = second(signal, &spec(taper, Some(8.4 / 128.0))).unwrap();
+            let harmonic = found.harmonics[1];
+            assert_eq!(harmonic.bin, 17);
+            assert_eq!(harmonic.frequency, 16.8 / 128.0);
+            assert_close(harmonic.phase, -0.7, 1e-10, "off-bin harmonic phase");
+        }
+    }
+
+    #[test]
+    fn rescaling_a_record_preserves_detection_and_ratios() {
+        let signal = |t: f64| {
+            (TAU * 8.0 * t).cos() + 0.2 * (TAU * 16.0 * t).cos() + 0.3 * (TAU * 11.0 * t).cos()
+        };
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            let spec = spec(taper, None);
+            let expected = second(signal, &spec).unwrap();
+            for scale in [1e-170, 1e153, 1e200] {
+                let found = second(|t| scale * signal(t), &spec).unwrap();
+                assert_eq!(found.fundamental_bin, expected.fundamental_bin);
+                assert_close(
+                    found.harmonics[0].amplitude / scale,
+                    1.0,
+                    1e-12,
+                    "amplitude",
+                );
+                assert_close(found.thd_db, expected.thd_db, 1e-12, "thd");
+                assert_close(found.snr_db, expected.snr_db, 1e-12, "snr");
+                assert_close(found.sinad_db, expected.sinad_db, 1e-12, "sinad");
+                assert_close(found.sfdr_db, expected.sfdr_db, 1e-12, "sfdr");
+                if scale == 1e153 {
+                    assert_close(found.signal_power / 5e305, 1.0, 1e-12, "signal power");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_nyquist_frequency_is_refused_and_a_harmonic_there_is_one_sided() {
         let alternating = |t: f64| (TAU * 64.0 * t).cos();
         for taper in [Taper::Rectangular, Taper::Hann] {
@@ -1174,6 +1296,37 @@ mod tests {
         let found = second(signal, &spec(Taper::Rectangular, None)).unwrap();
         assert_close(found.harmonics[1].amplitude, 0.25, 1e-12, "amplitude");
         assert_close(found.spur.unwrap().amplitude, 0.25, 1e-12, "spur");
+    }
+
+    #[test]
+    fn a_nyquist_spur_has_one_sided_amplitude_with_either_taper() {
+        let signal = |t: f64| (TAU * 20.0 * t).cos() + 0.2 * (TAU * 64.0 * t).cos();
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            let found = second(signal, &spec(taper, None)).unwrap();
+            let spur = found.spur.unwrap();
+            assert_eq!(spur.bin, 64);
+            assert_eq!(spur.frequency, 0.5);
+            assert_eq!(spur.harmonic, None);
+            assert_close(spur.amplitude, 0.2, 1e-12, "amplitude");
+            assert_close(found.sfdr_db, db(0.5 / 0.04), 1e-12, "sfdr");
+        }
+    }
+
+    #[test]
+    fn a_hann_spur_near_nyquist_accounts_for_its_negative_image() {
+        for points in [127, 128] {
+            // Bin 63 is the top bin for 127 samples and just below Nyquist
+            // for 128 samples. In both cases the Hann kernel overlaps.
+            let frequency = 63.0 / points as f64;
+            let signal = |t: f64| {
+                (TAU * 20.0 * t / points as f64).cos() + 0.2 * (TAU * frequency * t + 0.4).cos()
+            };
+            let found = whole(points + 1, signal, &spec(Taper::Hann, None));
+            let spur = found.spur.unwrap();
+            assert_eq!(spur.bin, 63);
+            assert_eq!(spur.frequency, frequency);
+            assert_close(spur.amplitude, 0.2, 1e-12, "amplitude");
+        }
     }
 
     #[test]
@@ -1261,6 +1414,20 @@ mod tests {
             .spectrum(0.0, end, &spec(Taper::Rectangular, None))
             .unwrap();
         assert_eq!(found.points, 20);
+    }
+
+    #[test]
+    fn a_window_requiring_extrapolation_is_refused_at_any_origin() {
+        let (time, value) = uniform(16, |t| [0.0, 1.0, 2.0, 1.0][t as usize % 4]);
+        for origin in [0.0, 2.0_f64.powi(52)] {
+            let time: Vec<_> = time.iter().map(|t| t + origin).collect();
+            let end = origin + 20.0;
+            let error = Waveform::new(&time, &value)
+                .unwrap()
+                .spectrum(origin, end, &spec(Taper::Rectangular, None))
+                .unwrap_err();
+            assert_eq!(error, Error::Window { start: origin, end });
+        }
     }
 
     #[test]

@@ -146,8 +146,8 @@ pub enum SampleError {
     Unknown(u64),
     /// A tick from 2^53 up, which has no exact floating-point time.
     InexactTick(u64),
-    /// The word at this tick has more digits than a floating-point number
-    /// keeps, so converting it would change the samples.
+    /// The word at this tick is outside the precision or range of a finite
+    /// floating-point number.
     InexactWord(u64),
     /// More than [`MAX_REAL_SAMPLES`] edges lie in the window.
     TooManySamples,
@@ -204,25 +204,32 @@ fn number(value: &Value, signed: bool) -> Result<f64, NoNumber> {
                 return Err(NoNumber::Unknown);
             }
             let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
-            // A negative word is −1 less the number its complemented digits
-            // spell. The digits are gathered as an integer, so that none is
-            // lost before the number is known to fit.
-            let set = if negative { Logic::Zero } else { Logic::One };
-            let mut magnitude: u128 = 0;
-            for index in (0..width).rev() {
-                magnitude = magnitude.checked_mul(2).ok_or(NoNumber::Inexact)?
-                    + u128::from(bits.bit(index) == Some(set));
-            }
-            let size = magnitude
-                .checked_add(u128::from(negative))
-                .ok_or(NoNumber::Inexact)?;
-            if size != 0
-                && 128 - size.leading_zeros() - size.trailing_zeros() > f64::MANTISSA_DIGITS
-            {
+            // The magnitude of a negative two's complement word keeps its
+            // low bits through the first one and inverts every bit above it.
+            let mut invert = false;
+            let mut set_bits = (0..width).filter(|&index| {
+                let bit = bits.bit(index) == Some(Logic::One);
+                let set = bit ^ invert;
+                invert |= negative && bit;
+                set
+            });
+            let Some(lowest) = set_bits.next() else {
+                return Ok(0.0);
+            };
+            let mut significand = 1_u64;
+            let max_exp = f64::MAX_EXP as usize;
+            if lowest >= max_exp {
                 return Err(NoNumber::Inexact);
             }
-            let size = size as f64;
-            Ok(if negative { -size } else { size })
+            for index in set_bits {
+                let digit = index - lowest;
+                if index >= max_exp || digit >= f64::MANTISSA_DIGITS as usize {
+                    return Err(NoNumber::Inexact);
+                }
+                significand |= 1 << digit;
+            }
+            let magnitude = significand as f64 * 2.0_f64.powi(lowest as i32);
+            Ok(if negative { -magnitude } else { magnitude })
         }
     }
 }
@@ -350,6 +357,29 @@ mod tests {
         assert_eq!(real_value(long, false), None);
         assert_eq!(real_value(&Value::Scalar(Logic::Z), false), None);
         assert_eq!(real_value(&Value::Real(-2.5), true), Some(-2.5));
+    }
+
+    #[test]
+    fn wide_words_use_the_full_finite_floating_point_range() {
+        let number = |digits: String, signed| {
+            let vcd = format!(
+                "$var wire {} ! w $end $enddefinitions $end b{digits} !",
+                digits.len()
+            );
+            let trace = parse_vcd(vcd.as_bytes()).unwrap();
+            real_value(
+                &trace.transitions(SignalId::from_index(0)).unwrap()[0].value,
+                signed,
+            )
+        };
+        let signed_min = format!("1{}", "0".repeat(129));
+        assert_eq!(number(signed_min, true), Some(-2.0_f64.powi(129)));
+        let negative = format!("11{}", "0".repeat(128));
+        assert_eq!(number(negative, true), Some(-2.0_f64.powi(128)));
+        let largest = format!("{}{}", "1".repeat(53), "0".repeat(971));
+        assert_eq!(number(largest, false), Some(f64::MAX));
+        let overflow = format!("1{}", "0".repeat(1024));
+        assert_eq!(number(overflow, false), None);
     }
 
     #[test]

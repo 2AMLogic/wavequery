@@ -1258,6 +1258,45 @@ fn a_window_interpolates_towards_the_edges_outside_it() {
 }
 
 #[test]
+fn exact_clocked_codes_keep_their_ac_amplitude_across_offsets_and_word_sizes() {
+    let offset = (1_u128 << 52) + 32;
+    let control = ["0", "1", "10", "1"].map(str::to_owned);
+    let shifted = [0, 1, 2, 1].map(|code| format!("{:b}", offset + code));
+    let high = format!("1{}", "0".repeat(128));
+    let wide = ["0".to_owned(), high.clone(), format!("{high}0"), high];
+    for (width, codes, mean, amplitude) in [
+        (2, control, 1.0, 1.0),
+        (53, shifted, (offset + 1) as f64, 1.0),
+        (130, wide, 2.0_f64.powi(128), 2.0_f64.powi(128)),
+    ] {
+        let mut vcd = format!(
+            "$timescale 1 ns $end $var wire 1 ! clk $end $var reg {width} \" code $end $enddefinitions $end\n"
+        );
+        for k in 0..128 {
+            let code = &codes[k % codes.len()];
+            vcd.push_str(&format!("#{} 0! b{code} \"\n#{} 1!\n", 2 * k, 2 * k + 1));
+        }
+        let file = Scratch::write("exact_codes.vcd", vcd.into_bytes());
+        let path = file.arg();
+        for taper in ["rectangular", "hann"] {
+            let (_, doc) = ok(&[
+                "spectrum", &path, "--clock", "clk", "--signal", "code", "--taper", taper,
+            ]);
+            assert_eq!(doc["dc"].as_f64(), Some(mean), "{width} bits, {taper}");
+            assert_eq!(doc["warning"], Value::Null);
+            assert_eq!(doc["harmonics"][0]["bin"], 32);
+            near(&doc["fundamental_hz"], 125e6, 1e-12, "fundamental");
+            near(
+                &doc["harmonics"][0]["amplitude"],
+                amplitude,
+                1e-12,
+                "amplitude",
+            );
+        }
+    }
+}
+
+#[test]
 fn a_vcd_bound_that_a_float_cannot_hold_is_refused() {
     let origin = 1u64 << 52;
     let mut vcd = String::from("$timescale 1 ns $end $var real 64 ! v $end $enddefinitions $end\n");
