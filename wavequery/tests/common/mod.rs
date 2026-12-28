@@ -334,3 +334,51 @@ pub fn dump_blocks_vcd() -> String {
      #3 $dumpon b11 ! $end"
         .to_owned()
 }
+
+/// Splits JSON text into its numbers and everything else, each number
+/// replaced by `#` in the latter. Digits inside strings stay in the text.
+fn split_numbers(text: &str) -> (String, Vec<f64>) {
+    let (mut rest, mut numbers, mut number) = (String::new(), Vec::new(), String::new());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c {
+            let starts = c == '-' || c.is_ascii_digit();
+            let continues = !number.is_empty() && matches!(c, '.' | 'e' | 'E' | '+');
+            if !in_string && (starts || continues) {
+                number.push(c);
+                continue;
+            }
+        }
+        if !number.is_empty() {
+            numbers.push(number.parse().expect("a JSON number"));
+            number.clear();
+            rest.push('#');
+        }
+        let Some(c) = c else { break };
+        if escaped {
+            escaped = false;
+        } else if in_string && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            in_string = !in_string;
+        }
+        rest.push(c);
+    }
+    (rest, numbers)
+}
+
+/// Asserts that two JSON texts have the same fields in the same order with
+/// the same values, numbers agreeing to `1e-12` (relative, or absolute
+/// below 1). For documents holding the results of `ln`, `exp` and the like,
+/// whose last bits differ between the platform math libraries.
+#[allow(dead_code)]
+pub fn assert_json_text_close(actual: &str, expected: &str) {
+    let (actual_rest, actual_numbers) = split_numbers(actual);
+    let (expected_rest, expected_numbers) = split_numbers(expected);
+    assert_eq!(actual_rest, expected_rest, "{actual}");
+    assert_eq!(actual_numbers.len(), expected_numbers.len(), "{actual}");
+    for (a, e) in actual_numbers.iter().zip(&expected_numbers) {
+        let scale = a.abs().max(e.abs()).max(1.0);
+        assert!((a - e).abs() <= 1e-12 * scale, "{a} vs {e} in {actual}");
+    }
+}

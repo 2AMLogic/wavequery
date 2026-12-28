@@ -1018,3 +1018,150 @@ fn the_readme_example_is_reproducible() {
         format!("{}\n", lines[command + 1].strip_prefix("    ").unwrap())
     );
 }
+
+/// An AC plot of a measured loop gain: `v(fb)` is `-1000 / ((1 + jf/1k)(1 + jf/10M))`
+/// and `v(in)` is unity, at 100 points per decade from 100 kHz to 100 MHz.
+fn loop_gain() -> Vec<u8> {
+    let points: Vec<Vec<Sample>> = (0..=300)
+        .map(|i| {
+            let f = 1e5 * 1e3f64.powf(i as f64 / 300.0);
+            let (a, b) = (f / 1e3, f / 1e7);
+            let denominator = (1.0 - a * b).powi(2) + (a + b).powi(2);
+            vec![
+                Sample::Complex(f, 0.0),
+                Sample::Complex(
+                    -1000.0 * (1.0 - a * b) / denominator,
+                    1000.0 * (a + b) / denominator,
+                ),
+                Sample::Complex(1.0, 0.0),
+            ]
+        })
+        .collect();
+    raw_file(
+        "AC Analysis",
+        &[
+            ("frequency", "frequency"),
+            ("v(fb)", "voltage"),
+            ("v(in)", "voltage"),
+        ],
+        &points,
+        false,
+    )
+}
+
+/// A `gain` check of the loop gain at `at` Hz.
+fn gain(at: f64, min: f64, max: f64) -> Value {
+    json!({
+        "id": "gain", "kind": "gain", "signal": "v(fb)", "reference": "v(in)",
+        "at": at, "min": min, "max": max
+    })
+}
+
+/// A `phase_margin` check of the loop gain of at least `min` degrees.
+fn margin(min: f64) -> Value {
+    json!({
+        "id": "pm", "kind": "phase_margin", "signal": "v(fb)", "reference": "v(in)", "min": min
+    })
+}
+
+#[test]
+fn frequency_checks_decide_as_wq_ac_and_exit_zero_three_or_one() {
+    let dir = Dir::new();
+    dir.write("loop.raw", loop_gain());
+    let check = |assertions: Value| {
+        dir.write(
+            "m.json",
+            json!({ "targets": files(&["loop.raw"]), "assertions": assertions }).to_string(),
+        );
+    };
+
+    // Passing bounds exit 0.
+    check(json!([
+        { "id": "dc", "kind": "gain", "signal": "v(fb)", "min": 19.9 },
+        gain(1e6, -0.1, 0.05),
+        margin(80.0),
+        { "id": "far", "kind": "gain", "signal": "v(fb)", "at": 3e7, "max": -39.0 }
+    ]));
+    let report = verdict(&dir.0, &["m.json"], PASSED);
+    assert_eq!(
+        (
+            report["passed"].as_u64(),
+            report["failed"].as_u64(),
+            report["errored"].as_u64()
+        ),
+        (Some(4), Some(0), Some(0))
+    );
+
+    // A measurable violation exits 3, and the counterexample carries the
+    // same numbers `wq ac` measures.
+    let (violated, tight) = (gain(1e6, -0.1, -0.05), margin(89.0));
+    check(json!([violated, tight]));
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    let failed = report["failed"].as_u64();
+    let errored = report["errored"].as_u64();
+    assert_eq!((failed, errored), (Some(2), Some(0)));
+    let output = Command::new(env!("CARGO_BIN_EXE_wq"))
+        .args([
+            "ac",
+            &dir.path("loop.raw"),
+            "--signal",
+            "v(fb)",
+            "--reference",
+            "v(in)",
+            "--at",
+            "1e6",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let ac: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gain");
+    assert_eq!(records[0]["reason"], "above_max");
+    assert_eq!(records[0]["at"], ac["gain"]["at"]);
+    assert_eq!(records[0]["actual"], ac["gain"]["db"]);
+    assert_eq!(records[0]["expected"], -0.05);
+    assert_eq!(
+        records[0]["samples"].as_array().unwrap().len(),
+        4,
+        "the response and the reference on either side: {}",
+        records[0]
+    );
+    assert_eq!(records[1]["assertion"], "pm");
+    assert_eq!(records[1]["reason"], "below_min");
+    assert_eq!(records[1]["actual"], ac["phase_margin"]["deg"]);
+    assert_eq!(records[1]["at"], ac["phase_margin"]["unity_hz"]);
+    assert_eq!(records[1]["expected"], 89.0);
+    assert_eq!(records[1]["signal"], "v(fb)");
+    close(&records[1]["window"]["end"], 1e6);
+
+    // A required result the sweep does not hold exits 1 with a typed
+    // reason, even beside a passing check.
+    let (far, band) = (
+        gain(2e8, -1.0, 1.0),
+        json!({ "id": "band", "kind": "bandwidth", "signal": "v(fb)", "min": 1.0 }),
+    );
+    check(json!([margin(45.0), far, band]));
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone()
+        ),
+        (json!(1), json!(0), json!(2))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gain");
+    assert_eq!(records[0]["reason"], "unavailable");
+    assert!(records[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("at 200000000 Hz is outside the sweep"));
+    assert_eq!(records[1]["assertion"], "band");
+    assert_eq!(records[1]["reason"], "unavailable");
+    assert!(records[1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("half-power edge below the peak"));
+}

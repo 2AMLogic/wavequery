@@ -47,6 +47,10 @@ Also on `main`:
 - Switching activity per signal and bit (#88): `wq activity`, over
   [`activity.rs`](wavequery/src/activity.rs), a summary that holds a fixed
   amount of state whatever the number of changes.
+- Gain, bandwidth and stability margins of a frequency response (#96):
+  `wq ac` over [`ac.rs`](wavequery/src/ac.rs), with the `gain`, `bandwidth`
+  and `phase_margin` checks of `wq assert`, and a corner-spanning RC
+  fixture.
 - Spectrum of a record (#97): `Waveform::spectrum` over
   [`spectrum.rs`](wavequery/src/spectrum.rs) and `wq spectrum`, the
   harmonics of a supplied or detected fundamental with THD, SNR, SINAD, SFDR

@@ -14,10 +14,18 @@ with `.options filetype=ascii` inserted after the title line. `<name>_binary.raw
 | `ac.cir`          | `AC Analysis`                          | complex  | 3        | `frequency`, `v(in)`, `v(out)`, `i(v1)` |
 | `tran.cir`        | `Transient Analysis`                   | real     | 63       | `time`, `v(in)`, `v(out)`, `i(v1)`      |
 | `multi.cir`       | the three plots above, consecutively   | mixed    | 2, 3, 69 | as `ac.cir` and `tran.cir`              |
+| `ac_corner.cir`    | `AC Analysis`                          | complex  | 151      | as `ac.cir`                            |
 | `tran_interp.cir` | `Transient Analysis`                   | real     | 3        | as `tran.cir`                           |
 | `spectrum.cir`    | `Transient Analysis`                   | real     | 2008     | `time`, `v(in)`, `v(out)`, `i(v1)`      |
 
 `ac.cir` is an RC low-pass with the corner at 159 Hz, so `v(out)` is `1 / (1 + j·2πf·RC)`.
+`ac_corner.cir` is the same circuit swept at 50 points per decade from 1 Hz to 1 kHz, so
+adjacent samples at 158.489 and 165.959 Hz straddle the half-power corner. `tests/ac.rs` reads
+`ac_corner_ascii.raw` and `ac_corner_binary.raw` through the public API and `wq ac`, and finds the
+corner as the upper half-power edge within `h²/8` in `ln f` of `1 / (2πRC)`, where `h = ln 10 / 50`
+is the sample spacing: 0.04 Hz, 0.027 %. Run it with `cargo test --test ac`; the ngspice build that
+wrote these two files is dated `Mon Dec 7 11:16:27 UTC 2026` in their `Command:` line, a later
+ngspice-47 build than the other fixtures'.
 `dc.cir` sweeps the source from 0 V to 1 V in four steps, so `v(in)` equals the sweep
 and `i(v1)` is `-v(in) / 1 kΩ`. `tran.cir` drives the same RC with a 1 µs rise-time
 pulse.

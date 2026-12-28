@@ -1,6 +1,7 @@
 //! `wavequery` — agent-first mit rust cli and json query engine over vcd, fst, and spice raw waveforms.
 //! Readers land one format at a time, following the workspace plan.
 
+pub mod ac;
 pub mod activity;
 pub mod analog;
 pub mod assert;

@@ -5,6 +5,7 @@ use crate::source::Format;
 use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use wavequery::ac::LoopGain;
 use wavequery::activity::DEFAULT_MAX_DISTINCT;
 use wavequery::analog::{Edge, TransitionSpec};
 use wavequery::diff::EdgeMarker;
@@ -37,6 +38,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] activity <file> (--signals <s1,s2,...> | --scope <prefix>) [--start <t0>] [--end <t1>]
                     [--limit <n>] [--max-distinct <n>]
+       wq [options] ac <file> --signal <s> [--reference <s>] [--at <hz>] [--loop-gain inverted|direct]
+                    [--limit <n>]
        wq [options] diff <reference> <candidate> [--signals <s1,s2,...> | --map <ref,cand>... | --map-file <json>]
                     [--align-ref <name,edge,n> --align-cand <name,edge,n>] [--time-tol <fs> | --edge-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
@@ -96,6 +99,16 @@ bounds the bits the report describes; signals are summarised whole while it
 lasts. `--max-distinct` (1024) bounds the distinct values counted for one
 signal. It reads VCD and FST files.
 
+`ac` measures a frequency response of a rawfile plot with a frequency
+scale: `--signal` divided by `--reference`, or the signal alone. It reports
+the gain in dB and the phase in degrees at `--at` Hz (the lowest sampled
+frequency) and at the sweep peak, the half-power edges around the peak, and
+for a loop gain the unity-gain frequency, the phase margin and the gain
+margin. `--loop-gain` names the convention: `inverted` (the default) for a
+response measured around a loop break, which comes back inverted, `direct`
+for one with the inversion removed. `--limit` (1000) bounds the lists of
+edges and of unity-gain crossings, not the scalars.
+
 `diff` compares any pair of VCD and FST files, or two rawfiles. `--format` and
 `--plot` apply to both. `--time-tol` is in femtoseconds, whatever the
 timescales, and is for VCD and FST only: a disagreement that lasts no longer
@@ -130,7 +143,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 43] = [
+const FLAGS: [&str; 46] = [
     "format",
     "plot",
     "limit",
@@ -140,6 +153,9 @@ const FLAGS: [&str; 43] = [
     "filter",
     "signals",
     "signal",
+    "reference",
+    "at",
+    "loop-gain",
     "clock",
     "data",
     "reading",
@@ -179,7 +195,7 @@ const FLAGS: [&str; 43] = [
 /// The flags that stand alone and take no value.
 const SWITCHES: [&str; 2] = ["overshoot", "signed"];
 
-const VERBS: [&str; 15] = [
+const VERBS: [&str; 16] = [
     "info",
     "signals",
     "slice",
@@ -193,6 +209,7 @@ const VERBS: [&str; 15] = [
     "margin",
     "activity",
     "spectrum",
+    "ac",
     "diff",
     "assert",
 ];
@@ -282,6 +299,17 @@ pub enum Verb {
         max_distinct: usize,
     },
     Spectrum(Spectrum),
+    Ac {
+        signal: String,
+        /// The signal the output is divided by; the output alone without it.
+        reference: Option<String>,
+        /// The frequency of the gain in Hz; the lowest sampled one without it.
+        at: Option<f64>,
+        /// The sign convention of the loop gain the margins follow.
+        loop_gain: LoopGain,
+        /// The most edges and unity-gain crossings listed.
+        limit: usize,
+    },
     /// The file of [`Cli`] is the reference.
     Diff(Diff),
     Delay(Delay),
@@ -444,6 +472,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "margin" => margin(&own),
         "activity" => activity(&own),
         "spectrum" => spectrum(&own),
+        "ac" => ac(&own),
         "diff" => diff(
             &own,
             PathBuf::from(candidate.expect("`diff` has two files")),
@@ -1031,7 +1060,7 @@ fn spectrum(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
                 reading_given = true;
             }
             "signed" => signed = true,
-            "fundamental" => fundamental = Some(positive_number(flag, value)?),
+            "fundamental" => fundamental = Some(above_zero(flag, value)?),
             "taper" => taper = taper_value(flag, value)?,
             "start" => start = Some(Bound::parse(flag, value)?),
             "end" => end = Some(Bound::parse(flag, value)?),
@@ -1064,6 +1093,31 @@ fn spectrum(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         end,
         limit,
     }))
+}
+
+fn ac(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let mut signal = None;
+    let mut reference = None;
+    let mut at = None;
+    let mut loop_gain = LoopGain::default();
+    let mut limit = DEFAULT_LIMIT;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "reference" => reference = Some(name(flag, value)?),
+            "at" => at = Some(above_zero(flag, value)?),
+            "loop-gain" => loop_gain = loop_gain_value(flag, value)?,
+            "limit" => limit = whole(flag, value)?,
+            _ => return Err(unexpected("ac", flag)),
+        }
+    }
+    Ok(Verb::Ac {
+        signal: required("ac", "signal", signal)?,
+        reference,
+        at,
+        loop_gain,
+        limit,
+    })
 }
 
 fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
@@ -1263,7 +1317,7 @@ fn finite(flag: &str, value: &str) -> Result<f64, Diagnostic> {
 }
 
 /// A finite number above zero, for a frequency.
-fn positive_number(flag: &str, value: &str) -> Result<f64, Diagnostic> {
+fn above_zero(flag: &str, value: &str) -> Result<f64, Diagnostic> {
     value
         .parse()
         .ok()
@@ -1281,6 +1335,16 @@ fn taper_value(flag: &str, value: &str) -> Result<Taper, Diagnostic> {
         "hann" => Ok(Taper::Hann),
         _ => Err(Diagnostic::usage(format!(
             "`--{flag}` expects rectangular or hann, got `{value}`"
+        ))),
+    }
+}
+
+fn loop_gain_value(flag: &str, value: &str) -> Result<LoopGain, Diagnostic> {
+    match value {
+        "inverted" => Ok(LoopGain::Inverted),
+        "direct" => Ok(LoopGain::Direct),
+        _ => Err(Diagnostic::usage(format!(
+            "`--{flag}` expects inverted or direct, got `{value}`"
         ))),
     }
 }
