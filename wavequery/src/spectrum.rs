@@ -518,32 +518,34 @@ pub fn analyze(
         if bin < dc_bins + width || bins(bin).any(|k| assigned[k]) {
             continue;
         }
-        // A Hann zone must be centered on a peak. In particular a Nyquist
-        // spur peaks at the endpoint, with only one neighbour in the
-        // one-sided spectrum.
-        if width != 0
-            && (power[bin] <= power[bin - 1] || (bin < half && power[bin] < power[bin + 1]))
-        {
-            continue;
-        }
-        let spur_power = zone(bin);
-        let amplitude = if bin > highest_bin && 2 * bin != points {
-            // Close to Nyquist, a Hann tone overlaps its negative image.
-            // The fit accounts for both when estimating the amplitude.
-            Fit::new(&transform, bin, spec.taper)
-                .solve(bin as f64)
-                .map_or(f64::NAN, |(coefficient, _)| {
-                    2.0 * coefficient.norm() * scale
-                })
+        let peak = width == 0
+            || (power[bin] > power[bin - 1] && (bin == half || power[bin] >= power[bin + 1]));
+        let spur_power = if bin > highest_bin && 2 * bin != points {
+            // The Hann lobes overlap here. Each of the two conjugate
+            // coefficients contributes |c|² to the fitted tone's power.
+            let Some((coefficient, residual)) =
+                Fit::new(&transform, bin, spec.taper).solve(bin as f64)
+            else {
+                continue;
+            };
+            // On an odd record a zero-phase tone in the final bin has
+            // equal power in its neighbour. The fit can identify the tone
+            // even when roundoff puts the neighbour slightly higher.
+            if !peak && residual > FIT_RESIDUAL {
+                continue;
+            }
+            2.0 * coefficient.norm_sqr()
+        } else if peak {
+            zone(bin)
         } else {
-            peak_amplitude(bin, spur_power)
+            continue;
         };
         note(
             spur_power,
             Spur {
                 bin,
                 frequency: bin as f64 / duration,
-                amplitude,
+                amplitude: peak_amplitude(bin, spur_power),
                 harmonic: None,
             },
         );
@@ -1300,7 +1302,10 @@ mod tests {
 
     #[test]
     fn a_nyquist_spur_has_one_sided_amplitude_with_either_taper() {
-        let signal = |t: f64| (TAU * 20.0 * t).cos() + 0.2 * (TAU * 64.0 * t).cos();
+        // The 30 Hz spur has greater peak amplitude but less mean-square power.
+        let signal = |t: f64| {
+            (TAU * 20.0 * t).cos() + 0.2 * (TAU * 64.0 * t).cos() + 0.25 * (TAU * 30.0 * t).cos()
+        };
         for taper in [Taper::Rectangular, Taper::Hann] {
             let found = second(signal, &spec(taper, None)).unwrap();
             let spur = found.spur.unwrap();
@@ -1318,14 +1323,20 @@ mod tests {
             // Bin 63 is the top bin for 127 samples and just below Nyquist
             // for 128 samples. In both cases the Hann kernel overlaps.
             let frequency = 63.0 / points as f64;
-            let signal = |t: f64| {
-                (TAU * 20.0 * t / points as f64).cos() + 0.2 * (TAU * frequency * t + 0.4).cos()
-            };
-            let found = whole(points + 1, signal, &spec(Taper::Hann, None));
-            let spur = found.spur.unwrap();
-            assert_eq!(spur.bin, 63);
-            assert_eq!(spur.frequency, frequency);
-            assert_close(spur.amplitude, 0.2, 1e-12, "amplitude");
+            for phase in [0.0, 0.4] {
+                let signal = |t: f64| {
+                    let at = t / points as f64;
+                    (TAU * 20.0 * at).cos()
+                        + 0.2 * (TAU * 63.0 * at + phase).cos()
+                        + 0.19 * (TAU * 30.0 * at).cos()
+                };
+                let found = whole(points + 1, signal, &spec(Taper::Hann, None));
+                let spur = found.spur.unwrap();
+                assert_eq!(spur.bin, 63);
+                assert_eq!(spur.frequency, frequency);
+                assert_close(spur.amplitude, 0.2, 1e-12, "amplitude");
+                assert_close(found.sfdr_db, db(25.0), 1e-12, "sfdr");
+            }
         }
     }
 

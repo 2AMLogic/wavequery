@@ -3103,6 +3103,30 @@ fn hertz_per_unit(source: &Source) -> Result<f64, Diagnostic> {
     }
 }
 
+/// One mean edge interval past the last sampled tick. Keep the integer and
+/// fractional ticks separate until the check against the analysis coordinate.
+fn clocked_spectrum_end(first: u64, last: u64, count: usize) -> Result<f64, Diagnostic> {
+    let gaps = (count - 1).max(1) as u64;
+    let span = last - first;
+    let whole = u128::from(last) + u128::from(span / gaps);
+    let fraction = (span % gaps) as f64 / gaps as f64;
+    let end = whole as f64 + fraction;
+    // Rounding a fractional mean is unavoidable for some irregular clocks.
+    // Allow roundoff at the scale of the record, while requiring the end
+    // to round-trip to its original precision of 1/gaps of a tick.
+    let error = (end.fract() - fraction).abs();
+    if whole > u128::from(u64::MAX)
+        || end as u128 != whole
+        || error > f64::EPSILON * span as f64
+        || error * gaps as f64 >= 0.5
+    {
+        return Err(Code::CoordinatePrecision.with(format!(
+            "the default spectrum end one mean clock interval past tick {last} loses precision"
+        )));
+    }
+    Ok(end)
+}
+
 fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<'a>, Diagnostic> {
     let hz_per_unit = hertz_per_unit(source)?;
     let spec = Spec {
@@ -3114,7 +3138,7 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
     let (signal, clock, start, end, found) = match query.clock {
         Some(clock_name) => {
             let vcd = source.vcd("spectrum")?;
-            let clock = vcd.select(&source.file, clock_name)?;
+            let clock = vcd.select_readable(&source.file, clock_name)?;
             let width = vcd.trace.declarations()[clock.index].width;
             if clock.real || width != 1 {
                 let what = if clock.real {
@@ -3140,8 +3164,8 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                     // The exclusive cutoff keeps an edge at the last tick.
                     .unwrap_or(vcd.trace.end_time.saturating_add(1)),
             )?;
-            let selection = vcd.select(&source.file, query.signal)?;
-            let (time, value) = sample::real_samples(
+            let selection = vcd.select_readable(&source.file, query.signal)?;
+            let (mut time, mut value) = sample::real_samples(
                 &vcd.trace,
                 clock.signal,
                 selection.signal,
@@ -3152,8 +3176,7 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 query.signed,
             )
             .map_err(|error| sample_failure(&selection.name, &source.file, error))?;
-            let (mut time, mut value) = (time, value);
-            let Some(&first_edge) = time.first() else {
+            let (Some(&first_edge), Some(&last_edge)) = (time.first(), time.last()) else {
                 let edge = match query.edge {
                     Edge::Rising => "rising",
                     Edge::Falling => "falling",
@@ -3166,29 +3189,24 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
             };
             // The period is one record: from the first edge to one mean edge
             // interval past the last one, where the window is not given.
-            let count = time.len();
-            let past = || {
-                let last_edge = time[count - 1];
-                last_edge + (last_edge - first_edge) / (count.max(2) - 1) as f64
+            let given = |tick: u64, flag: &str| {
+                let at = tick as f64;
+                if at as u128 != u128::from(tick) {
+                    return Err(Code::CoordinatePrecision.with(format!(
+                        "`--{flag}` tick {tick} cannot be represented exactly for `spectrum`"
+                    )));
+                }
+                Ok(at)
             };
-            let given = |bound: Option<&Bound>, flag| {
-                bound
-                    .map(|bound| {
-                        let tick = bound.tick(flag)?;
-                        let at = tick as f64;
-                        if at as u128 != u128::from(tick) {
-                            return Err(Code::CoordinatePrecision.with(format!(
-                                "`--{flag}` tick {tick} cannot be represented exactly for `spectrum`"
-                            )));
-                        }
-                        Ok(at)
-                    })
-                    .transpose()
+            let start = if query.start.is_some() {
+                given(first, "start")?
+            } else {
+                first_edge
             };
-            let start = given(query.start, "start")?.unwrap_or(first_edge);
-            let end = match given(query.end, "end")? {
-                Some(end) => end,
-                None => past(),
+            let end = if query.end.is_some() {
+                given(last, "end")?
+            } else {
+                clocked_spectrum_end(first_edge as u64, last_edge as u64, time.len())?
             };
             // The edges either side of the window are not counted in it, but
             // the grid interpolates towards them.
@@ -3774,6 +3792,28 @@ mod tests {
 
     fn times(hits: &[analog::EventTime]) -> Vec<f64> {
         hits.iter().map(|hit| hit.time()).collect()
+    }
+
+    #[test]
+    fn default_clocked_end_keeps_fractional_intervals_and_checks_the_tick_range() {
+        // Fifteen gaps spanning 31 ticks. The mean has a repeating fraction.
+        assert_eq!(clocked_spectrum_end(1, 32, 16).unwrap(), 32.0 + 31.0 / 15.0);
+        let offset = 1 << 50;
+        assert_eq!(
+            clocked_spectrum_end(offset + 1, offset + 32, 16)
+                .unwrap_err()
+                .code,
+            Code::CoordinatePrecision
+        );
+        // The samples and the next edge all fit in f64, but the next edge
+        // (2^64) would saturate when serialized as a VCD tick.
+        let last = u64::MAX - 2047;
+        assert_eq!(
+            clocked_spectrum_end(last - 15 * 2048, last, 16)
+                .unwrap_err()
+                .code,
+            Code::CoordinatePrecision
+        );
     }
 
     fn native(real: f64) -> AnalogBound {

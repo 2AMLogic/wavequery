@@ -737,6 +737,25 @@ fn a_clocked_word_reads_the_same_in_a_vcd_and_an_fst_signed_or_unsigned() {
 }
 
 #[test]
+fn clocked_spectra_report_skipped_fst_inputs() {
+    let path = fixture("fst/port/port.fst");
+    for (clock, signal, skipped) in [
+        ("top.clk", "top.w", "top.clk"),
+        ("top.w", "top.bus[1:0]", "top.bus[1:0]"),
+    ] {
+        let message = err(
+            &["spectrum", &path, "--clock", clock, "--signal", signal],
+            1,
+            "unsupported",
+        );
+        assert!(
+            message.contains(skipped) && message.contains("port_strength"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn a_clocked_word_is_refused_when_it_is_unknown_or_its_clock_is_not_one_bit() {
     let mut codes = quantized_codes();
     codes[100] = None;
@@ -1231,6 +1250,36 @@ fn a_capture_ending_on_an_edge_samples_it_unless_an_end_excludes_it() {
     let excluded = [&args[..], &["--end", "155"]].concat();
     let message = err(&excluded, 1, "invalid_measurement");
     assert!(message.contains("holds 15 samples"), "{message}");
+}
+
+#[test]
+fn the_implicit_clocked_window_preserves_its_last_interval() {
+    for offset in [0, (1u64 << 53) - 33, (1u64 << 53) - 32] {
+        let mut vcd = String::from(
+            "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end $enddefinitions $end\n",
+        );
+        for k in 0..16 {
+            let low = offset + 2 * k;
+            vcd.push_str(&format!("#{low} 0! b{:b} \"\n#{} 1!\n", k % 4, low + 1));
+        }
+        let file = Scratch::write("clock.vcd", vcd);
+        let path = file.arg();
+        let args = ["spectrum", &path, "--clock", "clk", "--signal", "code"];
+        let end = offset + 33;
+        let end_arg = end.to_string();
+        let explicit = [&args[..], &["--end", end_arg.as_str()]].concat();
+        if end == (1u64 << 53) + 1 {
+            err(&args, 1, "coordinate_precision");
+            err(&explicit, 1, "coordinate_precision");
+        } else {
+            let (_, doc) = ok(&args);
+            assert_eq!(doc, ok(&explicit).1);
+            assert_eq!(doc["end"], end);
+            assert_eq!(doc["interval"], 2.0);
+            assert_eq!(doc["fundamental_hz"], 125_000_000.0);
+            assert_eq!(doc["resample"]["interpolated"], 0);
+        }
+    }
 }
 
 #[test]

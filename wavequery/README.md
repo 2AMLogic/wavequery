@@ -701,9 +701,11 @@ is 0 and `snr_db` is `"Infinity"`.
   (with a clock: one mean edge interval past the last edge, so that a uniform
   clock's last edge is the last point of the record). The selected edges just
   outside the window are not counted in it but are interpolated towards. VCD
-  bounds keep their decimal precision, else `coordinate_precision`. The window is divided
-  into `N` equal intervals, `N` the number of samples from `t0` inclusive to
-  `t1` exclusive, and the record is the signal at `t0 + k (t1 − t0)/N` for
+  bounds keep their decimal precision, else `coordinate_precision`. A clocked
+  record also reports `coordinate_precision` if rounding its default end
+  would change the last interval beyond the precision of the record. The
+  window is divided into `N` equal intervals, where `N` counts samples from
+  `t0` inclusive to `t1` exclusive. The record is the signal at `t0 + k (t1 − t0)/N` for
   `k < N`, `interval` that step in the units of `t0` and `t1`. A uniformly
   sampled signal whose window ends on a sample is resampled onto its own
   samples. Uneven timestamps, as ngspice's adaptive steps above, are
@@ -760,11 +762,15 @@ is 0 and `snr_db` is `"Infinity"`.
   either. Amplitudes and powers are reported in signal units and squared
   signal units. The ratios use scaled powers, so they still work when a
   reported power is too large or too small for a floating-point number.
-  Hann spur candidates are peaks with a bin group free of DC and harmonics.
+  A Hann spur must have a bin group free of DC and harmonics. Away from
+  Nyquist, its central bin must be a local peak.
   At Nyquist this group is the endpoint and its one neighbour, and the
   spur's amplitude is the square root of their combined power. Other
-  Hann spur peaks in the last two bins use a sinusoidal fit for amplitude
-  to account for overlap with their negative-frequency image.
+  Hann spur peaks in the last two bins use a sinusoidal fit to account for
+  overlap with their negative-frequency image. On an odd-length record a
+  tone in the final bin can tie its neighbour. A fit that explains the bins
+  can identify the tone even in this case. The fitted power determines the
+  spur's rank, amplitude and SFDR.
 
 | Field | Definition |
 | ----- | ---------- |
