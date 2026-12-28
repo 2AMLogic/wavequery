@@ -161,15 +161,7 @@ fn execute_real_plot(
         Err(err) => return error_envelope(&err.to_string()),
     };
 
-    let measurements = match measure_focus(
-        req,
-        &focus_sig.name,
-        &focus_wf,
-        &focus_sig.times,
-        &focus_sig.values,
-        w_start,
-        w_end,
-    ) {
+    let measurements = match measure_focus(req, &focus_sig.name, &focus_wf, w_start, w_end) {
         Ok(m) => m,
         Err(err) => return error_envelope(&err.to_string()),
     };
@@ -556,17 +548,13 @@ fn measure_focus(
     req: &Request,
     signal_name: &str,
     wf: &Waveform<'_>,
-    times: &[f64],
-    values: &[f64],
     w_start: f64,
     w_end: f64,
 ) -> Result<FocusMeasurements, analog::Error> {
     let stats = wf.stats(w_start, w_end)?;
     let initial_value = wf.value_at(w_start).unwrap_or(stats.min);
     let final_value = wf.value_at(w_end).unwrap_or(stats.max);
-
-    let (min_at, max_at) =
-        find_window_extrema_times(wf, times, values, w_start, w_end, initial_value);
+    let (min_at, max_at) = wf.extrema_at(w_start, w_end)?;
     let droop_from_initial = (initial_value - stats.min).max(0.0);
     let overshoot_above_final = (stats.max - final_value).max(0.0);
 
@@ -835,43 +823,6 @@ fn ensure_strictly_increasing(times: &[f64], values: &[f64]) -> (Vec<f64>, Vec<f
         }
     }
     (out_t, out_v)
-}
-
-fn find_window_extrema_times(
-    wf: &Waveform<'_>,
-    times: &[f64],
-    values: &[f64],
-    w_start: f64,
-    w_end: f64,
-    initial_val: f64,
-) -> (f64, f64) {
-    let mut min_v = initial_val;
-    let mut max_v = initial_val;
-    let mut min_t = w_start;
-    let mut max_t = w_start;
-
-    let first = times.partition_point(|&t| t < w_start);
-    let last = times.partition_point(|&t| t <= w_end);
-    for idx in first..last {
-        let (t, v) = (times[idx], values[idx]);
-        if v < min_v {
-            min_v = v;
-            min_t = t;
-        }
-        if v > max_v {
-            max_v = v;
-            max_t = t;
-        }
-    }
-    if let Some(end_val) = wf.value_at(w_end) {
-        if end_val < min_v {
-            min_t = w_end;
-        }
-        if end_val > max_v {
-            max_t = w_end;
-        }
-    }
-    (min_t, max_t)
 }
 
 /// Returns up to `max_events` `(t, v)` points across `[w_start, w_end]`,

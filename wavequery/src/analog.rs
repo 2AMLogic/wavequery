@@ -239,6 +239,20 @@ impl<'a, S: Sample> Waveform<'a, S> {
         }
     }
 
+    /// The first coordinate of the minimum and of the maximum in the closed
+    /// window `[start, end]`, in that order, counting the interpolated window
+    /// edges. The window must lie inside the sampled range or is an
+    /// [`Error::Window`].
+    ///
+    /// A zero-length window holds one value, so both coordinates are
+    /// `start`.
+    pub fn extrema_at(&self, start: f64, end: f64) -> Result<(f64, f64), Error> {
+        let (start, end) = (TimeBound::Binary(start), TimeBound::Binary(end));
+        self.check_window(start, end)?;
+        let extrema = self.exact_extrema(start, end);
+        Ok((extrema.min.0, extrema.max.0))
+    }
+
     /// A search for the times at which the signal crosses `threshold`.
     pub fn crossings(&self, threshold: f64) -> Crossings<'a, S> {
         Crossings {
@@ -2546,6 +2560,37 @@ mod tests {
         let point = step.stats(1.5, 1.5).unwrap();
         assert_close(point.mean, 1.0, 1e-12);
         assert_close(point.rms, 1.0, 1e-12);
+    }
+
+    #[test]
+    fn extrema_at_reports_the_first_coordinate_of_each_extreme() {
+        // A peak at 1, a floor held from 2 to 3, the peak again at 4, then a
+        // fall to the end.
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let value = [0.0, 3.0, -1.0, -1.0, 3.0, 2.0, 1.0];
+        let wave = waveform(&time, &value);
+        assert_eq!(wave.extrema_at(0.0, 6.0).unwrap(), (2.0, 1.0));
+        // A window that cuts a monotonic segment takes both extrema from its
+        // interpolated edges.
+        assert_eq!(wave.extrema_at(4.25, 4.75).unwrap(), (4.75, 4.25));
+        assert_eq!(wave.extrema_at(1.5, 2.5).unwrap(), (2.0, 1.5));
+        // A zero-length window holds one value, at its coordinate.
+        assert_eq!(wave.extrema_at(1.5, 1.5).unwrap(), (1.5, 1.5));
+        assert_eq!(
+            wave.extrema_at(-1.0, 6.0).unwrap_err(),
+            Error::Window {
+                start: -1.0,
+                end: 6.0
+            }
+        );
+    }
+
+    #[test]
+    fn extrema_at_prefers_a_sample_to_a_rounded_tie_at_an_edge() {
+        // v(t) rises from 1 - ε to 1, so v(0.875) = 1 - ε/8 rounds to the
+        // value of the sample at 1. Only that sample holds the maximum.
+        let wave = waveform(&[0.0, 1.0, 2.0], &[1.0 - f64::EPSILON, 1.0, 0.0]);
+        assert_eq!(wave.extrema_at(0.875, 2.0).unwrap(), (2.0, 1.0));
     }
 
     #[test]
