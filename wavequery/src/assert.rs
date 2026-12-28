@@ -24,6 +24,7 @@
 //!     { "id": "reset_released", "kind": "equals", "signal": "top.rst_n", "expected": "1", "clock": "top.clk", "start": 26 },
 //!     { "id": "bus_known", "kind": "no_x_z", "signal": "top.bus", "start": 15 },
 //!     { "id": "vout_max", "kind": "bounds", "signal": "v(out)", "max": 1.05 },
+//!     { "id": "vdiff_range", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "min": -0.8, "max": 0.8 },
 //!     { "id": "vout_settles", "kind": "settling", "signal": "v(out)", "target": 1.0, "tolerance": 0.02, "max_settle_time": 5e-6 },
 //!     { "id": "one_rise", "kind": "crossings", "signal": "v(out)", "threshold": 0.5, "edge": "rising", "max_count": 1 },
 //!     { "id": "clk_to_ack", "kind": "delay", "from": "v(in)", "from_threshold": 0.5, "to": "v(out)", "to_threshold": 0.5, "max": 1e-6 },
@@ -52,6 +53,13 @@
 //!   `mean` and `rms` of a point window are decided on exact values, including
 //!   at a window edge between samples; the reported `actual` is the nearest
 //!   `f64`, so it can equal a bound it exceeds by less than that.
+//! - **Pairs.** An analog check measures a pair when `with` names a second
+//!   variable of the same plot: `signal` minus `with`, or their mean with
+//!   `"combine": "mean"`. [`crate::analog::Waveform::pair`] builds it, and
+//!   every decision is made on the exact combination of the two stored
+//!   samples. A `delay` check takes `from_with` and `to_with` the same way,
+//!   each with its own `from_combine` or `to_combine`. A failure record
+//!   repeats `with` and `combine`, and its samples list both variables.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -97,8 +105,8 @@
 //! # Ok::<(), wavequery::assert::ManifestError>(())
 //! ```
 
-pub use crate::analog::Edge;
-use crate::analog::{self, TimeBound, Waveform};
+use crate::analog::{self, Exact, TimeBound, Waveform};
+pub use crate::analog::{Combine, Edge};
 use crate::diff::{
     self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
     VcdMismatchKind,
@@ -256,6 +264,14 @@ pub enum Check {
     Bounds {
         /// The rawfile variable, for example `v(out)`.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The least allowed value.
         #[serde(default)]
         min: Option<f64>,
@@ -275,6 +291,14 @@ pub enum Check {
     Overshoot {
         /// The rawfile variable.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The level the signal settles at.
         target: f64,
         /// The half-width of the band around `target` that is in range.
@@ -294,6 +318,14 @@ pub enum Check {
     Settling {
         /// The rawfile variable.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The level the signal settles at.
         target: f64,
         /// The half-width of the band around `target`.
@@ -313,6 +345,14 @@ pub enum Check {
     Crossings {
         /// The rawfile variable.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The level crossed, interpolated on the segment where it happens.
         threshold: f64,
         /// The crossings to count. Both directions when absent.
@@ -341,6 +381,12 @@ pub enum Check {
     Delay {
         /// The rawfile variable that triggers.
         from: String,
+        /// The second variable of the trigger pair; see `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_with: Option<String>,
+        /// How `from_with` is combined with `from`; see `combine`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_combine: Option<Combine>,
         /// The level the trigger crosses.
         from_threshold: f64,
         /// The trigger crossings to take. Rising when absent.
@@ -348,6 +394,12 @@ pub enum Check {
         from_edge: Option<Edge>,
         /// The rawfile variable that answers.
         to: String,
+        /// The second variable of the response pair; see `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_with: Option<String>,
+        /// How `to_with` is combined with `to`; see `combine`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_combine: Option<Combine>,
         /// The level the response crosses.
         to_threshold: f64,
         /// The response crossings to take. Rising when absent.
@@ -372,6 +424,14 @@ pub enum Check {
     Mean {
         /// The rawfile variable.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The least allowed mean.
         #[serde(default)]
         min: Option<f64>,
@@ -391,6 +451,14 @@ pub enum Check {
     Rms {
         /// The rawfile variable.
         signal: String,
+        /// The second variable of a pair, combined with `signal` as `combine`
+        /// says: their difference, or their mean.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
         /// The least allowed value.
         #[serde(default)]
         min: Option<f64>,
@@ -444,36 +512,82 @@ impl Check {
         }
     }
 
-    /// The signal and the window an analog check names.
-    fn analog_subject(&self) -> Option<(&str, Option<f64>, Option<f64>)> {
-        let (signal, start, end) = match self {
+    /// The signal an analog check measures, its pair, and its window.
+    fn analog_subject(&self) -> Option<(Subject<'_>, Option<f64>, Option<f64>)> {
+        let (subject, start, end) = match self {
             Self::Bounds {
-                signal, start, end, ..
-            }
-            | Self::Overshoot {
-                signal, start, end, ..
-            }
-            | Self::Settling {
-                signal, start, end, ..
-            }
-            | Self::Crossings {
-                signal, start, end, ..
-            }
-            | Self::Mean {
-                signal, start, end, ..
-            }
-            | Self::Rms {
-                signal, start, end, ..
-            }
-            | Self::Delay {
-                from: signal,
+                signal,
+                with,
+                combine,
                 start,
                 end,
                 ..
-            } => (signal, start, end),
+            }
+            | Self::Overshoot {
+                signal,
+                with,
+                combine,
+                start,
+                end,
+                ..
+            }
+            | Self::Settling {
+                signal,
+                with,
+                combine,
+                start,
+                end,
+                ..
+            }
+            | Self::Crossings {
+                signal,
+                with,
+                combine,
+                start,
+                end,
+                ..
+            }
+            | Self::Mean {
+                signal,
+                with,
+                combine,
+                start,
+                end,
+                ..
+            }
+            | Self::Rms {
+                signal,
+                with,
+                combine,
+                start,
+                end,
+                ..
+            } => (Subject::new(signal, with, combine), start, end),
+            Self::Delay {
+                from: signal,
+                from_with: with,
+                from_combine: combine,
+                start,
+                end,
+                ..
+            } => (Subject::new(signal, with, combine), start, end),
             Self::Equals { .. } | Self::NoXz { .. } | Self::Diff { .. } => return None,
         };
-        Some((signal, *start, *end))
+        Some((subject, *start, *end))
+    }
+
+    /// The response a `delay` check measures, with its pair.
+    fn analog_response(&self) -> Option<Subject<'_>> {
+        let Self::Delay {
+            to: signal,
+            to_with: with,
+            to_combine: combine,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(Subject::new(signal, with, combine))
     }
 
     /// The first signal the check names.
@@ -797,7 +911,48 @@ impl Manifest {
                 nonnegative(id, "abs_tol", *abs_tol)?;
                 nonnegative(id, "rel_tol", *rel_tol)
             }
+        }?;
+        self.validate_pairs(id, check)
+    }
+
+    /// A `combine` says how a `with` is combined, so it needs one.
+    fn validate_pairs(&self, id: &str, check: &Check) -> Result<(), ManifestError> {
+        let pairs: [(&str, &Option<String>, &Option<Combine>); 2] = match check {
+            Check::Bounds { with, combine, .. }
+            | Check::Overshoot { with, combine, .. }
+            | Check::Settling { with, combine, .. }
+            | Check::Crossings { with, combine, .. }
+            | Check::Mean { with, combine, .. }
+            | Check::Rms { with, combine, .. } => [("with", with, combine), ("", &None, &None)],
+            Check::Delay {
+                from_with,
+                from_combine,
+                to_with,
+                to_combine,
+                ..
+            } => [
+                ("from_with", from_with, from_combine),
+                ("to_with", to_with, to_combine),
+            ],
+            _ => return Ok(()),
+        };
+        for (name, with, combine) in pairs {
+            if name.is_empty() {
+                continue;
+            }
+            if with.as_ref().is_some_and(|name| name.is_empty()) {
+                return Err(invalid(format!(
+                    "assertion `{id}`: `{name}` names a variable"
+                )));
+            }
+            if combine.is_some() && with.is_none() {
+                return Err(invalid(format!(
+                    "assertion `{id}`: `{}combine` says how `{name}` is combined with the signal, so it needs `{name}`",
+                    name.strip_suffix("with").unwrap_or("")
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Evaluates every assertion on every trace the targets resolve to, with
@@ -888,6 +1043,14 @@ pub struct Failure {
     pub assertion: String,
     /// The signal that did not hold.
     pub signal: Option<String>,
+    /// The second signal of the pair `signal` was combined with; absent
+    /// for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+    /// How the pair was combined, `difference` or `mean`; absent for one
+    /// signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combine: Option<Combine>,
     /// What did not hold.
     pub reason: Violation,
     /// The coordinate of the counterexample.
@@ -1588,6 +1751,8 @@ impl Frame<'_> {
             plot_index: self.plot,
             assertion: self.assertion.to_owned(),
             signal: Some(signal.to_owned()),
+            with: None,
+            combine: None,
             reason,
             at: None,
             expected: None,
@@ -2118,61 +2283,194 @@ struct Search {
     edge: Edge,
 }
 
-/// A real variable of a plot, linear between its samples.
+/// The signal an analog check measures: a variable of the plot, or that
+/// variable combined with a second one as [`Combine`] says.
+#[derive(Clone, Copy)]
+struct Subject<'a> {
+    signal: &'a str,
+    with: Option<&'a str>,
+    combine: Option<Combine>,
+}
+
+impl<'a> Subject<'a> {
+    fn new(signal: &'a str, with: &'a Option<String>, combine: &Option<Combine>) -> Self {
+        Self {
+            signal,
+            with: with.as_deref(),
+            combine: *combine,
+        }
+    }
+
+    /// The combination of a pair, and the default for a signal on its own.
+    fn combine(&self) -> Combine {
+        self.combine.unwrap_or(Combine::Difference)
+    }
+}
+
+/// The measured signal, lent by [`Real`]: the stored samples, or the exact
+/// combination of a pair.
+enum Wave<'a> {
+    One(Waveform<'a>),
+    Pair(Waveform<'a, Exact<'a>>),
+}
+
+impl Wave<'_> {
+    fn stats(&self, start: f64, end: f64) -> Result<analog::Stats, analog::Error> {
+        match self {
+            Self::One(wave) => wave.stats(start, end),
+            Self::Pair(wave) => wave.stats(start, end),
+        }
+    }
+
+    fn exact_extrema(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> analog::Extrema {
+        match self {
+            Self::One(wave) => wave.exact_extrema(start, end),
+            Self::Pair(wave) => wave.exact_extrema(start, end),
+        }
+    }
+
+    fn settling_time(
+        &self,
+        start: f64,
+        end: f64,
+        target: f64,
+        tolerance: f64,
+    ) -> Result<Option<f64>, analog::Error> {
+        match self {
+            Self::One(wave) => wave.settling_time(start, end, target, tolerance),
+            Self::Pair(wave) => wave.settling_time(start, end, target, tolerance),
+        }
+    }
+
+    fn crossings(&self, search: &Search, hysteresis: f64) -> Result<Vec<f64>, analog::Error> {
+        let Search { threshold, edge } = *search;
+        let found = match self {
+            Self::One(wave) => wave
+                .crossings(threshold)
+                .edge(edge)
+                .hysteresis(hysteresis)
+                .iter()?
+                .collect(),
+            Self::Pair(wave) => wave
+                .crossings(threshold)
+                .edge(edge)
+                .hysteresis(hysteresis)
+                .iter()?
+                .collect(),
+        };
+        Ok(found)
+    }
+
+    fn value_at(&self, at: f64) -> Option<f64> {
+        match self {
+            Self::One(wave) => wave.value_at(at),
+            Self::Pair(wave) => wave.value_at(at),
+        }
+    }
+}
+
+/// The stored samples of a variable, or the pair of two combined, linear
+/// between its samples.
+enum Samples<'a> {
+    One(Waveform<'a>),
+    Pair(analog::Pair),
+}
+
+/// A real variable of a plot, linear between its samples, or a pair of two
+/// of them combined into one signal.
 struct Real<'a> {
     time: &'a [f64],
-    value: &'a [f64],
-    wave: Waveform<'a>,
-    name: String,
+    /// Each operand: its name and its samples against `time`. A pair has
+    /// two, a signal on its own one.
+    operands: Vec<(String, &'a [f64])>,
+    samples: Samples<'a>,
+    combine: Option<Combine>,
 }
 
 impl<'a> Real<'a> {
-    fn load(frame: &Frame, plot: &'a Plot, name: &str) -> Result<Self, Fault> {
-        if plot.is_complex() {
-            return Err(frame.fault(
-                Some(name),
-                Problem::ComplexSignal,
-                format!(
-                    "{} is complex, so `{name}` has no real samples to measure",
-                    frame.place()
+    fn load(frame: &Frame, plot: &'a Plot, subject: Subject<'_>) -> Result<Self, Fault> {
+        let mut operands = Vec::new();
+        let mut waves = Vec::new();
+        let mut scale = None;
+        for name in std::iter::once(subject.signal).chain(subject.with) {
+            if plot.is_complex() {
+                return Err(frame.fault(
+                    Some(name),
+                    Problem::ComplexSignal,
+                    format!(
+                        "{} is complex, so `{name}` has no real samples to measure",
+                        frame.place()
+                    ),
+                ));
+            }
+            let signal = plot.unique_signal(name).map_err(|err| match err {
+                SignalLookupError::Unknown => frame.fault(
+                    Some(name),
+                    Problem::UnknownSignal,
+                    format!("no variable named `{name}` in {}", frame.place()),
                 ),
-            ));
+                SignalLookupError::Ambiguous => frame.fault(
+                    Some(name),
+                    Problem::AmbiguousSignal,
+                    format!("several variables are named `{name}` in {}", frame.place()),
+                ),
+            })?;
+            let (Signal::Real(time), Signal::Real(value)) = (plot.scale(), signal) else {
+                return Err(frame.fault(
+                    Some(name),
+                    Problem::InvalidWaveform,
+                    format!("the samples of `{name}` in {} are not real", frame.place()),
+                ));
+            };
+            scale = Some(time);
+            waves.push(
+                Waveform::new(time, value).map_err(|err| measurement_fault(frame, name, err))?,
+            );
+            operands.push((name.to_owned(), value));
         }
-        let signal = plot.unique_signal(name).map_err(|err| match err {
-            SignalLookupError::Unknown => frame.fault(
-                Some(name),
-                Problem::UnknownSignal,
-                format!("no variable named `{name}` in {}", frame.place()),
+        let samples = match waves.as_slice() {
+            [one] => Samples::One(*one),
+            [first, second] => Samples::Pair(
+                first
+                    .pair(second, subject.combine())
+                    .map_err(|err| measurement_fault(frame, subject.signal, err))?,
             ),
-            SignalLookupError::Ambiguous => frame.fault(
-                Some(name),
-                Problem::AmbiguousSignal,
-                format!("several variables are named `{name}` in {}", frame.place()),
-            ),
-        })?;
-        let (Signal::Real(time), Signal::Real(value)) = (plot.scale(), signal) else {
-            return Err(frame.fault(
-                Some(name),
-                Problem::InvalidWaveform,
-                format!("the samples of `{name}` in {} are not real", frame.place()),
-            ));
+            _ => unreachable!("a subject names one signal or two"),
         };
-        let wave = Waveform::new(time, value).map_err(|err| measurement_fault(frame, name, err))?;
         Ok(Self {
-            time,
-            value,
-            wave,
-            name: name.to_owned(),
+            time: scale.expect("a subject names a signal"),
+            operands,
+            samples,
+            combine: subject.with.map(|_| subject.combine()),
         })
+    }
+
+    fn name(&self) -> &str {
+        &self.operands[0].0
+    }
+
+    /// Lends the measured signal, with the exact samples of a pair built
+    /// for the call.
+    fn measured<R>(&self, measure: impl FnOnce(&Wave<'_>) -> R) -> R {
+        match &self.samples {
+            Samples::One(wave) => measure(&Wave::One(*wave)),
+            Samples::Pair(pair) => {
+                let samples = pair.samples();
+                let wave = pair
+                    .waveform(&samples)
+                    .expect("the pair of validated samples is a valid waveform");
+                measure(&Wave::Pair(wave))
+            }
+        }
     }
 
     /// The window asked for, which must lie inside the sampled range.
     fn window(&self, frame: &Frame, start: Option<f64>, end: Option<f64>) -> Result<Span, Fault> {
         let Some(&first) = self.time.first() else {
             return Err(frame.fault(
-                Some(&self.name),
+                Some(self.name()),
                 Problem::InvalidWindow,
-                format!("`{}` has no samples in {}", self.name, frame.place()),
+                format!("`{}` has no samples in {}", self.name(), frame.place()),
             ));
         };
         let last = self.time[self.time.len() - 1];
@@ -2181,31 +2479,52 @@ impl<'a> Real<'a> {
             Ok((start, end))
         } else {
             Err(frame.fault(
-                Some(&self.name),
+                Some(self.name()),
                 Problem::InvalidWindow,
                 format!(
                     "window [{start}, {end}] does not lie inside [{first}, {last}], the sampled range of `{}` in {}",
-                    self.name,
+                    self.name(),
                     frame.place()
                 ),
             ))
         }
     }
 
+    /// The stored samples of every operand inside `[start, end]`.
     fn slice(&self, (start, end): Span, max_events: usize) -> (Vec<Event>, bool) {
-        let value = self.value;
-        sample_slice(self.time, &self.name, start, end, max_events, |index| {
-            Sample::Real(value[index])
-        })
+        let first = self.time.partition_point(|&t| t < start);
+        let last = self.time.partition_point(|&t| t <= end);
+        let count = (last - first) * self.operands.len();
+        let samples = (first..last)
+            .flat_map(|index| {
+                let at = Time::Real(self.time[index]);
+                self.operands.iter().map(move |(name, value)| Event {
+                    at,
+                    signal: name.clone(),
+                    value: Sample::Real(value[index]),
+                })
+            })
+            .take(max_events.min(count))
+            .collect();
+        (samples, count > max_events)
     }
 
-    /// The value at an event known to be inside the sampled range.
-    fn event_at(&self, at: f64) -> Event {
-        Event {
-            at: Time::Real(at),
-            signal: self.name.clone(),
-            value: Sample::Real(self.wave.value_at(at).expect("event in the sampled range")),
-        }
+    /// The values of every operand at `at`, known to be inside the sampled
+    /// range: the sample, or the interpolation on its segment.
+    fn events_at(&self, at: f64) -> Vec<Event> {
+        self.operands
+            .iter()
+            .map(|(name, value)| Event {
+                at: Time::Real(at),
+                signal: name.clone(),
+                value: Sample::Real(
+                    Waveform::new(self.time, value)
+                        .expect("validated at load")
+                        .value_at(at)
+                        .expect("event in the sampled range"),
+                ),
+            })
+            .collect()
     }
 
     /// The part of the window around `at` that shows the samples on both
@@ -2217,15 +2536,6 @@ impl<'a> Real<'a> {
             start: Time::Real(before.copied().unwrap_or(at).max(start)),
             end: Time::Real(self.time.get(next).copied().unwrap_or(at).min(end)),
         }
-    }
-
-    fn crossings(&self, search: &Search, (start, end): Span) -> Result<Vec<f64>, analog::Error> {
-        let found = self
-            .wave
-            .crossings(search.threshold)
-            .edge(search.edge)
-            .iter()?;
-        Ok(found.filter(|&t| start <= t && t <= end).collect())
     }
 }
 
@@ -2244,7 +2554,7 @@ type Span = (f64, f64);
 
 fn measurement_fault(frame: &Frame, name: &str, err: analog::Error) -> Fault {
     let reason = match err {
-        analog::Error::Window { .. } => Problem::InvalidWindow,
+        analog::Error::Window { .. } | analog::Error::NoOverlap { .. } => Problem::InvalidWindow,
         analog::Error::NegativeWidth(_)
         | analog::Error::NonFiniteLevel(_)
         | analog::Error::LevelOrder { .. }
@@ -2256,11 +2566,11 @@ fn measurement_fault(frame: &Frame, name: &str, err: analog::Error) -> Fault {
     frame.fault(Some(name), reason, err)
 }
 
-/// An analog check on one signal of one real plot.
+/// An analog check on one signal of one real plot, or on a pair of two.
 struct Analog<'a, 'f> {
     frame: &'a Frame<'f>,
     plot: &'a Plot,
-    signal: &'a str,
+    subject: Subject<'a>,
     start: Option<f64>,
     end: Option<f64>,
 }
@@ -2269,21 +2579,21 @@ impl<'a, 'f> Analog<'a, 'f> {
     fn new(
         frame: &'a Frame<'f>,
         plot: &'a Plot,
-        signal: &'a str,
+        subject: Subject<'a>,
         start: Option<f64>,
         end: Option<f64>,
     ) -> Self {
         Self {
             frame,
             plot,
-            signal,
+            subject,
             start,
             end,
         }
     }
 
     fn load(&self) -> Result<Real<'_>, Fault> {
-        Real::load(self.frame, self.plot, self.signal)
+        Real::load(self.frame, self.plot, self.subject)
     }
 
     /// The signal, its window and its statistics over the window.
@@ -2291,10 +2601,19 @@ impl<'a, 'f> Analog<'a, 'f> {
         let real = self.load()?;
         let span = real.window(self.frame, self.start, self.end)?;
         let stats = real
-            .wave
-            .stats(span.0, span.1)
-            .map_err(|err| measurement_fault(self.frame, &real.name, err))?;
+            .measured(|wave| wave.stats(span.0, span.1))
+            .map_err(|err| measurement_fault(self.frame, real.name(), err))?;
         Ok((real, span, stats))
+    }
+
+    /// A counterexample with the signal, and its pair, named.
+    fn failure(&self, real: &Real<'_>, reason: Violation) -> Failure {
+        let mut failure = self.frame.failure(real.name(), reason);
+        if let Some((with, _)) = real.operands.get(1) {
+            failure.with = Some(with.clone());
+            failure.combine = real.combine;
+        }
+        failure
     }
 
     /// A counterexample over the whole window, which no one coordinate shows.
@@ -2306,7 +2625,7 @@ impl<'a, 'f> Analog<'a, 'f> {
         expected: Option<f64>,
         actual: f64,
     ) -> Failure {
-        let mut failure = self.frame.failure(&real.name, reason);
+        let mut failure = self.failure(real, reason);
         failure.expected = expected.map(Sample::Real);
         failure.actual = Some(Sample::Real(actual));
         failure.window = Some(Window {
@@ -2329,7 +2648,7 @@ impl<'a, 'f> Analog<'a, 'f> {
         expected: f64,
         actual: f64,
     ) -> Failure {
-        let mut failure = self.frame.failure(&real.name, reason);
+        let mut failure = self.failure(real, reason);
         failure.expected = Some(Sample::Real(expected));
         failure.actual = Some(Sample::Real(actual));
         if let Some(at) = at {
@@ -2343,12 +2662,16 @@ impl<'a, 'f> Analog<'a, 'f> {
     fn point_evidence(&self, failure: &mut Failure, real: &Real<'_>, span: Span, at: f64) {
         let window = real.around(at, span);
         // This window holds at most one sample on each side of the event.
-        let (mut samples, _) = real.slice((window.start.real(), window.end.real()), usize::MAX);
+        let (mut samples, _) = real.slice(
+            (window.start.real(), window.end.real()),
+            self.frame.limits.events,
+        );
+        let events = real.events_at(at);
         samples.retain(|sample| sample.at != Time::Real(at));
-        let context_limit = self.frame.limits.events - 1;
+        let context_limit = self.frame.limits.events.saturating_sub(events.len());
         failure.truncated = samples.len() > context_limit;
         samples.truncate(context_limit);
-        samples.push(real.event_at(at));
+        samples.extend(events);
         samples.sort_by(|a, b| a.at.real().total_cmp(&b.at.real()));
         failure.at = Some(Time::Real(at));
         failure.window = Some(window);
@@ -2365,8 +2688,9 @@ impl<'a, 'f> Analog<'a, 'f> {
         // window read the signal itself, so they are not decided on a value
         // already rounded onto the bound.
         let extrema = || {
-            real.wave
-                .exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1))
+            real.measured(|wave| {
+                wave.exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1))
+            })
         };
         let (low, high) = match statistic {
             Statistic::Bounds => {
@@ -2416,9 +2740,9 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let extrema = real
-            .wave
-            .exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1));
+        let extrema = real.measured(|wave| {
+            wave.exact_extrema(TimeBound::Binary(span.0), TimeBound::Binary(span.1))
+        });
         let (high, high_at) =
             extrema.excursion(Ordering::Greater, exact(target) + exact(tolerance));
         let (low, low_at) = extrema.excursion(Ordering::Less, exact(target) - exact(tolerance));
@@ -2442,9 +2766,8 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(fault) => return Outcome::Errored(fault),
         };
         let settled = real
-            .wave
-            .settling_time(span.0, span.1, target, tolerance)
-            .map_err(|err| measurement_fault(self.frame, &real.name, err));
+            .measured(|wave| wave.settling_time(span.0, span.1, target, tolerance))
+            .map_err(|err| measurement_fault(self.frame, real.name(), err));
         match settled {
             Ok(Some(at)) if at - span.0 <= max_settle_time => Outcome::Pass,
             Ok(Some(at)) => self.frame.one_failure(|| {
@@ -2458,8 +2781,10 @@ impl<'a, 'f> Analog<'a, 'f> {
                 )
             }),
             Ok(None) => self.frame.one_failure(|| {
-                let mut failure = self.frame.failure(&real.name, Violation::NeverSettled);
-                failure.actual = real.wave.value_at(span.1).map(Sample::Real);
+                let mut failure = self.failure(&real, Violation::NeverSettled);
+                failure.actual = real
+                    .measured(|wave| wave.value_at(span.1))
+                    .map(Sample::Real);
                 self.point_evidence(&mut failure, &real, span, span.1);
                 failure
             }),
@@ -2483,20 +2808,18 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(fault) => return Outcome::Errored(fault),
         };
         let hits = match real
-            .wave
-            .crossings(search.threshold)
-            .edge(search.edge)
-            .hysteresis(hysteresis)
-            .iter()
+            .measured(|wave| wave.crossings(&search, hysteresis))
+            .map_err(|err| measurement_fault(self.frame, real.name(), err))
         {
             Ok(found) => found
+                .into_iter()
                 .filter(|&t| span.0 <= t && t <= span.1)
                 .collect::<Vec<_>>(),
-            Err(err) => return Outcome::Errored(measurement_fault(self.frame, &real.name, err)),
+            Err(fault) => return Outcome::Errored(fault),
         };
         let count = hits.len();
         let counted = |reason: Violation, bound: usize, at: Option<f64>| {
-            let mut failure = self.frame.failure(&real.name, reason);
+            let mut failure = self.failure(&real, reason);
             failure.expected = Some(Sample::Count(bound));
             failure.actual = Some(Sample::Count(count));
             if let Some(at) = at {
@@ -2526,7 +2849,8 @@ impl<'a, 'f> Analog<'a, 'f> {
     fn delay(
         &self,
         from: Search,
-        to: (&str, Search),
+        to: Subject<'_>,
+        to_search: Search,
         min: Option<f64>,
         max: Option<f64>,
     ) -> Outcome {
@@ -2534,7 +2858,7 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(real) => real,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let response = match Real::load(self.frame, self.plot, to.0) {
+        let response = match Real::load(self.frame, self.plot, to) {
             Ok(real) => real,
             Err(fault) => return Outcome::Errored(fault),
         };
@@ -2543,15 +2867,18 @@ impl<'a, 'f> Analog<'a, 'f> {
             Err(fault) => return Outcome::Errored(fault),
         };
         let found = |real: &Real<'_>, search: &Search| {
-            real.crossings(search, span)
-                .map_err(|err| measurement_fault(self.frame, &real.name, err))
+            real.measured(|wave| wave.crossings(search, 0.0))
+                .map_err(|err| measurement_fault(self.frame, real.name(), err))
         };
         let triggers = match found(&trigger, &from) {
-            Ok(found) => found,
+            Ok(found) => Vec::from_iter(found.into_iter().filter(|&t| span.0 <= t && t <= span.1)),
             Err(fault) => return Outcome::Errored(fault),
         };
-        let responses = match found(&response, &to.1) {
-            Ok(found) => found,
+        let responses: Vec<f64> = match found(&response, &to_search) {
+            Ok(found) => found
+                .into_iter()
+                .filter(|&t| span.0 <= t && t <= span.1)
+                .collect(),
             Err(fault) => return Outcome::Errored(fault),
         };
         let mut failures = self.frame.failures();
@@ -2562,7 +2889,7 @@ impl<'a, 'f> Analog<'a, 'f> {
             // which cannot match any later trigger.
             let Some(end) = responses.find(|&t| t >= start) else {
                 failures.record(|| {
-                    let mut failure = self.frame.failure(&trigger.name, Violation::NoResponse);
+                    let mut failure = self.failure(&trigger, Violation::NoResponse);
                     self.point_evidence(&mut failure, &trigger, span, start);
                     failure
                 });
@@ -2586,7 +2913,7 @@ impl<'a, 'f> Analog<'a, 'f> {
                     continue;
                 };
                 failures.record(|| {
-                    let mut failure = self.frame.failure(&trigger.name, reason);
+                    let mut failure = self.failure(&trigger, reason);
                     failure.at = Some(Time::Real(start));
                     failure.expected = Some(Sample::Real(bound));
                     failure.actual = Some(Sample::Real(measured));
@@ -2607,49 +2934,83 @@ impl<'a, 'f> Analog<'a, 'f> {
 }
 
 /// Keep the trigger and response crossings before filling the remaining
-/// capacity with samples between them.
+/// capacity with samples between them. At one time, the operands of the
+/// trigger come before those of the response.
 fn pair_slice(
     first: &Real<'_>,
     second: &Real<'_>,
     (start, end): Span,
     max_events: usize,
 ) -> (Vec<Event>, bool) {
-    let same_signal = first.name == second.name;
-    let mut events = vec![first.event_at(start)];
-    if !same_signal || start != end {
-        events.push(second.event_at(end));
+    // The same signal, alone or as the same pair, has its samples once.
+    let same = first.operands.len() == second.operands.len()
+        && first
+            .operands
+            .iter()
+            .zip(&second.operands)
+            .all(|(a, b)| a.0 == b.0);
+    let offset = first.operands.len();
+    // Each event carries the rank that orders the events of one time.
+    let mut events: Vec<(f64, usize, Event)> = first
+        .events_at(start)
+        .into_iter()
+        .enumerate()
+        .map(|(rank, event)| (start, rank, event))
+        .collect();
+    if !same || start != end {
+        events.extend(
+            second
+                .events_at(end)
+                .into_iter()
+                .enumerate()
+                .map(|(rank, event)| (end, offset + rank, event)),
+        );
     }
-    let signals: &[_] = if same_signal {
-        &[first]
-    } else {
-        &[first, second]
-    };
     // Both signals belong to the same plot and share its sample coordinates.
     let low = first.time.partition_point(|&at| at < start);
     let high = first.time.partition_point(|&at| at <= end);
-    let mut context = (low..high)
-        .flat_map(|index| signals.iter().map(move |&real| (index, real)))
-        .filter(|&(index, real)| {
-            let at = real.time[index];
-            !(at == start && real.name == first.name || at == end && real.name == second.name)
-        });
+    let first_only = [(first, 0usize)];
+    let both = [(first, 0usize), (second, 1usize)];
+    let subjects: &[(&Real<'_>, usize)] = if same { &first_only } else { &both };
+    // The samples at `start` and `end` give way to the events written above.
+    let context = (low..high).flat_map(|index| {
+        let at = first.time[index];
+        subjects
+            .iter()
+            .copied()
+            .filter(move |&(_, which)| {
+                !(at == start && (which == 0 || same) || at == end && (which == 1 || same))
+            })
+            .flat_map(move |(real, which)| {
+                real.operands
+                    .iter()
+                    .enumerate()
+                    .map(move |(rank, (name, value))| {
+                        (at, which * offset + rank, name, value[index])
+                    })
+            })
+    });
+    let mut context = context.peekable();
     events.extend(
         context
             .by_ref()
             .take(max_events.saturating_sub(events.len()))
-            .map(|(index, real)| Event {
-                at: Time::Real(real.time[index]),
-                signal: real.name.clone(),
-                value: Sample::Real(real.value[index]),
+            .map(|(at, rank, name, value)| {
+                (
+                    at,
+                    rank,
+                    Event {
+                        at: Time::Real(at),
+                        signal: name.clone(),
+                        value: Sample::Real(value),
+                    },
+                )
             }),
     );
-    let truncated = events.len() > max_events || context.next().is_some();
+    let truncated = events.len() > max_events || context.peek().is_some();
     events.truncate(max_events);
-    events.sort_by(|a, b| {
-        a.at.real()
-            .total_cmp(&b.at.real())
-            .then_with(|| (a.signal != first.name).cmp(&(b.signal != first.name)))
-    });
+    events.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let events = events.into_iter().map(|(_, _, event)| event).collect();
     (events, truncated)
 }
 
@@ -2661,10 +3022,10 @@ enum Statistic {
 }
 
 fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
-    let Some((signal, start, end)) = check.analog_subject() else {
+    let Some((subject, start, end)) = check.analog_subject() else {
         return misrouted(frame);
     };
-    let analog = Analog::new(frame, plot, signal, start, end);
+    let analog = Analog::new(frame, plot, subject, start, end);
     let rising = |edge: &Option<Edge>| edge.unwrap_or(Edge::Rising);
     let either = |edge: &Option<Edge>| edge.unwrap_or(Edge::Either);
     match check {
@@ -2702,7 +3063,6 @@ fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
         Check::Delay {
             from_threshold,
             from_edge,
-            to,
             to_threshold,
             to_edge,
             min,
@@ -2713,13 +3073,13 @@ fn analog(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
                 threshold: *from_threshold,
                 edge: rising(from_edge),
             },
-            (
-                to,
-                Search {
-                    threshold: *to_threshold,
-                    edge: rising(to_edge),
-                },
-            ),
+            check
+                .analog_response()
+                .expect("a `delay` check names a response"),
+            Search {
+                threshold: *to_threshold,
+                edge: rising(to_edge),
+            },
             *min,
             *max,
         ),
@@ -3120,14 +3480,15 @@ mod tests {
         let value = [0.0, 5.0, -5.0, 0.0];
         let real = Real {
             time: &time,
-            value: &value,
-            wave: Waveform::new(&time, &value).unwrap(),
-            name: "v(out)".to_owned(),
+            operands: vec![("v(out)".to_owned(), &value[..])],
+            samples: Samples::One(Waveform::new(&time, &value).unwrap()),
+            combine: None,
         };
         let span = (0.0, 4.0);
         let extrema = |(start, end): Span| {
-            real.wave
-                .exact_extrema(TimeBound::Binary(start), TimeBound::Binary(end))
+            real.measured(|wave| {
+                wave.exact_extrema(TimeBound::Binary(start), TimeBound::Binary(end))
+            })
         };
         let full = extrema(span);
         assert_eq!(full.max, (1.0, exact(5.0)));

@@ -6,8 +6,15 @@ use num_rational::BigRational;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use wavequery::activity::DEFAULT_MAX_DISTINCT;
-use wavequery::analog::{Edge, TransitionSpec};
+use wavequery::analog::{Combine, Edge, TransitionSpec};
 use wavequery::sample::Reading;
+
+/// The second signal of a pair, and how it is combined with the first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub other: String,
+    pub combine: Combine,
+}
 
 pub const USAGE: &str = r#"wq: query VCD, FST and SPICE raw waveforms as bounded JSON
 
@@ -17,17 +24,18 @@ usage: wq [options] info <file> [--limit <n>]
        wq [options] transitions <file> --signal <s> [--start <t0>] [--end <t1>] [--max-events <n>]
        wq [options] sample <file> --clock <s> --signals <s1,s2,...> [--edge rising|falling|either]
                     [--reading before|after] [--start <t0>] [--end <t1>] [--max-events <n>]
-       wq [options] crossings <file> --signal <s> --threshold <v> [--edge rising|falling|either]
-                    [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
-       wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
+       wq [options] crossings <file> --signal <s> --threshold <v> [--minus <s> | --mean <s>]
+                    [--edge rising|falling|either] [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
+       wq [options] measure <file> --signal <s> [--minus <s> | --mean <s>] [--start <t0>] [--end <t1>]
                     [--settling-target <v> --settling-tol <tol>] [--overshoot [--initial <v> --final <v>]]
-       wq [options] slew <file> --signal <s> [--start <t0>] [--end <t1>]
+       wq [options] slew <file> --signal <s> [--minus <s> | --mean <s>] [--start <t0>] [--end <t1>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
-       wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
+       wq [options] period <file> --signal <s> [--minus <s> | --mean <s>] [--threshold <v>] [--hysteresis <band>]
                     [--edge rising|falling] [--start <t0>] [--end <t1>]
        wq [options] delay <file> --trigger <s> --response <s> [--trigger-edge rising|falling|either]
                     [--response-edge rising|falling|either] [--trigger-threshold <v>]
-                    [--response-threshold <v>] [--start <t0>] [--end <t1>] [--limit <n>]
+                    [--response-threshold <v>] [--trigger-minus <s> | --trigger-mean <s>]
+                    [--response-minus <s> | --response-mean <s>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] margin <file> --clock <s> --data <s> [--edge rising|falling|either]
                     [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] activity <file> (--signals <s1,s2,...> | --scope <prefix>) [--start <t0>] [--end <t1>]
@@ -58,6 +66,13 @@ next edge of `--response`. Each side takes its own `--trigger-edge` or
 `--trigger-threshold` or `--response-threshold`, read as `crossings` reads
 `--threshold`; a one-bit signal refuses one. `--limit` bounds the lists, not
 the summary.
+
+`crossings`, `measure`, `slew` and `period` measure a pair when `--minus <s>`
+or `--mean <s>` names a second real signal next to `--signal`: the first
+minus the second, or the mean of the two. `delay` takes a pair on either side
+with `--trigger-minus`, `--trigger-mean`, `--response-minus` or
+`--response-mean`. A pair is defined where both signals have samples and
+changes wherever either does; every decision is made on the exact value.
 
 `measure --overshoot` also reports how far the signal rings past the two
 levels of its step: `--initial` and `--final`, or else the values at the
@@ -111,7 +126,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 35] = [
+const FLAGS: [&str; 41] = [
     "format",
     "plot",
     "limit",
@@ -147,6 +162,12 @@ const FLAGS: [&str; 35] = [
     "response-edge",
     "trigger-threshold",
     "response-threshold",
+    "minus",
+    "mean",
+    "trigger-minus",
+    "trigger-mean",
+    "response-minus",
+    "response-mean",
 ];
 
 /// The flags that stand alone and take no value.
@@ -211,6 +232,7 @@ pub enum Verb {
     },
     Crossings {
         signal: String,
+        pair: Option<Pair>,
         threshold: f64,
         edge: Edge,
         hysteresis: f64,
@@ -220,6 +242,7 @@ pub enum Verb {
     },
     Measure {
         signal: String,
+        pair: Option<Pair>,
         start: Option<Bound>,
         end: Option<Bound>,
         settling: Option<(f64, f64)>,
@@ -229,6 +252,7 @@ pub enum Verb {
     },
     Slew {
         signal: String,
+        pair: Option<Pair>,
         start: Option<Bound>,
         end: Option<Bound>,
         /// The library judges the numbers, so any `f64` gets this far.
@@ -236,6 +260,8 @@ pub enum Verb {
     },
     Period {
         signal: String,
+        /// Needs real signals, so refused for a one-bit one.
+        pair: Option<Pair>,
         /// Required for a real signal, refused for a one-bit one.
         threshold: Option<f64>,
         hysteresis: Option<f64>,
@@ -298,6 +324,8 @@ pub struct Delay {
 #[derive(Debug)]
 pub struct Side {
     pub signal: String,
+    /// The second real signal of a pair, and how the two are combined.
+    pub pair: Option<Pair>,
     /// The edges that count: rising unless given.
     pub edge: Edge,
     /// The level a real signal crosses: one it needs and a one-bit signal refuses.
@@ -693,6 +721,7 @@ fn sample(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 
 fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut signal = None;
+    let (mut minus, mut mean) = (None, None);
     let mut threshold = None;
     let mut edge = Edge::Either;
     let mut hysteresis = 0.0;
@@ -702,6 +731,8 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
+            "minus" => minus = Some(name(flag, value)?),
+            "mean" => mean = Some(name(flag, value)?),
             "threshold" => threshold = Some(finite(flag, value)?),
             "edge" => edge = edge_value(flag, value)?,
             "hysteresis" => hysteresis = non_negative(flag, value)?,
@@ -713,6 +744,7 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Crossings {
         signal: required("crossings", "signal", signal)?,
+        pair: pair("crossings", minus, mean)?,
         threshold: required("crossings", "threshold", threshold)?,
         edge,
         hysteresis,
@@ -724,6 +756,7 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 
 fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut signal = None;
+    let (mut minus, mut mean) = (None, None);
     let mut start = None;
     let mut end = None;
     let mut target = None;
@@ -734,6 +767,8 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
+            "minus" => minus = Some(name(flag, value)?),
+            "mean" => mean = Some(name(flag, value)?),
             "start" => start = Some(Bound::parse(flag, value)?),
             "end" => end = Some(Bound::parse(flag, value)?),
             "settling-target" => target = Some(finite(flag, value)?),
@@ -765,6 +800,7 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Measure {
         signal: required("measure", "signal", signal)?,
+        pair: pair("measure", minus, mean)?,
         start,
         end,
         settling,
@@ -774,6 +810,7 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 
 fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut signal = None;
+    let (mut minus, mut mean) = (None, None);
     let mut start = None;
     let mut end = None;
     let mut low = None;
@@ -782,6 +819,8 @@ fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
+            "minus" => minus = Some(name(flag, value)?),
+            "mean" => mean = Some(name(flag, value)?),
             "start" => start = Some(Bound::parse(flag, value)?),
             "end" => end = Some(Bound::parse(flag, value)?),
             "low" => low = Some(number(flag, value)?),
@@ -798,6 +837,7 @@ fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     };
     Ok(Verb::Slew {
         signal: required("slew", "signal", signal)?,
+        pair: pair("slew", minus, mean)?,
         start,
         end,
         spec,
@@ -806,6 +846,7 @@ fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 
 fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut signal = None;
+    let (mut minus, mut mean) = (None, None);
     let mut threshold = None;
     let mut hysteresis = None;
     let mut edge = Edge::Rising;
@@ -814,6 +855,8 @@ fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
+            "minus" => minus = Some(name(flag, value)?),
+            "mean" => mean = Some(name(flag, value)?),
             "threshold" => threshold = Some(finite(flag, value)?),
             "hysteresis" => hysteresis = Some(non_negative(flag, value)?),
             "edge" => {
@@ -833,6 +876,7 @@ fn period(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     }
     Ok(Verb::Period {
         signal: required("period", "signal", signal)?,
+        pair: pair("period", minus, mean)?,
         threshold,
         hysteresis,
         edge,
@@ -848,6 +892,8 @@ fn delay(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut response_edge = Edge::Rising;
     let mut trigger_threshold = None;
     let mut response_threshold = None;
+    let (mut trigger_minus, mut trigger_mean) = (None, None);
+    let (mut response_minus, mut response_mean) = (None, None);
     let mut start = None;
     let mut end = None;
     let mut limit = DEFAULT_LIMIT;
@@ -856,9 +902,13 @@ fn delay(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
             "trigger" => trigger = Some(name(flag, value)?),
             "trigger-edge" => trigger_edge = edge_value(flag, value)?,
             "trigger-threshold" => trigger_threshold = Some(finite(flag, value)?),
+            "trigger-minus" => trigger_minus = Some(name(flag, value)?),
+            "trigger-mean" => trigger_mean = Some(name(flag, value)?),
             "response" => response = Some(name(flag, value)?),
             "response-edge" => response_edge = edge_value(flag, value)?,
             "response-threshold" => response_threshold = Some(finite(flag, value)?),
+            "response-minus" => response_minus = Some(name(flag, value)?),
+            "response-mean" => response_mean = Some(name(flag, value)?),
             "start" => start = Some(Bound::parse(flag, value)?),
             "end" => end = Some(Bound::parse(flag, value)?),
             "limit" => limit = whole(flag, value)?,
@@ -868,11 +918,13 @@ fn delay(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     Ok(Verb::Delay(Delay {
         trigger: Side {
             signal: required("delay", "trigger", trigger)?,
+            pair: pair("delay", trigger_minus, trigger_mean)?,
             edge: trigger_edge,
             threshold: trigger_threshold,
         },
         response: Side {
             signal: required("delay", "response", response)?,
+            pair: pair("delay", response_minus, response_mean)?,
             edge: response_edge,
             threshold: response_threshold,
         },
@@ -1022,6 +1074,28 @@ fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
         )))
     } else {
         Ok(names)
+    }
+}
+
+/// The pair `--minus` or `--mean` names: at most one of the two.
+fn pair(
+    verb: &str,
+    minus: Option<String>,
+    mean: Option<String>,
+) -> Result<Option<Pair>, Diagnostic> {
+    match (minus, mean) {
+        (None, None) => Ok(None),
+        (Some(other), None) => Ok(Some(Pair {
+            other,
+            combine: Combine::Difference,
+        })),
+        (None, Some(other)) => Ok(Some(Pair {
+            other,
+            combine: Combine::Mean,
+        })),
+        (Some(_), Some(_)) => Err(Diagnostic::usage(format!(
+            "`{verb}` takes `--minus` or `--mean`, not both"
+        ))),
     }
 }
 

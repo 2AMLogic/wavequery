@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wavequery::assert::{
-    Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report, Sample,
-    Target, Time, Violation, Window,
+    Combine, Edge, Failure, Fault, Manifest, ManifestError, PlotSelector, Problem, Record, Report,
+    Sample, Target, Time, Violation, Window,
 };
 
 /// One tick is one nanosecond. `clk` rises at 5, 15, 25 and 35 and falls at
@@ -2654,6 +2654,8 @@ fn a_manifest_built_in_code_is_validated_before_use_by_its_caller() {
             plot: None,
             check: wavequery::assert::Check::Bounds {
                 signal: "v(out)".into(),
+                with: None,
+                combine: None,
                 min: Some(1.0),
                 max: Some(0.0),
                 start: None,
@@ -3210,4 +3212,284 @@ fn a_point_window_between_samples_is_decided_exactly() {
             "{name}"
         );
     }
+}
+
+// ---- Pairs: a check on the difference or the mean of two variables ----
+
+/// A plot holding `v(outp)` and `v(outn)`, with their difference and mean as
+/// stored variables: `2, 3, -3, 0, 0, 2, 2` and `2, 3.5, 5.5, 1, 0.5, 1.5, 1.5`
+/// from 0 to 6.
+fn pair_raw(dir: &TempDir) -> String {
+    let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let outp = [3.0, 5.0, 4.0, 1.0, 0.5, 2.5, 2.5];
+    let outn = [1.0, 2.0, 7.0, 1.0, 0.5, 0.5, 0.5];
+    let mut text = String::from(
+        "Title: synthetic pair\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 5\nNo. Points: 7\nVariables:\n0 time time\n1 v(outp) voltage\n2 v(outn) voltage\n3 v(diff) voltage\n4 v(mean) voltage\nValues:\n",
+    );
+    for index in 0..time.len() {
+        text.push_str(&format!(
+            "{index}\t{}\n\t{}\n\t{}\n\t{}\n\t{}\n",
+            time[index],
+            outp[index],
+            outn[index],
+            outp[index] - outn[index],
+            (outp[index] + outn[index]) / 2.0
+        ));
+    }
+    dir.write("pair.raw", text)
+}
+
+/// `(expected, actual, at)` of every failure, in record order.
+fn measures(report: &Report) -> Vec<(f64, f64, Option<f64>)> {
+    failures(report)
+        .into_iter()
+        .map(|failure| {
+            let at = match failure.at {
+                Some(Time::Real(at)) => Some(at),
+                None => None,
+                other => panic!("not a rawfile coordinate: {other:?}"),
+            };
+            // A crossing count is a number too.
+            let number = |sample: &Option<Sample>| match sample {
+                Some(Sample::Real(value)) => *value,
+                Some(Sample::Count(count)) => *count as f64,
+                other => panic!("not a number: {other:?}"),
+            };
+            (number(&failure.expected), number(&failure.actual), at)
+        })
+        .collect()
+}
+
+#[test]
+fn every_analog_check_measures_a_pair_and_names_both_signals_on_failure() {
+    let dir = TempDir::new();
+    let raw = pair_raw(&dir);
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "diff_inside", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "min": -3.0, "max": 3.0 },
+            { "id": "diff_too_high", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "max": 2.5 },
+            { "id": "mean_inside", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "combine": "mean", "min": 0.5, "max": 5.5 },
+            { "id": "mean_too_low", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "combine": "mean", "min": 0.75 },
+            { "id": "ring_held", "kind": "overshoot", "signal": "v(outp)", "with": "v(outn)", "target": 1.5, "tolerance": 0.25, "max": 0.25, "start": 4.5 },
+            { "id": "ring_over", "kind": "overshoot", "signal": "v(outp)", "with": "v(outn)", "target": 1.5, "tolerance": 0.25, "max": 0.2, "start": 4.5 },
+            { "id": "settles", "kind": "settling", "signal": "v(outp)", "with": "v(outn)", "target": 2.0, "tolerance": 0.25, "max_settle_time": 2.0, "start": 3.0 },
+            { "id": "late", "kind": "settling", "signal": "v(outp)", "with": "v(outn)", "target": 2.0, "tolerance": 0.25, "max_settle_time": 1.5, "start": 3.0 },
+            { "id": "two_edges", "kind": "crossings", "signal": "v(outp)", "with": "v(outn)", "threshold": 1.0, "min_count": 2, "max_count": 2 },
+            { "id": "one_edge", "kind": "crossings", "signal": "v(outp)", "with": "v(outn)", "threshold": 1.0, "max_count": 1 },
+            { "id": "mean_ok", "kind": "mean", "signal": "v(outp)", "with": "v(outn)", "min": 0.6, "max": 0.7 },
+            { "id": "mean_low", "kind": "mean", "signal": "v(outp)", "with": "v(outn)", "min": 0.7 },
+            { "id": "rms_ok", "kind": "rms", "signal": "v(outp)", "with": "v(outn)", "min": 1.7, "max": 1.73 },
+            { "id": "rms_high", "kind": "rms", "signal": "v(outp)", "with": "v(outn)", "max": 1.7 },
+            { "id": "delay_ok", "kind": "delay", "from": "v(outp)", "from_with": "v(outn)", "from_threshold": 1.0, "to": "v(outp)", "to_with": "v(outn)", "to_combine": "mean", "to_threshold": 1.25, "max": 0.3 },
+            { "id": "delay_long", "kind": "delay", "from": "v(outp)", "from_with": "v(outn)", "from_threshold": 1.0, "to": "v(outp)", "to_with": "v(outn)", "to_combine": "mean", "to_threshold": 1.25, "max": 0.2 },
+            { "id": "same_as_stored", "kind": "bounds", "signal": "v(diff)", "min": -3.0, "max": 3.0 }
+        ]
+    }));
+    assert_eq!(
+        (
+            report.pass,
+            report.passed,
+            report.failed,
+            report.errored,
+            report.total_records
+        ),
+        (false, 9, 8, 0, 8)
+    );
+    let found = failures(&report);
+    let ids: Vec<&str> = found.iter().map(|f| f.assertion.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "diff_too_high",
+            "mean_too_low",
+            "ring_over",
+            "late",
+            "one_edge",
+            "mean_low",
+            "rms_high",
+            "delay_long"
+        ]
+    );
+    for failure in &found {
+        assert_eq!(failure.signal.as_deref(), Some("v(outp)"));
+        assert_eq!(failure.with.as_deref(), Some("v(outn)"));
+        assert_eq!(
+            failure.combine,
+            Some(if failure.assertion == "mean_too_low" {
+                Combine::Mean
+            } else {
+                Combine::Difference
+            }),
+            "{}",
+            failure.assertion
+        );
+        assert!(
+            failure
+                .samples
+                .iter()
+                .all(|event| { event.signal == "v(outp)" || event.signal == "v(outn)" }),
+            "{}",
+            failure.assertion
+        );
+    }
+    let reasons: Vec<Violation> = found.iter().map(|f| f.reason).collect();
+    assert_eq!(
+        reasons,
+        [
+            Violation::AboveMax,
+            Violation::BelowMin,
+            Violation::AboveMax,
+            Violation::LateSettle,
+            Violation::TooManyCrossings,
+            Violation::BelowMin,
+            Violation::AboveMax,
+            Violation::AboveMax
+        ]
+    );
+    // The window statistics are rounded to the last bit; the rest is exact.
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+    for ((found, actual, at), (expected, measure, at_expected)) in
+        measures(&report).into_iter().zip([
+            (2.5, 3.0, Some(1.0)),
+            (0.75, 0.5, Some(4.0)),
+            (0.2, 0.25, Some(5.0)),
+            (1.5, 1.875, Some(4.875)),
+            (1.0, 2.0, Some(4.5)),
+            (0.7, 2.0 / 3.0, None),
+            (1.7, (53.0_f64 / 18.0).sqrt(), None),
+            (0.2, 0.25, Some(4.5)),
+        ])
+    {
+        assert!(near(found, expected) && near(actual, measure) && at == at_expected);
+    }
+    // The sample around a counterexample lists both operands at each time,
+    // and the interpolated event at `at`.
+    let edge = &found[4];
+    assert_eq!(
+        slice(edge),
+        vec![
+            (Time::Real(4.0), "v(outp)", Sample::Real(0.5)),
+            (Time::Real(4.0), "v(outn)", Sample::Real(0.5)),
+            (Time::Real(4.5), "v(outp)", Sample::Real(1.5)),
+            (Time::Real(4.5), "v(outn)", Sample::Real(0.5)),
+            (Time::Real(5.0), "v(outp)", Sample::Real(2.5)),
+            (Time::Real(5.0), "v(outn)", Sample::Real(0.5))
+        ]
+    );
+    assert_eq!(
+        edge.window,
+        Some(Window {
+            start: Time::Real(4.0),
+            end: Time::Real(5.0)
+        })
+    );
+    assert!(!edge.truncated);
+    // A record spells the pair the way the manifest did.
+    let text = serde_json::to_string(edge).unwrap();
+    assert!(
+        text.contains(r#""signal":"v(outp)","with":"v(outn)","combine":"difference","reason":"too_many_crossings""#),
+        "{text}"
+    );
+    let without = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "stored", "kind": "bounds", "signal": "v(diff)", "max": 2.5 }
+        ]
+    }));
+    let text = serde_json::to_string(&failures(&without)[0]).unwrap();
+    assert!(
+        !text.contains("with") && !text.contains("combine"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_pair_reports_what_it_cannot_measure() {
+    let dir = TempDir::new();
+    let raw = pair_raw(&dir);
+    let ac = format!("{}/tests/fixtures/ac_ascii.raw", env!("CARGO_MANIFEST_DIR"));
+    let report = run(&json!({
+        "targets": files(&[&raw, &ac]),
+        "assertions": [
+            { "id": "missing", "kind": "bounds", "signal": "v(outp)", "with": "v(nothing)", "max": 1.0 },
+            { "id": "complex", "kind": "bounds", "signal": "v(out)", "with": "v(in)", "max": 1.0 },
+            { "id": "outside", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "max": 1.0, "end": 7.0 },
+            { "id": "fine", "kind": "bounds", "signal": "v(outp)", "with": "v(outn)", "max": 3.0 }
+        ]
+    }));
+    // Records come in trace path order: the fixture before the temporary
+    // directory. Every check on the complex plot is refused, pair or not; on
+    // the real plot `v(out)` is simply unknown.
+    assert_eq!(
+        (
+            report.pass,
+            report.passed,
+            report.failed,
+            report.errored,
+            report.total_records
+        ),
+        (false, 1, 0, 7, 7)
+    );
+    let faults = faults(&report);
+    let reasons: Vec<Problem> = faults.iter().map(|f| f.reason).collect();
+    assert_eq!(
+        reasons,
+        [
+            Problem::ComplexSignal,
+            Problem::ComplexSignal,
+            Problem::ComplexSignal,
+            Problem::ComplexSignal,
+            Problem::UnknownSignal,
+            Problem::UnknownSignal,
+            Problem::InvalidWindow
+        ]
+    );
+    assert_eq!(faults[4].signal.as_deref(), Some("v(nothing)"));
+    assert!(faults[4].message.contains("no variable named `v(nothing)`"));
+    assert_eq!(faults[5].signal.as_deref(), Some("v(out)"));
+    assert_eq!(faults[6].signal.as_deref(), Some("v(outp)"));
+    assert!(faults[6].message.contains("[0, 7]"));
+}
+
+#[test]
+fn a_combine_needs_a_with_and_its_value_is_known() {
+    let dir = TempDir::new();
+    let raw = pair_raw(&dir);
+    for (assertion, message) in [
+        (
+            json!({ "id": "a", "kind": "bounds", "signal": "v(outp)", "combine": "mean", "max": 1.0 }),
+            "assertion `a`: `combine` says how `with` is combined with the signal, so it needs `with`",
+        ),
+        (
+            json!({ "id": "b", "kind": "delay", "from": "v(outp)", "from_threshold": 1.0, "to": "v(outn)", "to_threshold": 1.0, "to_combine": "mean", "min": 0.0 }),
+            "assertion `b`: `to_combine` says how `to_with` is combined with the signal, so it needs `to_with`",
+        ),
+        (
+            json!({ "id": "c", "kind": "rms", "signal": "v(outp)", "with": "", "max": 1.0 }),
+            "assertion `c`: `with` names a variable",
+        ),
+        (
+            json!({ "id": "d", "kind": "rms", "signal": "v(outp)", "with": "v(outn)", "combine": "average", "max": 1.0 }),
+            "unknown variant `average`, expected `difference` or `mean`",
+        ),
+    ] {
+        let error = Manifest::from_json(
+            &json!({
+                "targets": files(&[&raw]),
+                "assertions": [assertion]
+            })
+            .to_string(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let parsed = manifest(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "a", "kind": "mean", "signal": "v(outp)", "with": "v(outn)", "combine": "mean", "min": 2.0 },
+            { "id": "b", "kind": "mean", "signal": "v(outp)", "with": "v(outn)", "min": 0.6 }
+        ]
+    }));
+    assert_eq!(parsed.run().passed, 2);
 }

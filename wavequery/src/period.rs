@@ -15,7 +15,7 @@
 //! crossings with a hysteresis band can produce) counts as a period but has
 //! no high or low time.
 
-use crate::analog::{Edge, EventTime};
+use crate::analog::{Edge, EventTime, Sample};
 use std::fmt;
 
 /// A time coordinate of an edge.
@@ -38,7 +38,7 @@ impl Instant for u64 {
 }
 
 /// Durations are differences of the rounded event times.
-impl Instant for EventTime {
+impl<S: Sample> Instant for EventTime<S> {
     fn since(self, earlier: Self) -> f64 {
         self.time() - earlier.time()
     }

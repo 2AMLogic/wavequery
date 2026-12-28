@@ -80,8 +80,8 @@ fn compare_real(
     on_mismatch: impl FnMut(Interval<f64>, Complex, Complex),
 ) -> Result<WaveformDiff, DiffError> {
     compare_grids(
-        a.sample_times().iter().copied(),
-        b.sample_times().iter().copied(),
+        a.time().iter().copied(),
+        b.time().iter().copied(),
         opts,
         |t| {
             // compare_grids only visits the closed intersection of both axes.

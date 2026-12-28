@@ -104,11 +104,11 @@ Options may come before or after the verb, written `--flag value` or
 | `slice --signals a,b --start t0 --end t1 [--max-events n]` | what happened in a window? | yes | yes |
 | `transitions --signal s [--start t0] [--end t1] [--max-events n]` | how did one signal change? | yes | no (`unsupported`) |
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
-| `crossings --signal s --threshold v [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
-| `measure --signal s [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
-| `slew --signal s [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
-| `period --signal s [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
-| `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
+| `crossings --signal s --threshold v [--minus s \| --mean s] [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
+| `measure --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
+| `slew --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
+| `period --signal s [--minus s \| --mean s] [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
+| `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--trigger-minus s \| --trigger-mean s] [--response-minus s \| --response-mean s] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
 | `activity (--signals a,b \| --scope p) [--start t0] [--end t1] [--limit n] [--max-distinct n]` | how much did each signal switch? | yes | no (`unsupported`) |
 | `diff <reference> <candidate> [options]` | do two traces match? | two VCD files | two rawfiles |
@@ -453,6 +453,51 @@ floating-point time, is `coordinate_precision`. `--limit` (1000) cuts
 `delays` and `unmatched_triggers` each; `unmatched` and `delay` cover the
 whole trace, and `truncated` is `true` when either list was cut.
 
+### Pairs: the difference or the mean of two signals
+
+`crossings`, `measure`, `slew` and `period` measure a pair when `--minus <s>`
+or `--mean <s>` names a second real signal next to `--signal`: the first
+signal minus the second, or the mean of the two, `(a + b) / 2`. `delay` takes
+a pair on either side with `--trigger-minus`, `--trigger-mean`,
+`--response-minus` or `--response-mean`. The pair is one signal: every level,
+window and answer is in its units, and the document names both signals with
+`with` and says which combination was taken in `combine`. Neither key is
+present for one signal.
+
+    wq measure tran.raw --signal 'v(out)' --minus 'v(in)' --start 2e-6 --end 3e-6
+    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","start":2e-6,"end":3e-6,"min":-0.9985011678130131,"max":-0.9975031657281586,"peak_to_peak":0.0009980020848545657,"mean":-0.9980020837767337,"rms":0.9980021253601525}
+
+    wq crossings tran.raw --signal 'v(out)' --minus 'v(in)' --threshold -0.999 --edge rising
+    {"format":"raw",...,"signal":"v(out)","with":"v(in)","combine":"difference","threshold":-0.999,"edge":"rising","hysteresis":0.0,"start":0.0,"end":5.999999999999999e-6,"limit":1000,"crossings":[1.5005443635555816e-6],"truncated":false}
+
+The input steps to 1 V at 1 µs, so the difference crosses -0.999 where
+`v(out)` reaches 1 mV: the time `crossings --signal 'v(out)' --threshold 0.001`
+reports for this trace, to the last bit.
+
+- **Exactness.** The difference of two stored samples is generally not an
+  `f64`, so the pair is not built as a rounded slice. Each value of the pair
+  is the exact difference or mean, and every decision is made on it: whether
+  a sample is above a threshold or inside a band, where a crossing lies on
+  its segment, which sample is the extreme, and whether a window holds a
+  step. A result is rounded once, when it is reported, so a difference
+  smaller than one `f64` step still crosses a threshold it passes through,
+  at the right time. The time-weighted `mean` and `rms` integrate the
+  rounded samples, as they do for one signal. The library form is
+  [`Waveform::pair`](src/analog.rs), whose samples are kept exact.
+- **Range and change times.** A signal has no value outside its samples, so
+  the pair is defined on the overlap of the two sampled ranges and changes
+  wherever either signal does, the other interpolated on its own segment. A
+  rawfile pair shares the plot's scale, so it has the scale as its time axis
+  and each value combines the two stored samples. A VCD pair has a sample at
+  every tick either variable changes, in whole ticks. The default window is
+  the overlap; a window outside it is `invalid_window`, and two signals whose
+  ranges do not overlap are `invalid_window` too, not an empty answer.
+- **What is refused.** Both names must be real signals of the one selected
+  plot: a one-bit signal, including in `period` and on either side of
+  `delay`, is `not_a_real_signal`; a complex plot is `complex_signal`; a
+  name no other plot or signal has is `unknown_signal`. `--minus` and `--mean`
+  go alone: giving both is `invalid_arguments`.
+
 ### Setup and hold margin
 
 `margin` measures, at each edge of a one-bit clock, how long a data signal had
@@ -673,7 +718,13 @@ manifest, the checks and the report are those of the library's
 - **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
   signals as `wq signals` spells them. **Analog checks** (`bounds`,
   `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
-  real rawfile plot. **`diff`** compares with a reference file, whose
+  real rawfile plot, and a pair when `with` names a second variable of the
+  plot: `signal` minus `with`, or their mean with `"combine": "mean"`, as
+  exact as the `--minus` and `--mean` of the verbs. A `delay` check pairs
+  each side with `from_with` and `to_with`, each with its own `from_combine`
+  or `to_combine`; a `combine` without its `with` is invalid. A failure
+  record repeats `with` and `combine`, and its samples list both variables.
+  **`diff`** compares with a reference file, whose
   `reference` path resolves like a target path. An unknown key, an unknown
   check kind or a value that makes no sense makes the manifest invalid.
 - **The report** counts the checks, then lists one record per failed check
