@@ -995,7 +995,13 @@ fn every_scope_and_variable_kind_is_read_under_its_own_name() {
 
 #[test]
 fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
-    for name in ["sv/verilator_sv.fst", "sv/icarus_sv.fst", "vhdl/nine.fst"] {
+    for name in [
+        "sv/verilator_sv.fst",
+        "sv/icarus_sv.fst",
+        "vhdl/nine.fst",
+        "vhdl/ext.fst",
+        "port/port.fst",
+    ] {
         let bytes = read(name);
         assert!(parse_fst(&bytes).is_ok(), "{name}");
         for cut in 0..bytes.len() {
@@ -1036,4 +1042,44 @@ fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
         }
         println!("{name}: {tried} corrupted files parsed");
     }
+}
+
+#[test]
+fn a_port_vcd2fst_wrote_is_listed_and_its_changes_skipped() {
+    let file = fixture("port/port.fst");
+    let trace = parse_fst(&read("port/port.fst")).unwrap();
+    for (name, width) in [("top.clk", 1), ("top.bus[1:0]", 2)] {
+        let port = declaration(&trace, name);
+        assert_eq!(port.kind, VarKind::Port, "{name}");
+        assert_eq!(port.width, width, "{name}");
+        assert_eq!(port.skipped.map(|r| r.name()), Some("port_strength"));
+    }
+    let page = signals(&file);
+    assert_eq!(declared(&page, "top.bus[1:0]")["skipped"], "port_strength");
+    assert!(declared(&page, "top.w").get("skipped").is_none());
+    assert_eq!(
+        transitions(&file, "top.w")["events"],
+        json!([{"at": 0, "value": "0"}, {"at": 1, "value": "1"}, {"at": 2, "value": "0"}])
+    );
+}
+
+#[test]
+fn extended_vhdl_identifiers_name_and_label_their_enum_tables() {
+    let page = signals(&fixture("vhdl/ext.fst"));
+    let spaced = table_of(&page, "ext.a");
+    assert_eq!(spaced["name"], r"\state name\");
+    assert_eq!(
+        spaced["labels"][1],
+        json!({"value": "00000001", "label": r"\no ack\"})
+    );
+    let plain = table_of(&page, "ext.b");
+    assert_eq!(plain["name"], "state_t");
+    let labels: Vec<_> = plain["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["label"].as_str().unwrap())
+        .collect();
+    // The labels as ext.vhd spells them.
+    assert_eq!(labels, ["idle", r"\no ack\", r"\a\\b\", r#"\q"uote\"#]);
 }

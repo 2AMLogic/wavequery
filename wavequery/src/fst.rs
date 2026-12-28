@@ -21,7 +21,10 @@
 //! have no four-state spelling, so `u`, `w` and `-` read as `x`, `l` as `0`
 //! and `h` as `1` (the `to_X01Z` rule of IEEE 1164), and a declaration whose
 //! values were mapped says so. A variable-length string has no width: it is
-//! listed with the width 0 and its changes are not read. Metadata the model
+//! listed with the width 0 and its changes are not read. A port whose geometry
+//! is its encoded length (a state and two strengths per bit, as `vcd2fst`
+//! writes it) is listed with its bit width and its changes are not read.
+//! Metadata the model
 //! has no field for (source locations, comments, array and pack attributes)
 //! is skipped. A kind or block this reader does not know, and a value with
 //! no four-state form, are [`ErrorKind::Unsupported`].
@@ -193,6 +196,10 @@ enum Geometry {
     /// A variable-length string: no width, no frame value, and a length
     /// before the bytes of each change.
     String,
+    /// A port's payload, this many bytes: a state and two strengths per bit,
+    /// which [`Value`] cannot hold. Set by the hierarchy, where the geometry
+    /// block spells the encoded length.
+    Port(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -269,14 +276,15 @@ fn read_chain(data: &[u8]) -> Result<Trace> {
         }
     }
     let header = header.ok_or_else(|| at(0, ErrorKind::Corrupt("no header block".into())))?;
-    let geometry = geometry.ok_or_else(|| at(0, ErrorKind::Corrupt("no geometry block".into())))?;
+    let mut geometry =
+        geometry.ok_or_else(|| at(0, ErrorKind::Corrupt("no geometry block".into())))?;
     let hierarchy =
         hierarchy.ok_or_else(|| at(0, ErrorKind::Corrupt("no hierarchy block".into())))?;
     let mut trace = Trace::default();
     trace.date = (!header.date.is_empty()).then_some(header.date);
     trace.version = (!header.version.is_empty()).then_some(header.version);
     trace.timescale = timescale(header.exponent);
-    read_hierarchy(&hierarchy, &geometry, &mut trace)?;
+    read_hierarchy(&hierarchy, &mut geometry, &mut trace)?;
     let mut mapped = vec![false; geometry.len()];
     let last = read_sections(
         &sections,
@@ -468,7 +476,7 @@ fn read_hierarchy_block(block: u8, body: &[u8], at: usize) -> Result<Vec<u8>> {
 
 /// The declarations, scopes and signals of the hierarchy block, which names
 /// one signal per geometry entry.
-fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Result<()> {
+fn read_hierarchy(plain: &[u8], geometry: &mut [Geometry], trace: &mut Trace) -> Result<()> {
     let mut cursor = Cursor::new(plain, 0);
     let mut scope = None;
     let mut scopes: HashMap<(Option<usize>, &str), usize> = HashMap::new();
@@ -550,17 +558,28 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     }
                     alias as usize
                 };
-                let Some(declared) = geometry.get(handle - 1) else {
+                let signals = geometry.len();
+                let Some(declared) = geometry.get_mut(handle - 1) else {
                     return Err(cursor.error(ErrorKind::Corrupt(format!(
-                        "the hierarchy declares more than the {} signals of the geometry",
-                        geometry.len()
+                        "the hierarchy declares more than the {signals} signals of the geometry"
                     ))));
                 };
-                let width = match (declared, kind.is_real()) {
+                // `vcd2fst` gives a port's geometry the encoded length, not
+                // the bit width: each value is that many bytes.
+                if kind == VarKind::Port
+                    && alias == 0
+                    && matches!(declared, Geometry::Bits(bytes) if *bytes == length)
+                {
+                    *declared = Geometry::Port(length);
+                }
+                let width = match (&*declared, kind.is_real()) {
                     (Geometry::Real, true) => 64,
                     // A string's length is spelled as 0, or as the geometry spells it.
                     (Geometry::String, false) if length == 0 || length == u32::MAX => 0,
                     (Geometry::Bits(width), false) if *width == expected => *width as usize,
+                    (Geometry::Port(bytes), false) if kind == VarKind::Port && *bytes == length => {
+                        expected as usize
+                    }
                     _ => {
                         return Err(cursor.error(ErrorKind::Corrupt(format!(
                         "`{name}` is declared one way in the hierarchy and another in the geometry"
@@ -582,8 +601,11 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     signal,
                     enum_table: pending_table.take(),
                     nine_value: false,
-                    skipped: matches!(declared, Geometry::String)
-                        .then_some(SkipReason::VariableLengthString),
+                    skipped: match declared {
+                        Geometry::String => Some(SkipReason::VariableLengthString),
+                        Geometry::Port(_) => Some(SkipReason::PortStrength),
+                        Geometry::Bits(_) | Geometry::Real => None,
+                    },
                 });
             }
             other => {
@@ -727,15 +749,16 @@ fn read_attribute(cursor: &mut Cursor<'_>) -> Result<Attribute> {
 }
 
 /// An enumeration table attribute: its name, the count of labels, that many
-/// labels, then as many values, all separated by spaces.
+/// labels, then as many values, all separated by spaces. A label is escaped
+/// so that it holds no space; the name is not.
 fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
     let corrupt = |what: &str| {
         cursor.error(ErrorKind::Corrupt(format!(
             "an enumeration table attribute {what}"
         )))
     };
-    let mut parts = text.split(' ');
-    let name = parts.next().unwrap_or_default();
+    let (name, rest) = enum_name(text);
+    let mut parts = rest.into_iter().flat_map(|rest| rest.split(' '));
     let count: usize = parts
         .next()
         .ok_or_else(|| corrupt("names no label count"))?
@@ -754,7 +777,7 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
         .zip(values.by_ref())
         .map(|(label, value)| EnumLabel {
             value: value.to_owned(),
-            label: label.to_owned(),
+            label: unescape(label),
         })
         .collect();
     if labels.len() != count || values.next().is_some() {
@@ -766,6 +789,64 @@ fn enum_table(text: &str, cursor: &Cursor<'_>) -> Result<EnumTable> {
         name: name.to_owned(),
         labels,
     })
+}
+
+/// The name an enumeration table attribute starts with, and what follows it.
+/// A VHDL extended identifier (`\state name\`) may hold spaces, so it ends at
+/// its closing backslash; a backslash inside it is doubled.
+fn enum_name(text: &str) -> (&str, Option<&str>) {
+    let bytes = text.as_bytes();
+    let mut at = 1;
+    while bytes.first() == Some(&b'\\') && at < bytes.len() {
+        match (bytes[at], bytes.get(at + 1)) {
+            (b'\\', Some(b'\\')) => at += 2,
+            (b'\\', Some(b' ')) => return (&text[..=at], Some(&text[at + 2..])),
+            _ => at += 1,
+        }
+    }
+    text.split_once(' ')
+        .map_or((text, None), |(name, rest)| (name, Some(rest)))
+}
+
+/// An enumeration label from its escaped spelling: C escapes, with a space
+/// written `\040`. A sequence that is none of these is kept as it stands.
+/// Escaped bytes that are not UTF-8 are read as Latin-1, VHDL's character set.
+fn unescape(label: &str) -> String {
+    let mut bytes = Vec::with_capacity(label.len());
+    let mut rest = label.as_bytes();
+    while let Some((&first, mut tail)) = rest.split_first() {
+        let mut byte = first;
+        if first == b'\\' {
+            let octal = tail.get(..3).and_then(|digits| {
+                let digits = std::str::from_utf8(digits).ok()?;
+                u8::from_str_radix(digits, 8).ok()
+            });
+            if let Some(value) = octal {
+                byte = value;
+                tail = &tail[3..];
+            } else if let Some((&code, after)) = tail.split_first() {
+                let value = match code {
+                    b'a' => Some(0x07),
+                    b'b' => Some(0x08),
+                    b'f' => Some(0x0c),
+                    b'n' => Some(b'\n'),
+                    b'r' => Some(b'\r'),
+                    b't' => Some(b'\t'),
+                    b'v' => Some(0x0b),
+                    b'\\' | b'\'' | b'"' | b'?' => Some(code),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    byte = value;
+                    tail = after;
+                }
+            }
+        }
+        bytes.push(byte);
+        rest = tail;
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect())
 }
 
 /// A hierarchy name into the reference and bit range a `$var` spells them
@@ -865,9 +946,9 @@ fn read_sections(
             let Location::Offset(offset, length) = location else {
                 continue;
             };
-            // A variable-length string's record holds bytes, not a value the
-            // model keeps, so it is left where it lies.
-            if matches!(geometry[index], Geometry::String) {
+            // A variable-length string's or an encoded port's record holds
+            // bytes, not a value the model keeps, so it is left where it lies.
+            if matches!(geometry[index], Geometry::String | Geometry::Port(_)) {
                 continue;
             }
             let Some(record) = offset
@@ -953,7 +1034,7 @@ fn read_section<'a>(
         .iter()
         .map(|signal| match signal {
             Geometry::Real => 8,
-            Geometry::Bits(width) => u64::from(*width),
+            Geometry::Bits(width) | Geometry::Port(width) => u64::from(*width),
             Geometry::String => 0,
         })
         .sum::<u64>();
@@ -1026,7 +1107,8 @@ fn read_section<'a>(
 }
 
 /// Records every signal's frame value at `time`. A variable-length string
-/// has none: the frame holds no bytes for it.
+/// has none: the frame holds no bytes for it. An encoded port's bytes are
+/// stepped over.
 fn decode_frame(
     frame: &[u8],
     geometry: &[Geometry],
@@ -1040,6 +1122,10 @@ fn decode_frame(
     for (index, signal) in geometry.iter().enumerate() {
         let value = match signal {
             Geometry::String => continue,
+            Geometry::Port(bytes) => {
+                cursor.take(*bytes as usize, "a frame value")?;
+                continue;
+            }
             Geometry::Real => {
                 let bytes: [u8; 8] = cursor
                     .take(8, "a frame value")?
@@ -1272,9 +1358,9 @@ fn decode_record(
         plain.as_slice()
     };
     let width = match geometry {
-        // Defensive: `read_sections` passes over a variable-length string's
-        // record before it gets here.
-        Geometry::String => return Ok(0),
+        // Defensive: `read_sections` passes over these records before they
+        // get here.
+        Geometry::String | Geometry::Port(_) => return Ok(0),
         Geometry::Real => 0,
         Geometry::Bits(width) => *width,
     };

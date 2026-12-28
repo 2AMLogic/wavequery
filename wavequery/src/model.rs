@@ -310,12 +310,15 @@ pub struct Declaration {
 pub enum SkipReason {
     /// An FST variable-length string, which [`Value`] cannot hold.
     VariableLengthString,
+    /// An FST port's states and strengths, which [`Value`] cannot hold.
+    PortStrength,
 }
 
 impl SkipReason {
     pub fn name(self) -> &'static str {
         match self {
             Self::VariableLengthString => "variable_length_string",
+            Self::PortStrength => "port_strength",
         }
     }
 }

@@ -33,7 +33,10 @@ accident. `wq --help` prints the synopsis.
   is `1`, and the document says so with `"nine_value":true`. A
   variable-length string is listed with the width 0 and the reason
   `"skipped":"variable_length_string"`; its changes are not read, and the
-  rest of the file loads. Not read, each an `invalid_fst` diagnostic that
+  rest of the file loads. A port that `vcd2fst` wrote from an EVCD carries a
+  state and two strengths per bit, which have no four-state value: it is
+  listed at its width with `"skipped":"port_strength"`, and its changes are
+  not read. Not read, each an `invalid_fst` diagnostic that
   names the construct: FastLZ, bzip2 and zstd blocks, a scope, variable or
   attribute type the reader does not know, and a declared length or count
   larger than its bytes can carry (no block may expand past 1 GiB).
@@ -167,7 +170,8 @@ that was cut carries `"truncated":true`, and so does the document.
 `nine_value` marks a signal
 whose nine-value digits were read as four. `skipped` says why a signal
 holds no values: `variable_length_string` for a string, which is listed at
-the width 0 so the rest of the file loads.
+the width 0 so the rest of the file loads, and `port_strength` for a port
+whose values are states and strengths.
 
     wq signals counter.vcd --scope top.sink
     {"format":"vcd",...,"limit":1000,"signals":[{"index":6,"name":"top.sink.clk_in","kind":"wire","width":1,"range":null},{"index":7,"name":"top.sink.data[0:7]","kind":"wire","width":8,"range":{"left":0,"right":7}},{"index":8,"name":"top.sink.sensed","kind":"real","width":64,"range":null}],"truncated":false}
