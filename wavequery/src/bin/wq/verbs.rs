@@ -1185,13 +1185,9 @@ fn paired(
     second: &Wave<'_>,
 ) -> Result<analog::Pair, Diagnostic> {
     let combine = subject.combine.expect("a pair combines");
-    let (time, value) = first.parts();
-    let first = Waveform::new(time, value)
-        .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
-    let (time, value) = second.parts();
+    let first = first.validated(&subject.signal, &source.file)?;
     let second_name = subject.with.as_deref().expect("a pair names two");
-    let second = Waveform::new(time, value)
-        .map_err(|error| analog_failure(second_name, &source.file, error))?;
+    let second = second.validated(second_name, &source.file)?;
     first.pair(&second, combine).map_err(|error| match error {
         error @ analog::Error::NoOverlap { .. } => Code::InvalidWindow.with(format!(
             "`{}` and `{second_name}` of `{}`: {error}",
@@ -1240,9 +1236,7 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
     let (subject, waves) = resolve(source, "crossings", crossing.signal, crossing.pair)?;
     match waves {
         Waves::One(wave) => {
-            let (time, value) = wave.parts();
-            let waveform = Waveform::new(time, value)
-                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            let waveform = wave.validated(&subject.signal, &source.file)?;
             crossings_on(source, &waveform, &subject, crossing)
         }
         Waves::Pair { first, second } => {
@@ -1360,9 +1354,7 @@ fn measure<'a>(
     let (subject, waves) = resolve(source, "measure", name, pair)?;
     match waves {
         Waves::One(wave) => {
-            let (time, value) = wave.parts();
-            let waveform = Waveform::new(time, value)
-                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            let waveform = wave.validated(&subject.signal, &source.file)?;
             measure_on(source, &waveform, &subject, start, end, settling, overshoot)
         }
         Waves::Pair { first, second } => {
@@ -1481,9 +1473,7 @@ fn slew<'a>(
     let (subject, waves) = resolve(source, "slew", name, pair)?;
     match waves {
         Waves::One(wave) => {
-            let (time, value) = wave.parts();
-            let waveform = Waveform::new(time, value)
-                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            let waveform = wave.validated(&subject.signal, &source.file)?;
             slew_on(source, &waveform, &subject, start, end, spec)
         }
         Waves::Pair { first, second } => {
@@ -2012,9 +2002,7 @@ fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, D
     let hysteresis = query.hysteresis.unwrap_or(0.0);
     match waves {
         Waves::One(wave) => {
-            let (time, value) = wave.parts();
-            let waveform = Waveform::new(time, value)
-                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            let waveform = wave.validated(&subject.signal, &source.file)?;
             analog_period_on(source, &waveform, subject, query, threshold, hysteresis)
         }
         Waves::Pair { first, second } => {
@@ -2634,9 +2622,7 @@ fn floating_delays(
             threshold,
         } => match waves {
             Waves::One(wave) => {
-                let (time, value) = wave.parts();
-                let waveform = Waveform::new(time, value)
-                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let waveform = wave.validated(&subject.signal, &source.file)?;
                 let (start, end, triggers) =
                     trigger_moments(source, subject, &waveform, query, *threshold)?;
                 (start, end, triggers)
@@ -2685,9 +2671,7 @@ fn floating_delays(
             threshold,
         } => match waves {
             Waves::One(wave) => {
-                let (time, value) = wave.parts();
-                let waveform = Waveform::new(time, value)
-                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let waveform = wave.validated(&subject.signal, &source.file)?;
                 let search =
                     side_crossings(source, subject, &waveform, *threshold, query.response.edge)?;
                 let mut responses = floating_crossings(search, vcd, &mut failure, exact);
@@ -3161,11 +3145,13 @@ enum Wave<'a> {
 }
 
 impl Wave<'_> {
-    fn parts(&self) -> (&[f64], &[f64]) {
-        match self {
+    /// The samples as a waveform, a bad one reported against `signal` of `file`.
+    fn validated(&self, signal: &str, file: &str) -> Result<Waveform<'_>, Diagnostic> {
+        let (time, value): (&[f64], &[f64]) = match self {
             Self::Borrowed(time, value) => (time, value),
             Self::Owned(time, value) => (time, value),
-        }
+        };
+        Waveform::new(time, value).map_err(|error| analog_failure(signal, file, error))
     }
 }
 
