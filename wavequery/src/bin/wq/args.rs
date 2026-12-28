@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use wavequery::ac::LoopGain;
 use wavequery::activity::DEFAULT_MAX_DISTINCT;
 use wavequery::analog::{Edge, TransitionSpec};
+use wavequery::diff::EdgeMarker;
 use wavequery::sample::Reading;
 
 pub const USAGE: &str = r#"wq: query VCD, FST and SPICE raw waveforms as bounded JSON
@@ -35,7 +36,8 @@ usage: wq [options] info <file> [--limit <n>]
                     [--limit <n>] [--max-distinct <n>]
        wq [options] ac <file> --signal <s> [--reference <s>] [--at <hz>] [--loop-gain inverted|direct]
                     [--limit <n>]
-       wq [options] diff <reference> <candidate> [--signals <s1,s2,...>] [--time-tol <fs>]
+       wq [options] diff <reference> <candidate> [--signals <s1,s2,...> | --map <ref,cand>... | --map-file <json>]
+                    [--align-ref <name,edge,n> --align-cand <name,edge,n>] [--time-tol <fs> | --edge-tol <fs>]
                     [--abs-tol <v>] [--rel-tol <r>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq assert <manifest> [--limit <n>] [--max-events <n>]
        wq --help
@@ -93,10 +95,13 @@ response measured around a loop break, which comes back inverted, `direct`
 for one with the inversion removed. `--limit` (1000) bounds the lists of
 edges and of unity-gain crossings, not the scalars.
 
-`diff` compares two VCD files, two FST files or two rawfiles; `--format` and
+`diff` compares any pair of VCD and FST files, or two rawfiles. `--format` and
 `--plot` apply to both. `--time-tol` is in femtoseconds, whatever the
 timescales, and is for VCD and FST only: a disagreement that lasts no longer
-is ignored. `--start` and `--end`
+is ignored. `--edge-tol` pairs changes to equal values within that many
+femtoseconds. A pulse seen on only one side still differs. Alignment uses
+the nth rising, falling or either edge on each named one-bit marker (n >= 1).
+A map selects only its reference,candidate pairs. `--start` and `--end`
 are for rawfiles only. `--abs-tol` and `--rel-tol` bound real and complex
 samples; every tolerance is 0 unless given. `--signals` takes names as `diff`
 prints them, which escapes a comma in a name as `\,` (and, in a VCD name, a
@@ -124,7 +129,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 38] = [
+const FLAGS: [&str; 43] = [
     "format",
     "plot",
     "limit",
@@ -151,6 +156,11 @@ const FLAGS: [&str; 38] = [
     "initial",
     "final",
     "time-tol",
+    "edge-tol",
+    "align-ref",
+    "align-cand",
+    "map",
+    "map-file",
     "abs-tol",
     "rel-tol",
     "low",
@@ -304,6 +314,10 @@ pub struct Diff {
     /// Names with their escapes, which the format of the files gives meaning.
     pub signals: Option<Vec<String>>,
     pub time_tol_fs: Option<u64>,
+    pub edge_tol_fs: Option<u64>,
+    pub alignment: Option<[EdgeMarker; 2]>,
+    pub map: Vec<(String, String)>,
+    pub map_file: Option<PathBuf>,
     pub abs_tol: f64,
     pub rel_tol: f64,
     pub start: Option<f64>,
@@ -1006,10 +1020,15 @@ fn ac(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
 }
 
 fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
+    let (mut align_ref, mut align_cand) = (None, None);
     let mut request = Diff {
         candidate,
         signals: None,
         time_tol_fs: None,
+        edge_tol_fs: None,
+        alignment: None,
+        map: Vec::new(),
+        map_file: None,
         abs_tol: 0.0,
         rel_tol: 0.0,
         start: None,
@@ -1019,12 +1038,31 @@ fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
     for &(flag, value) in own {
         match flag {
             "signals" => request.signals = Some(escaped_list(flag, value)?),
-            "time-tol" => {
-                request.time_tol_fs = Some(value.parse().map_err(|_| {
+            "time-tol" | "edge-tol" => {
+                let tolerance = Some(value.parse().map_err(|_| {
                     Diagnostic::usage(format!(
                         "`--{flag}` expects a non-negative whole number of femtoseconds, got `{value}`"
                     ))
                 })?);
+                if flag == "edge-tol" {
+                    request.edge_tol_fs = tolerance;
+                } else {
+                    request.time_tol_fs = tolerance;
+                }
+            }
+            "align-ref" => align_ref = Some(marker(flag, value)?),
+            "align-cand" => align_cand = Some(marker(flag, value)?),
+            "map" => {
+                let fields = escaped_fields(value);
+                let [a, b] = fields.as_slice() else {
+                    return Err(Diagnostic::usage("`--map` needs reference,candidate"));
+                };
+                request.map.push((name(flag, a)?, name(flag, b)?));
+            }
+            "map-file" => {
+                if request.map_file.replace(PathBuf::from(value)).is_some() {
+                    return Err(Diagnostic::usage("supply a single `--map-file`"));
+                }
             }
             "abs-tol" => request.abs_tol = non_negative(flag, value)?,
             "rel-tol" => request.rel_tol = non_negative(flag, value)?,
@@ -1034,7 +1072,51 @@ fn diff(own: &[Flag<'_>], candidate: PathBuf) -> Result<Verb, Diagnostic> {
             _ => return Err(unexpected("diff", flag)),
         }
     }
+    request.alignment = match (align_ref, align_cand) {
+        (Some(a), Some(b)) => Some([a, b]),
+        (None, None) => None,
+        _ => {
+            return Err(Diagnostic::usage(
+                "alignment needs both `--align-ref` and `--align-cand`",
+            ))
+        }
+    };
+    if request.time_tol_fs.is_some() && request.edge_tol_fs.is_some() {
+        return Err(Diagnostic::usage(
+            "choose either `--edge-tol` or `--time-tol`",
+        ));
+    }
+    if usize::from(request.signals.is_some())
+        + usize::from(!request.map.is_empty())
+        + usize::from(request.map_file.is_some())
+        > 1
+    {
+        return Err(Diagnostic::usage(
+            "choose one of `--signals`, repeated `--map`, or `--map-file`",
+        ));
+    }
     Ok(Verb::Diff(request))
+}
+
+fn marker(flag: &str, value: &str) -> Result<EdgeMarker, Diagnostic> {
+    let fields = escaped_fields(value);
+    let [signal, edge, count] = fields.as_slice() else {
+        return Err(Diagnostic::usage(format!(
+            "`--{flag}` needs name,edge,count"
+        )));
+    };
+    Ok(EdgeMarker {
+        signal: read_path(&name(flag, signal)?),
+        edge: edge_value(flag, edge.trim())?,
+        count: count.trim().parse().map_err(|_| {
+            Diagnostic::usage(format!("`--{flag}` needs an edge count of at least 1"))
+        })?,
+    })
+}
+
+/// Undo the additional comma escape used when printing diff paths in the CLI.
+pub(super) fn read_path(item: &str) -> String {
+    item.replace("\\,", ",")
 }
 
 /// `assert` reads a manifest, not a waveform, so it takes none of the global
@@ -1053,7 +1135,7 @@ fn assert(options: &[RawOption]) -> Result<Assert, Diagnostic> {
 }
 
 /// Splits at every comma that no backslash escapes. The escapes are kept.
-fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
+fn escaped_fields(value: &str) -> Vec<String> {
     let mut names = vec![String::new()];
     let mut escaped = false;
     for c in value.chars() {
@@ -1064,7 +1146,11 @@ fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
         }
         escaped = c == '\\' && !escaped;
     }
-    let names: Vec<String> = names
+    names
+}
+
+fn escaped_list(flag: &str, value: &str) -> Result<Vec<String>, Diagnostic> {
+    let names: Vec<String> = escaped_fields(value)
         .iter()
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())

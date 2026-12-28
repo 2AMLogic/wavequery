@@ -2895,25 +2895,30 @@ fn swept(
     Ok((frequency, samples(output), by.map(samples)))
 }
 
-/// The samples of the response and its reference at the two samples
-/// `at` lies between, with the window they span; cut at `max_events`.
+/// The segment of a sweep of at least one sample that holds `at`: the lower
+/// of the two samples around it. Of the two segments that meet on a sample,
+/// the lower one.
+fn segment_of(frequency: &[f64], at: f64) -> usize {
+    frequency
+        .partition_point(|&f| f < at)
+        .min(frequency.len() - 1)
+        .saturating_sub(1)
+}
+
+/// The samples of the response and its reference at the two ends of
+/// `segment`, with the window they span; cut at `max_events`. A sweep of one
+/// sample gives that sample alone.
 fn around(
     frequency: &[f64],
     output: &[Complex],
     by: Option<(&str, &[Complex])>,
     signal: &str,
-    at: f64,
+    segment: usize,
     max_events: usize,
 ) -> (Window, Vec<Event>, bool) {
-    let next = frequency
-        .partition_point(|&f| f < at)
-        .clamp(1, frequency.len() - 1);
-    let (low, high) = (next - 1, next);
+    let (low, high) = (segment, (segment + 1).min(frequency.len() - 1));
     let mut events = Vec::new();
-    for index in [low, high] {
-        if frequency[index] == at && index == high && frequency[low] == at {
-            continue;
-        }
+    for index in low..=high {
         for (name, samples) in once(signal, output).chain(by) {
             let sample = samples[index];
             events.push(Event {
@@ -3025,26 +3030,29 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
         }
     };
     let first = response.frequency()[0];
-    let (measured, at) = match check {
-        Check::Gain { at, .. } => (
-            response.gain(*at).map(|point| point.db),
-            at.unwrap_or(first),
-        ),
+    // The value, where it was measured and the segment that shows it. A
+    // crossing keeps its own segment: on a sample, two segments meet.
+    let measured = match check {
+        Check::Gain { at, .. } => {
+            let at = at.unwrap_or(first);
+            response
+                .gain(Some(at))
+                .map(|point| (point.db, at, segment_of(&frequency, at)))
+        }
         Check::Bandwidth { .. } => {
             let band = response.bandwidth();
-            (band.hz, band.upper.map(|edge| edge.at).unwrap_or(first))
+            band.hz
+                .and_then(|hz| band.upper.map(|edge| (hz, edge.at, edge.segment)))
         }
-        Check::PhaseMargin { loop_gain, .. } => {
-            let loop_gain = loop_gain.unwrap_or_default();
-            (
-                response.phase_margin(loop_gain),
-                response.unity_frequency(loop_gain).unwrap_or(first),
-            )
-        }
+        Check::PhaseMargin { loop_gain, .. } => response
+            .unity_crossings(loop_gain.unwrap_or_default())
+            .next()
+            .map(|crossing| (crossing.phase_margin_deg, crossing.at, crossing.segment))
+            .ok_or(Reason::NoUnityCrossing),
         _ => unreachable!("a frequency check"),
     };
-    let value = match measured {
-        Ok(value) => value,
+    let (value, at, segment) = match measured {
+        Ok(measured) => measured,
         Err(reason) => {
             return Outcome::Errored(frame.fault(
                 Some(signal),
@@ -3053,6 +3061,14 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
             ));
         }
     };
+    // A NaN compares false with both bounds and would pass them.
+    if !value.is_finite() {
+        return Outcome::Errored(frame.fault(
+            Some(signal),
+            Problem::InvalidWaveform,
+            format!("`{name}` of `{signal}` in {} is not finite", frame.place()),
+        ));
+    }
     let mut failures = frame.failures();
     for (reason, bound, low) in [
         (Violation::BelowMin, min, true),
@@ -3073,7 +3089,7 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
                 by.as_deref()
                     .map(|samples| (reference.unwrap_or_default(), samples)),
                 signal,
-                at,
+                segment,
                 frame.limits.events,
             );
             failure.window = Some(window);
@@ -3391,6 +3407,9 @@ fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
         DiffError::AmbiguousSignal(name) => (Some(name.clone()), Problem::AmbiguousSignal),
         DiffError::MissingTimescale => (None, Problem::Unsupported),
         DiffError::InvalidTolerance => (None, Problem::InvalidMeasurement),
+        DiffError::InvalidCaptureOptions(_) | DiffError::InvalidMarker(_) => {
+            (None, Problem::DiffError)
+        }
         DiffError::InvalidSamples(_) => (None, Problem::InvalidWaveform),
         DiffError::NoOverlap | DiffError::KindMismatch | DiffError::InvalidWindow => {
             (None, Problem::DiffError)

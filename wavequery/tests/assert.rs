@@ -3594,3 +3594,63 @@ fn frequency_checks_report_what_they_cannot_measure() {
     assert_eq!((report.passed, report.errored), (1, 1));
     assert_eq!(faults(&report)[0].reason, Problem::UnknownPlot);
 }
+
+#[test]
+fn frequency_checks_hold_at_the_limits_of_a_sweep() {
+    let dir = TempDir::new();
+    let unit = (1.0, 0.0);
+    let single = dir.write("single.raw", ac_text(&[(1.0, unit, unit)]));
+    let wide = dir.write(
+        "wide.raw",
+        ac_text(&[(1e-200, (0.1, 0.0), unit), (1e200, (10.0, 0.0), unit)]),
+    );
+    let fall = dir.write(
+        "fall.raw",
+        ac_text(&[
+            (1.0, (2.0, 0.0), unit),
+            (2.0, (1.0, 0.0), unit),
+            (4.0, (0.5, 0.0), unit),
+        ]),
+    );
+
+    // A failing bound on one sample shows that sample alone.
+    let report = run(&json!({
+        "targets": files(&[&single]),
+        "assertions": [{ "id": "one", "kind": "gain", "signal": "v(out)", "min": 1.0 }]
+    }));
+    let found = failures(&report);
+    assert_eq!((report.failed, report.errored), (1, 0));
+    assert_eq!(values(found[0]), (1.0, 1.0, 0.0));
+    assert_eq!(
+        found[0].window,
+        Some(Window {
+            start: Time::Real(1.0),
+            end: Time::Real(1.0)
+        })
+    );
+    assert_eq!(slice(found[0]).len(), 1);
+
+    // A sweep wider than the float range still measures, and violates.
+    let report = run(&json!({
+        "targets": files(&[&wide]),
+        "assertions": [{ "id": "far", "kind": "gain", "signal": "v(out)", "at": 1e180, "min": 100.0 }]
+    }));
+    assert_eq!((report.passed, report.failed), (0, 1));
+    let (_, _, actual) = values(failures(&report)[0]);
+    assert!((actual - 18.0).abs() < 1e-9, "{actual}");
+
+    // A fall exactly on a sample shows the segment it falls through.
+    let report = run(&json!({
+        "targets": files(&[&fall]),
+        "assertions": [{ "id": "pm", "kind": "phase_margin", "signal": "v(out)", "min": 1.0 }]
+    }));
+    let found = failures(&report);
+    assert_eq!(values(found[0]).0, 2.0);
+    assert_eq!(
+        found[0].window,
+        Some(Window {
+            start: Time::Real(2.0),
+            end: Time::Real(4.0)
+        })
+    );
+}

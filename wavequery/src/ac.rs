@@ -137,6 +137,8 @@ pub struct UnityCrossing {
     pub phase_deg: f64,
     /// The signed phase margin in degrees at the crossing.
     pub phase_margin_deg: f64,
+    /// The index of the lower of the two samples the crossing lies between.
+    pub segment: usize,
 }
 
 /// The first frequency at which the phase reaches the critical axis.
@@ -289,10 +291,33 @@ fn multiple_at_or_below(deg: f64) -> f64 {
     deg - deg.rem_euclid(TURN)
 }
 
-/// The quotient of two complex samples, scaled to neither overflow nor
-/// underflow for a finite denominator.
+/// `x` times `2^exponent`, in steps that are each representable.
+fn shift(mut x: f64, mut exponent: i32) -> f64 {
+    while exponent != 0 {
+        let step = exponent.clamp(-1000, 1000);
+        x *= 2.0_f64.powi(step);
+        exponent -= step;
+    }
+    x
+}
+
+/// `z` as a sample whose greater part is near one, times a power of two,
+/// so that sums and products of its parts neither overflow nor underflow.
+fn normalized(z: Complex) -> (Complex, i32) {
+    let greatest = z.re.abs().max(z.im.abs());
+    if greatest == 0.0 {
+        return (z, 0);
+    }
+    let exponent = greatest.log2().floor() as i32;
+    let scaled = Complex::new(shift(z.re, -exponent), shift(z.im, -exponent));
+    (scaled, exponent)
+}
+
+/// The quotient of two finite complex samples, the second not zero. It
+/// overflows or underflows only when the quotient itself does.
 fn ratio(z: Complex, by: Complex) -> Complex {
-    if by.re.abs() < by.im.abs() {
+    let ((z, up), (by, down)) = (normalized(z), normalized(by));
+    let quotient = if by.re.abs() < by.im.abs() {
         let r = by.re / by.im;
         let denominator = by.re * r + by.im;
         Complex::new(
@@ -306,6 +331,24 @@ fn ratio(z: Complex, by: Complex) -> Complex {
             (z.re + z.im * r) / denominator,
             (z.im - z.re * r) / denominator,
         )
+    };
+    Complex::new(shift(quotient.re, up - down), shift(quotient.im, up - down))
+}
+
+/// Whether two nonzero samples point in exactly opposite directions.
+fn opposed(a: Complex, b: Complex) -> bool {
+    let (a, b) = (normalized(a).0, normalized(b).0);
+    a.re * b.im - a.im * b.re == 0.0 && a.re * b.re + a.im * b.im < 0.0
+}
+
+/// `ln(high / low)` of two positive frequencies, also when the quotient
+/// overflows.
+fn ln_ratio(high: f64, low: f64) -> f64 {
+    let quotient = high / low;
+    if quotient.is_finite() {
+        quotient.ln()
+    } else {
+        high.ln() - low.ln()
     }
 }
 
@@ -393,13 +436,16 @@ impl<'a> Response<'a> {
             let phase = if index == 0 {
                 raw
             } else {
-                let step = raw - previous_phase;
-                let cross = previous.re * response.im - previous.im * response.re;
-                if cross == 0.0 && previous.re * response.re + previous.im * response.im < 0.0 {
+                // The rounded angles of an exact half turn can differ by
+                // just under or just over 180°, so the tie picks the step.
+                let step = if opposed(previous, response) {
                     half_turns += 1;
-                }
-                max_step_deg = max_step_deg.max(wrap(step).abs());
-                phase_deg[index - 1] + wrap(step)
+                    TURN / 2.0
+                } else {
+                    wrap(raw - previous_phase)
+                };
+                max_step_deg = max_step_deg.max(step.abs());
+                phase_deg[index - 1] + step
             };
             previous_phase = raw;
             previous = response;
@@ -529,6 +575,7 @@ impl<'a> Response<'a> {
                     edge: crossing.edge,
                     phase_deg,
                     phase_margin_deg: loop_gain.phase_margin(phase_deg),
+                    segment: crossing.segment,
                 }
             })
     }
@@ -602,20 +649,33 @@ impl<'a> Response<'a> {
     /// The position of `at` between the samples of `segment`, on the
     /// logarithmic frequency axis.
     fn fraction(&self, (segment, at): (usize, f64)) -> f64 {
-        let low = self.frequency[segment];
-        ((at / low).ln() / (self.frequency[segment + 1] / low).ln()).clamp(0.0, 1.0)
+        let (low, high) = (self.frequency[segment], self.frequency[segment + 1]);
+        (ln_ratio(at, low) / ln_ratio(high, low)).clamp(0.0, 1.0)
     }
 
-    /// The frequency at `fraction` along `segment`.
+    /// The frequency at `fraction` along `segment`: never outside it, and
+    /// exactly its sample at either end.
     fn frequency_at(&self, segment: usize, fraction: f64) -> f64 {
-        let low = self.frequency[segment];
-        low * ((self.frequency[segment + 1] / low).ln() * fraction).exp()
+        let (low, high) = (self.frequency[segment], self.frequency[segment + 1]);
+        if fraction >= 1.0 {
+            return high;
+        }
+        let offset = ln_ratio(high, low) * fraction;
+        let mut at = low * offset.exp();
+        if !at.is_finite() {
+            at = (low.ln() + offset).exp();
+        }
+        at.clamp(low, high)
     }
 
     /// The value of `curve` at `fraction` along `segment`.
     fn on(&self, curve: &[f64], segment: usize, fraction: f64) -> f64 {
         let (low, high) = (curve[segment], curve[segment + 1]);
-        low + (high - low) * fraction
+        if fraction >= 1.0 {
+            high
+        } else {
+            low + (high - low) * fraction
+        }
     }
 
     fn point(&self, index: usize) -> Point {
@@ -675,6 +735,57 @@ mod tests {
             .collect();
         let signal = frequency.iter().map(|&f| response(f)).collect();
         (frequency, signal)
+    }
+
+    #[test]
+    fn a_segment_wider_than_the_float_range_interpolates_inside_itself() {
+        let frequency = [1e-200, 1e200];
+        let signal = [Complex::new(0.1, 0.0), Complex::new(10.0, 0.0)];
+        let wide = response(&frequency, &signal);
+        for (at, db) in [(1.0, 0.0), (1e180, 18.0)] {
+            let point = wide.gain(Some(at)).expect("inside the sweep");
+            assert!((point.db - db).abs() < 1e-9, "{point:?}");
+        }
+        let unity = wide.unity_frequency(LoopGain::Direct).expect("a crossing");
+        assert!((unity.ln()).abs() < 1e-9, "{unity}");
+        // A crossing near the far end, where `exp` of the offset overflows.
+        let signal = [Complex::new(0.1, 0.0), Complex::new(1.0001, 0.0)];
+        let near_end = response(&frequency, &signal);
+        let unity = near_end.unity_frequency(LoopGain::Direct).expect("one");
+        assert!(unity > 1e199 && unity <= 1e200, "{unity}");
+    }
+
+    #[test]
+    fn a_crossing_on_the_last_sample_is_that_sample() {
+        let frequency = [1.0, 10.0];
+        let signal = [Complex::new(0.5, 0.0), Complex::new(1.0, 0.0)];
+        let rising = response(&frequency, &signal);
+        assert_eq!(rising.unity_frequency(LoopGain::Direct), Ok(10.0));
+    }
+
+    #[test]
+    fn an_exact_half_turn_is_applied_as_a_positive_step() {
+        for scale in [1.0, 1e200, 1e-200] {
+            let frequency = [1.0, 2.0];
+            let signal = [
+                Complex::new(7.0 * scale, 2.0 * scale),
+                Complex::new(-7.0 * scale, -2.0 * scale),
+            ];
+            let tie = response(&frequency, &signal);
+            assert_eq!(tie.half_turns(), 1);
+            assert_eq!(tie.phase_deg()[1], tie.phase_deg()[0] + 180.0);
+        }
+    }
+
+    #[test]
+    fn dividing_by_a_reference_does_not_overflow_on_the_way() {
+        let frequency = [1.0];
+        for part in [1e308, f64::MAX, 5e-324] {
+            let signal = [Complex::new(part, part)];
+            let unit = Response::new(&frequency, &signal, Some(&signal)).expect("unity");
+            let point = unit.peak();
+            assert_eq!((point.db, point.phase_deg), (0.0, 0.0), "{part}");
+        }
     }
 
     fn response<'a>(frequency: &'a [f64], signal: &'a [Complex]) -> Response<'a> {
