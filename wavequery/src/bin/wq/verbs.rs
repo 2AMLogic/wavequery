@@ -83,7 +83,15 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             start,
             end,
             settling,
-        } => measure(source, signal, start.as_ref(), end.as_ref(), *settling),
+            overshoot,
+        } => measure(
+            source,
+            signal,
+            start.as_ref(),
+            end.as_ref(),
+            *settling,
+            *overshoot,
+        ),
         Verb::Slew {
             signal,
             start,
@@ -366,6 +374,30 @@ struct Measure<'a> {
     /// not settle within the window.
     #[serde(skip_serializing_if = "Option::is_none")]
     settling_time: Option<Option<Coordinate>>,
+    /// Present only with `--overshoot`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overshoot: Option<Overshoot>,
+}
+
+/// How far a signal passes one level of its step.
+#[derive(Serialize)]
+struct Excursion {
+    amount: Number,
+    fraction: Number,
+    /// The first coordinate of the window that holds the excursion; `null`
+    /// when the excursion is zero.
+    at: Option<Coordinate>,
+}
+
+#[derive(Serialize)]
+struct Overshoot {
+    initial_level: Number,
+    final_level: Number,
+    /// This and `undershoot` are `null` when `reason` is not.
+    overshoot: Option<Excursion>,
+    undershoot: Option<Excursion>,
+    /// Why the window holds no step to measure against.
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1057,6 +1089,7 @@ fn measure<'a>(
     start: Option<&Bound>,
     end: Option<&Bound>,
     settling: Option<(f64, f64)>,
+    overshoot: Option<Option<(f64, f64)>>,
 ) -> Result<Report<'a>, Diagnostic> {
     let (signal, wave) = waveform(source, "measure", name)?;
     let (lower, upper) = analog_bounds(source, start, end)?;
@@ -1084,6 +1117,7 @@ fn measure<'a>(
         .stats_in(from, to)
         .map_err(|error| analog_failure(&signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
+    let bounds = [lower.as_ref(), upper.as_ref()];
     let reported_start = reported_bound(vcd, start, lower.as_ref());
     let reported_end = reported_bound(vcd, end, upper.as_ref());
     let settling_time = match settling {
@@ -1093,15 +1127,38 @@ fn measure<'a>(
                 .map_err(|error| analog_failure(&signal, &source.file, error))?
                 .map(|entry| match entry {
                     SettlingEntry::WindowStart => Ok(reported_start),
-                    SettlingEntry::BandEntry(event) => event_coordinate(
-                        vcd,
-                        event,
-                        "settling time",
-                        [lower.as_ref(), upper.as_ref()],
-                    ),
+                    SettlingEntry::BandEntry(event) => {
+                        event_coordinate(vcd, event, "settling time", bounds)
+                    }
                 })
                 .transpose()?,
         ),
+        None => None,
+    };
+    let overshoot = match overshoot {
+        Some(levels) => {
+            let found = waveform
+                .overshoot(start, end, levels)
+                .map_err(|error| analog_failure(&signal, &source.file, error))?;
+            let (excursions, reason) = match found.excursions {
+                Ok(excursions) => (Some(excursions), None),
+                Err(reason) => (None, Some(reason_name(reason))),
+            };
+            let excursion = |excursion: analog::Excursion| Excursion {
+                amount: Number(excursion.amount),
+                fraction: Number(excursion.fraction),
+                at: excursion
+                    .at
+                    .map(|at| peak_coordinate(vcd, at, (start, end), bounds)),
+            };
+            Some(Overshoot {
+                initial_level: Number(found.initial_level),
+                final_level: Number(found.final_level),
+                overshoot: excursions.map(|e| excursion(e.overshoot)),
+                undershoot: excursions.map(|e| excursion(e.undershoot)),
+                reason,
+            })
+        }
         None => None,
     };
     Ok(Report::Measure(Measure {
@@ -1115,6 +1172,7 @@ fn measure<'a>(
         mean: Number(stats.mean),
         rms: Number(stats.rms),
         settling_time,
+        overshoot,
     }))
 }
 
@@ -2163,6 +2221,23 @@ fn event_coordinate(
         return Ok(Coordinate::Decimal { at, places });
     }
     Ok(analog_coordinate(vcd, at))
+}
+
+/// The coordinate of an extremum of a window: a window bound it falls on,
+/// spelled as that bound is, or else a sample.
+fn peak_coordinate(
+    vcd: bool,
+    at: f64,
+    (start, end): (f64, f64),
+    bounds: [Option<&AnalogBound>; 2],
+) -> Coordinate {
+    if at == start {
+        reported_bound(vcd, start, bounds[0])
+    } else if at == end {
+        reported_bound(vcd, end, bounds[1])
+    } else {
+        analog_coordinate(vcd, at)
+    }
 }
 
 /// A native coordinate and, when binary conversion rounded it, the requested

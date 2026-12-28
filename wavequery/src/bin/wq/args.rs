@@ -19,7 +19,7 @@ usage: wq [options] info <file> [--limit <n>]
        wq [options] crossings <file> --signal <s> --threshold <v> [--edge rising|falling|either]
                     [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--start <t0>] [--end <t1>]
-                    [--settling-target <v> --settling-tol <tol>]
+                    [--settling-target <v> --settling-tol <tol>] [--overshoot [--initial <v> --final <v>]]
        wq [options] slew <file> --signal <s> [--start <t0>] [--end <t1>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
        wq [options] period <file> --signal <s> [--threshold <v>] [--hysteresis <band>]
@@ -56,6 +56,13 @@ next edge of `--response`. Each side takes its own `--trigger-edge` or
 `--threshold`; a one-bit signal refuses one. `--limit` bounds the lists, not
 the summary.
 
+`measure --overshoot` also reports how far the signal rings past the two
+levels of its step: `--initial` and `--final`, or else the values at the
+window ends. `overshoot` passes the final level in the direction of the step
+and `undershoot` the initial level against it, each as an `amount`, a
+`fraction` of the step and the `at` of its first peak. Both are `null` and
+`reason` says why when the window ends give no step, as for `slew`.
+
 `margin` measures, at each edge of the one-bit `--clock` in the window, how
 long `--data` (one bit or a vector) had been stable before it and stays
 stable after it. It reads VCD and FST files.
@@ -91,7 +98,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 31] = [
+const FLAGS: [&str; 34] = [
     "format",
     "plot",
     "limit",
@@ -110,6 +117,9 @@ const FLAGS: [&str; 31] = [
     "hysteresis",
     "settling-target",
     "settling-tol",
+    "overshoot",
+    "initial",
+    "final",
     "time-tol",
     "abs-tol",
     "rel-tol",
@@ -124,6 +134,9 @@ const FLAGS: [&str; 31] = [
     "trigger-threshold",
     "response-threshold",
 ];
+
+/// The flags that stand alone and take no value.
+const SWITCHES: [&str; 1] = ["overshoot"];
 
 const VERBS: [&str; 13] = [
     "info",
@@ -195,6 +208,9 @@ pub enum Verb {
         start: Option<Bound>,
         end: Option<Bound>,
         settling: Option<(f64, f64)>,
+        /// `None` without `--overshoot`; inside, the `--initial` and
+        /// `--final` levels, or `None` for the values at the window ends.
+        overshoot: Option<Option<(f64, f64)>>,
     },
     Slew {
         signal: String,
@@ -362,7 +378,8 @@ struct Arguments {
 }
 
 /// An option takes the next argument as its value whatever it looks like,
-/// including negative numbers and strings that spell a help flag.
+/// including negative numbers and strings that spell a help flag. A switch of
+/// `SWITCHES` stands alone.
 fn split(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Arguments>, Diagnostic> {
     let mut parsed = Arguments::default();
     let mut arguments = arguments.into_iter();
@@ -386,6 +403,13 @@ fn split(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Argumen
         };
         if !FLAGS.contains(&flag) {
             return Err(Diagnostic::usage(format!("unrecognized option `--{flag}`")));
+        }
+        if SWITCHES.contains(&flag) {
+            if inline.is_some() {
+                return Err(Diagnostic::usage(format!("`--{flag}` takes no value")));
+            }
+            parsed.options.push((flag.to_owned(), String::new()));
+            continue;
         }
         let value = match inline {
             Some(value) => value,
@@ -670,6 +694,9 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
     let mut end = None;
     let mut target = None;
     let mut tolerance = None;
+    let mut overshoot = false;
+    let mut initial = None;
+    let mut final_level = None;
     for &(flag, value) in own {
         match flag {
             "signal" => signal = Some(name(flag, value)?),
@@ -677,6 +704,9 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
             "end" => end = Some(Bound::parse(flag, value)?),
             "settling-target" => target = Some(finite(flag, value)?),
             "settling-tol" => tolerance = Some(non_negative(flag, value)?),
+            "overshoot" => overshoot = true,
+            "initial" => initial = Some(number(flag, value)?),
+            "final" => final_level = Some(number(flag, value)?),
             _ => return Err(unexpected("measure", flag)),
         }
     }
@@ -689,11 +719,22 @@ fn measure(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
             ))
         }
     };
+    let levels = match (initial, final_level) {
+        (Some(initial), Some(final_level)) => Some((initial, final_level)),
+        (None, None) => None,
+        _ => return Err(Diagnostic::usage("`--initial` and `--final` go together")),
+    };
+    if levels.is_some() && !overshoot {
+        return Err(Diagnostic::usage(
+            "`--initial` and `--final` go with `--overshoot`",
+        ));
+    }
     Ok(Verb::Measure {
         signal: required("measure", "signal", signal)?,
         start,
         end,
         settling,
+        overshoot: overshoot.then_some(levels),
     })
 }
 

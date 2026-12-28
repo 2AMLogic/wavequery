@@ -1,6 +1,7 @@
 //! Analog measurements on a signal that is linear between samples:
 //! interpolated threshold crossings, time-weighted window statistics,
-//! settling time and transition time.
+//! settling time, transition time, and the overshoot and undershoot of a
+//! step.
 //!
 //! A [`Waveform`] pairs a strictly increasing time slice with a value slice,
 //! so the measurements need no reader. Each treats the window as part of the
@@ -8,7 +9,7 @@
 //! crossing on its segment.
 
 use num_rational::BigRational;
-use num_traits::ToPrimitive;
+use num_traits::{Signed, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -115,6 +116,26 @@ impl<'a> Waveform<'a> {
             }
         }
         best
+    }
+
+    /// How far the extremum on `side` of the closed window `[start, end]`
+    /// passes `level`, exactly, and the first coordinate that holds it;
+    /// negative when the extremum falls short of the level. `rounded` and the
+    /// edges are as for [`Self::exact_extremum`].
+    pub(crate) fn excursion(
+        &self,
+        start: f64,
+        end: f64,
+        side: Ordering,
+        level: BigRational,
+        rounded: f64,
+    ) -> (BigRational, f64) {
+        let (at, extremum) = self.exact_extremum(start, end, side, rounded);
+        let excursion = match side {
+            Ordering::Greater => extremum - level,
+            _ => level - extremum,
+        };
+        (excursion, at)
     }
 
     /// A search for the times at which the signal crosses `threshold`.
@@ -326,18 +347,8 @@ impl<'a> Waveform<'a> {
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
             None => {
-                let mut corners = self.indexed_corners(start, end);
-                let first = corners.next().expect("validated window has a corner").value;
-                let last = corners.last().map_or(first, |corner| corner.value);
-                let step = (last - first).abs();
-                let unusable = if first == last {
-                    Some(NoTransition::NoStep)
-                } else if step < MIN_STEP_OF_PEAK_TO_PEAK * self.stats_in(start, end)?.peak_to_peak
-                {
-                    Some(NoTransition::StepTooSmall)
-                } else {
-                    None
-                };
+                let (first, last) = self.end_values(start, end);
+                let unusable = no_step(first, last, self.stats_in(start, end)?.peak_to_peak);
                 let direction: &[Edge] = if last > first {
                     &[Edge::Rising]
                 } else {
@@ -358,6 +369,102 @@ impl<'a> Waveform<'a> {
             low_level: low,
             high_level: high,
             edge,
+        })
+    }
+
+    /// The overshoot and undershoot of the step in the closed window
+    /// `[start, end]`, which must lie inside the sampled range.
+    ///
+    /// # Levels
+    ///
+    /// The levels are `levels`, as the initial and the final one, or else the
+    /// values of the signal at the two ends of the window, under the
+    /// [`NoTransition::NoStep`] and [`NoTransition::StepTooSmall`] rules of
+    /// [`Self::transition`]. Explicit levels need not rise: a step from
+    /// `initial` down to `final` is measured as the mirror image of one up.
+    /// Equal explicit levels are also `NoStep`.
+    ///
+    /// # Definitions
+    ///
+    /// Overshoot is how far the signal passes the final level in the
+    /// direction of the step, and undershoot how far it passes the initial
+    /// level against it. Each is an [`Excursion`] that is never negative,
+    /// and is zero with no coordinate when the signal stays within its level.
+    /// Ringing back past the final level is neither. Whether an excursion is
+    /// positive is decided on the exact value at the extremum, a window edge
+    /// between samples included; the amount and the fraction are rounded once
+    /// from the exact ones.
+    ///
+    /// An error when a level is not finite or the window lies outside the
+    /// sampled range.
+    pub fn overshoot(
+        &self,
+        start: f64,
+        end: f64,
+        levels: Option<(f64, f64)>,
+    ) -> Result<Overshoot, Error> {
+        if let Some((initial, final_level)) = levels {
+            for level in [initial, final_level] {
+                if !level.is_finite() {
+                    return Err(Error::NonFiniteLevel(level));
+                }
+            }
+        }
+        let (from, to) = (TimeBound::Binary(start), TimeBound::Binary(end));
+        let stats = self.stats_in(from, to)?;
+        let (initial_level, final_level, unusable) = match levels {
+            Some(levels) => (levels.0, levels.1, None),
+            None => {
+                let (first, last) = self.end_values(from, to);
+                let unusable = no_step(first, last, stats.peak_to_peak);
+                (first, last, unusable)
+            }
+        };
+        let excursions = match unusable {
+            Some(reason) => Err(reason),
+            None if initial_level == final_level => Err(NoTransition::NoStep),
+            None => {
+                let rising = final_level > initial_level;
+                let (over_side, under_side) = if rising {
+                    (Ordering::Greater, Ordering::Less)
+                } else {
+                    (Ordering::Less, Ordering::Greater)
+                };
+                let step = (rational(final_level) - rational(initial_level)).abs();
+                let measure = |side, level| {
+                    let rounded = if side == Ordering::Greater {
+                        stats.max
+                    } else {
+                        stats.min
+                    };
+                    let (exact, at) = self.excursion(start, end, side, rational(level), rounded);
+                    if !exact.is_positive() {
+                        return Excursion {
+                            amount: 0.0,
+                            fraction: 0.0,
+                            at: None,
+                        };
+                    }
+                    Excursion {
+                        amount: exact
+                            .to_f64()
+                            .expect("an excursion between finite samples converts"),
+                        fraction: (&exact / &step)
+                            .to_f64()
+                            .expect("a fraction of a step converts"),
+                        at: Some(at),
+                    }
+                };
+                Ok(Excursions {
+                    overshoot: measure(over_side, final_level),
+                    undershoot: measure(under_side, initial_level),
+                })
+            }
+        };
+        Ok(Overshoot {
+            initial_level,
+            final_level,
+            excursions,
         })
     }
 
@@ -522,11 +629,33 @@ impl<'a> Waveform<'a> {
             .then(|| boundary(end, last));
         head.into_iter().chain(inside).chain(tail)
     }
+
+    /// The values of the signal at the two ends of a validated window; the
+    /// same value twice for a point window.
+    fn end_values(&self, start: TimeBound<'_>, end: TimeBound<'_>) -> (f64, f64) {
+        let mut corners = self.indexed_corners(start, end);
+        let first = corners.next().expect("validated window has a corner").value;
+        let last = corners.last().map_or(first, |corner| corner.value);
+        (first, last)
+    }
+}
+
+/// With levels taken from the window ends, why a step from `first` to `last`
+/// over a window of peak-to-peak value `peak_to_peak` is not a step, when it
+/// is not.
+fn no_step(first: f64, last: f64, peak_to_peak: f64) -> Option<NoTransition> {
+    if first == last {
+        Some(NoTransition::NoStep)
+    } else if (last - first).abs() < MIN_STEP_OF_PEAK_TO_PEAK * peak_to_peak {
+        Some(NoTransition::StepTooSmall)
+    } else {
+        None
+    }
 }
 
 /// With levels taken from the window ends, a step smaller than this part of the
-/// peak-to-peak value is not a transition. Being relative, it holds at any
-/// amplitude.
+/// peak-to-peak value is not a transition, and has no overshoot to measure.
+/// Being relative, it holds at any amplitude.
 const MIN_STEP_OF_PEAK_TO_PEAK: f64 = 0.15;
 
 /// What [`Waveform::transition`] measures between.
@@ -582,11 +711,12 @@ pub struct TransitionEdge {
     pub average_slope: f64,
 }
 
-/// Why a window holds no complete transition.
+/// Why a window holds no complete transition, or no step to measure the
+/// overshoot of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoTransition {
-    /// The signal has the same value at both window ends, so they give no
-    /// levels.
+    /// The two levels are equal: the signal has the same value at both window
+    /// ends, or the levels given to [`Waveform::overshoot`] are equal.
     NoStep,
     /// The values at the window ends differ by less than 0.15 of the
     /// peak-to-peak value.
@@ -597,6 +727,38 @@ pub enum NoTransition {
     LowThresholdNotCrossed,
     /// The window holds no crossing of the high threshold.
     HighThresholdNotCrossed,
+}
+
+/// The answer of [`Waveform::overshoot`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overshoot {
+    /// The level the step leaves.
+    pub initial_level: f64,
+    /// The level the step arrives at.
+    pub final_level: f64,
+    /// The excursions, or why the window holds no step.
+    pub excursions: Result<Excursions, NoTransition>,
+}
+
+/// The overshoot and undershoot of a step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Excursions {
+    /// Beyond the final level, in the direction of the step.
+    pub overshoot: Excursion,
+    /// Beyond the initial level, against the direction of the step.
+    pub undershoot: Excursion,
+}
+
+/// How far a signal passes one level of its step in a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Excursion {
+    /// In signal units; never negative.
+    pub amount: f64,
+    /// `amount` as a part of the distance between the two levels.
+    pub fraction: f64,
+    /// The first coordinate of the window that holds the excursion; `None`
+    /// when the excursion is zero.
+    pub at: Option<f64>,
 }
 
 /// A native waveform coordinate or an exact user-supplied tick count.
@@ -1070,8 +1232,8 @@ pub enum Error {
     /// A width (`hysteresis` or `tolerance`) is negative or not finite. Holds
     /// the width.
     NegativeWidth(f64),
-    /// A level (`threshold`, `target` or a transition level) is not finite.
-    /// Holds the level.
+    /// A level (`threshold`, `target` or a transition or overshoot level) is
+    /// not finite. Holds the level.
     NonFiniteLevel(f64),
     /// The low level of a transition is not below the high one.
     LevelOrder {
@@ -1720,5 +1882,299 @@ mod tests {
         for (low, high) in [(1.0, 0.0), (1.0, 1.0)] {
             assert_eq!(error(levels(low, high)), Error::LevelOrder { low, high });
         }
+    }
+
+    fn overshoot_of(time: &[f64], value: &[f64], levels: Option<(f64, f64)>) -> Overshoot {
+        waveform(time, value)
+            .overshoot(time[0], time[time.len() - 1], levels)
+            .expect("valid request")
+    }
+
+    fn excursions_of(time: &[f64], value: &[f64], levels: Option<(f64, f64)>) -> Excursions {
+        overshoot_of(time, value, levels)
+            .excursions
+            .expect("a step")
+    }
+
+    fn excursion(amount: f64, fraction: f64, at: Option<f64>) -> Excursion {
+        Excursion {
+            amount,
+            fraction,
+            at,
+        }
+    }
+
+    const NONE: Excursion = Excursion {
+        amount: 0.0,
+        fraction: 0.0,
+        at: None,
+    };
+
+    /// The unit step response of a second-order system with damping ratio
+    /// `zeta` and natural frequency `omega_n`, sampled every `h` up to `end`:
+    /// `1 - e^(-ζωt) (cos ωd t + ζ/√(1-ζ²) sin ωd t)` with `ωd = ωn√(1-ζ²)`.
+    /// Its overshoot is `exp(-ζπ/√(1-ζ²))` at `t = π/ωd`.
+    fn second_order_step(zeta: f64, omega_n: f64, h: f64, end: f64) -> (Vec<f64>, Vec<f64>) {
+        let root = (1.0 - zeta * zeta).sqrt();
+        let damped = omega_n * root;
+        let time: Vec<f64> = (0..=(end / h) as usize).map(|i| i as f64 * h).collect();
+        let value = time
+            .iter()
+            .map(|&t| {
+                let decay = (-zeta * omega_n * t).exp();
+                1.0 - decay * ((damped * t).cos() + zeta / root * (damped * t).sin())
+            })
+            .collect();
+        (time, value)
+    }
+
+    #[test]
+    fn second_order_overshoot_matches_the_closed_form() {
+        // Sampled at h = 1e-3, the peak lies within h/2 of a sample, over
+        // which the response curves by less than 1.5e-7; so the fraction is
+        // within 1e-6 of the closed form and the time within one sample
+        // interval, 1e-3.
+        const ZETA: f64 = 0.5;
+        const OMEGA_N: f64 = 1.0;
+        let known = (-ZETA * PI / (1.0 - ZETA * ZETA).sqrt()).exp();
+        let peak_time = PI / (OMEGA_N * (1.0 - ZETA * ZETA).sqrt());
+        let (time, rising) = second_order_step(ZETA, OMEGA_N, 1e-3, 50.0);
+        let falling: Vec<f64> = rising.iter().map(|v| 1.0 - v).collect();
+        // By t = 50 the response is within 2e-11 of its final value, so the
+        // levels at the window ends serve as well as the exact ones.
+        for (value, levels, up) in [
+            (&rising[..], Some((0.0, 1.0)), 1.0),
+            (&falling[..], Some((1.0, 0.0)), -1.0),
+            (&rising[..], None, 1.0),
+            (&falling[..], None, -1.0),
+        ] {
+            let found = overshoot_of(&time, value, levels);
+            assert_close(found.initial_level, (1.0 - up) / 2.0, 2e-11);
+            assert_close(found.final_level, (1.0 + up) / 2.0, 2e-11);
+            let excursions = found.excursions.expect("a step");
+            let over = excursions.overshoot;
+            assert!(
+                relative_error(over.fraction, known) < 1e-6,
+                "fraction {} vs {known}",
+                over.fraction
+            );
+            assert!(
+                relative_error(over.amount, known) < 1e-6,
+                "amount {} vs {known}",
+                over.amount
+            );
+            let at = over.at.expect("a peak");
+            assert!((at - peak_time).abs() < 1e-3, "peak at {at} vs {peak_time}");
+            assert_eq!(excursions.undershoot, NONE);
+        }
+    }
+
+    #[test]
+    fn overshoot_reports_an_excursion_past_the_initial_level() {
+        // Rises to 1 but dips below 0 first, and rings past 1.
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let rising = [0.0, 0.0, -0.5, 1.25, 0.875, 1.0];
+        let falling = rising.map(|v| 1.0 - v);
+        for (value, levels) in [
+            (&rising[..], None),
+            (&rising[..], Some((0.0, 1.0))),
+            (&falling[..], None),
+            (&falling[..], Some((1.0, 0.0))),
+        ] {
+            assert_eq!(
+                excursions_of(&time, value, levels),
+                Excursions {
+                    overshoot: excursion(0.25, 0.25, Some(3.0)),
+                    undershoot: excursion(0.5, 0.5, Some(2.0)),
+                },
+                "{value:?} {levels:?}"
+            );
+        }
+        // Ringing back below the final level is not undershoot.
+        let value = [0.0, 1.25, 0.875, 1.0625, 1.0, 1.0];
+        assert_eq!(
+            excursions_of(&time, &value, None),
+            Excursions {
+                overshoot: excursion(0.25, 0.25, Some(1.0)),
+                undershoot: NONE,
+            }
+        );
+    }
+
+    #[test]
+    fn overshoot_takes_its_levels_from_the_window_ends_or_the_request() {
+        let time = [0.0, 1.0, 2.0];
+        // The window ends give 0 and 1, so the peak is an overshoot of 1.
+        let value = [0.0, 2.0, 1.0];
+        let found = overshoot_of(&time, &value, None);
+        assert_eq!((found.initial_level, found.final_level), (0.0, 1.0));
+        assert_eq!(found.excursions.unwrap().overshoot.amount, 1.0);
+        // With the levels the signal reaches, there is nothing past either.
+        let found = overshoot_of(&time, &value, Some((0.0, 2.0)));
+        assert_eq!(
+            found.excursions.unwrap(),
+            Excursions {
+                overshoot: NONE,
+                undershoot: NONE
+            }
+        );
+        // A signal that never reaches its final level has no overshoot.
+        let found = overshoot_of(&time, &[0.0, 1.0, 1.0], Some((0.0, 2.0)));
+        assert_eq!(found.excursions.unwrap().overshoot, NONE);
+        // A fraction is part of the step between the levels, here 2.
+        let found = overshoot_of(&time, &[0.0, 3.0, 2.0], Some((0.0, 2.0)));
+        assert_eq!(
+            found.excursions.unwrap().overshoot,
+            excursion(1.0, 0.5, Some(1.0))
+        );
+    }
+
+    #[test]
+    fn overshoot_says_why_there_is_no_step() {
+        let time = [0.0, 1.0, 2.0, 3.0];
+        let reason = |value: &[f64], levels: Option<(f64, f64)>| {
+            overshoot_of(&time, value, levels)
+                .excursions
+                .expect_err("no step")
+        };
+        assert_eq!(reason(&[1.0, 2.0, 0.0, 1.0], None), NoTransition::NoStep);
+        assert_eq!(
+            reason(&[0.0, 1.0, 0.0, 0.1], None),
+            NoTransition::StepTooSmall
+        );
+        assert_eq!(
+            reason(&[1.0, 2.0, 0.0, 1.0], Some((0.5, 0.5))),
+            NoTransition::NoStep
+        );
+        // Explicit levels need no step at the window ends, and may fall.
+        let value = [1.0, 2.0, 0.0, 1.0];
+        assert_eq!(
+            excursions_of(&time, &value, Some((0.0, 1.0))),
+            Excursions {
+                overshoot: excursion(1.0, 1.0, Some(1.0)),
+                undershoot: NONE
+            }
+        );
+        assert_eq!(
+            excursions_of(&time, &value, Some((1.0, 0.0))),
+            Excursions {
+                overshoot: NONE,
+                undershoot: excursion(1.0, 1.0, Some(1.0))
+            }
+        );
+    }
+
+    #[test]
+    fn overshoot_peaks_respect_the_window_and_ties_report_the_first() {
+        // v(t) = 10t: the maximum of [0.25, 0.5] is its interpolated end, and
+        // moving the end moves the peak.
+        let ramp = waveform(&[0.0, 1.0], &[0.0, 10.0]);
+        let over = |start, end| {
+            ramp.overshoot(start, end, Some((0.0, 4.0)))
+                .unwrap()
+                .excursions
+                .unwrap()
+                .overshoot
+        };
+        assert_eq!(over(0.25, 0.5), excursion(1.0, 0.25, Some(0.5)));
+        assert_eq!(over(0.25, 0.75), excursion(3.5, 0.875, Some(0.75)));
+        // An end exactly on the final level passes it by nothing.
+        assert_eq!(
+            ramp.overshoot(0.25, 0.5, Some((0.0, 5.0)))
+                .unwrap()
+                .excursions
+                .unwrap()
+                .overshoot,
+            NONE
+        );
+        // The falling v(t) = 10 - 10t peaks at the start of [0.5, 1] against
+        // its initial level and bottoms out at the end below its final one;
+        // the step between those levels is 3.5.
+        let falling = waveform(&[0.0, 1.0], &[10.0, 0.0]);
+        assert_eq!(
+            falling
+                .overshoot(0.5, 1.0, Some((4.0, 0.5)))
+                .unwrap()
+                .excursions
+                .unwrap(),
+            Excursions {
+                overshoot: excursion(0.5, 0.5 / 3.5, Some(1.0)),
+                undershoot: excursion(1.0, 1.0 / 3.5, Some(0.5)),
+            }
+        );
+        // A point window holds one value, at its coordinate.
+        let found = ramp.overshoot(0.5, 0.5, Some((0.0, 0.5))).unwrap();
+        assert_eq!(
+            found.excursions.unwrap().overshoot,
+            excursion(4.5, 9.0, Some(0.5))
+        );
+        // A plateau reports its first coordinate.
+        let time = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let plateau = [0.0, 2.0, 2.0, 2.0, 1.0, 1.0];
+        assert_eq!(
+            excursions_of(&time, &plateau, Some((0.0, 1.0)))
+                .overshoot
+                .at,
+            Some(1.0)
+        );
+        // The peak at t = 1 lies outside [1.5, 2]; the interpolated start,
+        // 1.125, is the most the window goes past the initial level.
+        let pulse = waveform(&[0.0, 1.0, 2.0], &[0.0, 1.25, 1.0]);
+        assert_eq!(
+            pulse
+                .overshoot(1.5, 2.0, Some((1.0625, 1.0)))
+                .unwrap()
+                .excursions
+                .unwrap(),
+            Excursions {
+                overshoot: NONE,
+                undershoot: excursion(0.0625, 1.0, Some(1.5))
+            }
+        );
+    }
+
+    #[test]
+    fn overshoot_is_decided_on_exact_values() {
+        // v(t) = 1 + t/3 over [0, 3] is exactly 4/3 at t = 1, and over the
+        // window [0, 1] that is its maximum. Thirds have no `f64`: 4.0 / 3.0
+        // lies below 4/3, so the signal passes that level by less than an
+        // ulp, and a decision on the rounded value would report nothing.
+        let rising = waveform(&[0.0, 3.0], &[1.0, 2.0]);
+        let low = 4.0_f64 / 3.0;
+        let over = |level| {
+            rising
+                .overshoot(0.0, 1.0, Some((1.0, level)))
+                .unwrap()
+                .excursions
+                .unwrap()
+                .overshoot
+        };
+        let below = over(low);
+        assert_eq!(below.at, Some(1.0));
+        assert!(below.amount > 0.0 && below.amount < 1e-16, "{below:?}");
+        assert!(below.fraction > 0.0 && below.fraction < 1e-15, "{below:?}");
+        // One ulp up, the level is not passed.
+        assert_eq!(over(f64::from_bits(low.to_bits() + 1)), NONE);
+    }
+
+    #[test]
+    fn overshoot_refuses_unusable_levels_and_windows() {
+        let ramp = waveform(&[0.0, 1.0], &[0.0, 1.0]);
+        for levels in [(f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            assert!(
+                matches!(
+                    ramp.overshoot(0.0, 1.0, Some(levels)).unwrap_err(),
+                    Error::NonFiniteLevel(_)
+                ),
+                "{levels:?}"
+            );
+        }
+        assert_eq!(
+            ramp.overshoot(-1.0, 1.0, None).unwrap_err(),
+            Error::Window {
+                start: -1.0,
+                end: 1.0
+            }
+        );
     }
 }

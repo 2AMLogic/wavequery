@@ -2412,18 +2412,24 @@ impl<'a, 'f> Analog<'a, 'f> {
             Ok(measured) => measured,
             Err(fault) => return Outcome::Errored(fault),
         };
-        let (high_at, high) =
-            real.wave
-                .exact_extremum(span.0, span.1, Ordering::Greater, stats.max);
-        let (low_at, low) = real
-            .wave
-            .exact_extremum(span.0, span.1, Ordering::Less, stats.min);
-        let above = high - (exact(target) + exact(tolerance));
-        let below = (exact(target) - exact(tolerance)) - low;
-        let (excursion, at) = if above >= below {
-            (above, high_at)
+        let (high, high_at) = real.wave.excursion(
+            span.0,
+            span.1,
+            Ordering::Greater,
+            exact(target) + exact(tolerance),
+            stats.max,
+        );
+        let (low, low_at) = real.wave.excursion(
+            span.0,
+            span.1,
+            Ordering::Less,
+            exact(target) - exact(tolerance),
+            stats.min,
+        );
+        let (excursion, at) = if high >= low {
+            (high, high_at)
         } else {
-            (below, low_at)
+            (low, low_at)
         };
         if excursion <= exact(max) {
             return Outcome::Pass;

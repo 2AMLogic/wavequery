@@ -1222,6 +1222,234 @@ fn measure_reports_settling_time() {
 }
 
 #[test]
+fn measure_reports_overshoot_and_undershoot() {
+    let step = |name: &str, values: &[f64]| {
+        Scratch::write(
+            name,
+            raw_file(
+                "Transient Analysis",
+                &[("time", "time"), ("v(out)", "voltage")],
+                &values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| vec![Sample::Real(i as f64), Sample::Real(v)])
+                    .collect::<Vec<_>>(),
+                false,
+            ),
+        )
+    };
+    // Rises from 0 to 1, dipping below 0 on the way and ringing past 1.
+    let ring = step("ring.raw", &[0.0, 0.0, -0.5, 1.25, 0.875, 1.0]);
+    let args = ["measure", &ring.arg(), "--signal", "v(out)"];
+    let (text, page) = ok(&with(&args, &["--overshoot"]));
+    let tail = concat!(
+        r#""overshoot":{"initial_level":0.0,"final_level":1.0,"#,
+        r#""overshoot":{"amount":0.25,"fraction":0.25,"at":3.0},"#,
+        r#""undershoot":{"amount":0.5,"fraction":0.5,"at":2.0},"reason":null}}"#
+    );
+    let expected = format!(r#""rms":{},{}"#, page["rms"], tail);
+    assert!(text.ends_with(&format!("{expected}\n")), "{text}");
+    assert_eq!(page["overshoot"]["reason"], Value::Null);
+    // The key appears only on request.
+    let (text, _) = ok(&args);
+    assert!(!text.contains("overshoot"), "{text}");
+    let (text, _) = ok(&with(
+        &args,
+        &["--settling-target", "1", "--settling-tol", "0.1"],
+    ));
+    assert!(!text.contains("overshoot"), "{text}");
+    let (text, page) = ok(&with(
+        &args,
+        &[
+            "--settling-target",
+            "1",
+            "--settling-tol",
+            "0.1",
+            "--overshoot",
+        ],
+    ));
+    assert!(
+        text.contains(r#""settling_time":4.2,"overshoot":{"#),
+        "{text}"
+    );
+    assert_eq!(page["settling_time"], 4.2);
+
+    // Explicit levels; a falling step from 1 to 0 is the mirror image.
+    let (_, page) = ok(&with(
+        &args,
+        &["--overshoot", "--initial", "1", "--final", "0"],
+    ));
+    assert_eq!(
+        page["overshoot"],
+        json!({
+            "initial_level": 1.0,
+            "final_level": 0.0,
+            "overshoot": {"amount": 0.5, "fraction": 0.5, "at": 2.0},
+            "undershoot": {"amount": 0.25, "fraction": 0.25, "at": 3.0},
+            "reason": null,
+        })
+    );
+    // Levels from the window ends, which here are 0 and 0.875.
+    let (_, page) = ok(&with(&args, &["--overshoot", "--start", "1", "--end", "4"]));
+    assert_eq!(page["overshoot"]["initial_level"], 0.0);
+    assert_eq!(page["overshoot"]["final_level"], 0.875);
+    close(&page["overshoot"]["overshoot"]["amount"], 0.375);
+    close(&page["overshoot"]["overshoot"]["fraction"], 0.375 / 0.875);
+    assert_eq!(page["overshoot"]["overshoot"]["at"], 3.0);
+    close(&page["overshoot"]["undershoot"]["fraction"], 0.5 / 0.875);
+    assert_eq!(page["overshoot"]["undershoot"]["at"], 2.0);
+
+    for (values, reason) in [
+        (&[0.0, 1.0, 0.0][..], "no_step"),
+        (&[0.0, 1.0, 0.0, 0.05], "step_too_small"),
+    ] {
+        let file = step("pulse.raw", values);
+        let args = ["measure", &file.arg(), "--signal", "v(out)"];
+        let (_, page) = ok(&with(&args, &["--overshoot"]));
+        assert_eq!(
+            page["overshoot"],
+            json!({
+                "initial_level": 0.0,
+                "final_level": values[values.len() - 1],
+                "overshoot": null,
+                "undershoot": null,
+                "reason": reason,
+            })
+        );
+        // Explicit levels step where the window ends do not.
+        let (_, page) = ok(&with(
+            &args,
+            &["--overshoot", "--initial", "0", "--final", "0.5"],
+        ));
+        assert_eq!(page["overshoot"]["reason"], Value::Null);
+        assert_eq!(page["overshoot"]["overshoot"]["amount"], 0.5);
+        assert_eq!(page["overshoot"]["overshoot"]["fraction"], 1.0);
+        assert_eq!(page["overshoot"]["overshoot"]["at"], 1.0);
+        let (_, page) = ok(&with(
+            &args,
+            &["--overshoot", "--initial", "0.5", "--final", "0.5"],
+        ));
+        assert_eq!(page["overshoot"]["reason"], "no_step");
+    }
+
+    // A VCD real variable, with a peak on each interpolated window edge.
+    let file = real_ramps();
+    let ramps = ["measure", &file.arg(), "--signal", "q", "--overshoot"];
+    let (_, page) = ok(&with(
+        &ramps,
+        &[
+            "--initial",
+            "9",
+            "--final",
+            "0",
+            "--start",
+            "20.5",
+            "--end",
+            "29",
+        ],
+    ));
+    assert_eq!(page["overshoot"]["undershoot"]["at"], 20.5);
+    assert_eq!(page["overshoot"]["undershoot"]["amount"], 0.5);
+    close(&page["overshoot"]["undershoot"]["fraction"], 0.5 / 9.0);
+    assert_eq!(
+        page["overshoot"]["overshoot"],
+        json!({"amount": 0.0, "fraction": 0.0, "at": null})
+    );
+    let (_, page) = ok(&with(
+        &ramps,
+        &[
+            "--initial",
+            "10",
+            "--final",
+            "5",
+            "--start",
+            "20",
+            "--end",
+            "25.5",
+        ],
+    ));
+    assert_eq!(page["overshoot"]["overshoot"]["at"], 25.5);
+    assert_eq!(page["overshoot"]["overshoot"]["amount"], 0.5);
+    assert_eq!(page["overshoot"]["undershoot"]["at"], Value::Null);
+    // The levels at the window ends of a monotonic ramp give no excursions.
+    let (_, page) = ok(&with(&ramps, &["--start", "2.5", "--end", "12"]));
+    assert_eq!(page["start"], 2.5);
+    assert_eq!(page["overshoot"]["initial_level"], 0.5);
+    assert_eq!(page["overshoot"]["final_level"], 10.0);
+    assert_eq!(
+        page["overshoot"]["overshoot"],
+        json!({"amount": 0.0, "fraction": 0.0, "at": null})
+    );
+
+    let help = String::from_utf8(wq(&["--help"]).stdout).expect("UTF-8");
+    assert!(help.contains("[--overshoot [--initial <v> --final <v>]]"));
+
+    for (extra, status, code, message) in [
+        (
+            vec!["--initial", "0"],
+            2,
+            "invalid_arguments",
+            "`--initial` and `--final` go together",
+        ),
+        (
+            vec!["--final", "1"],
+            2,
+            "invalid_arguments",
+            "`--initial` and `--final` go together",
+        ),
+        (
+            vec!["--initial", "0", "--final", "1"],
+            2,
+            "invalid_arguments",
+            "`--initial` and `--final` go with `--overshoot`",
+        ),
+        (
+            vec!["--overshoot=1"],
+            2,
+            "invalid_arguments",
+            "`--overshoot` takes no value",
+        ),
+        (
+            vec!["--overshoot", "--initial", "x", "--final", "1"],
+            2,
+            "invalid_arguments",
+            "`--initial` expects a number, got `x`",
+        ),
+        (
+            vec!["--overshoot", "--initial", "nan", "--final", "1"],
+            1,
+            "invalid_measurement",
+            "`v(out)` of `<file>`: level NaN must be finite",
+        ),
+        (
+            vec!["--overshoot", "--initial", "0", "--final", "inf"],
+            1,
+            "invalid_measurement",
+            "`v(out)` of `<file>`: level inf must be finite",
+        ),
+    ] {
+        assert_eq!(
+            err(&with(&args, &extra), status, code),
+            message.replace("<file>", &ring.arg()),
+            "{extra:?}"
+        );
+    }
+    let slew = ["slew", &file.arg(), "--signal", "q"];
+    assert_eq!(
+        err(&with(&slew, &["--overshoot"]), 2, "invalid_arguments"),
+        "`slew` takes no `--overshoot`"
+    );
+    assert_eq!(
+        err(
+            &with(&slew, &["--initial", "0", "--final", "1"]),
+            2,
+            "invalid_arguments"
+        ),
+        "`slew` takes no `--initial`"
+    );
+}
+
+#[test]
 fn names_resolve_exactly_and_are_never_guessed() {
     let file = Scratch::write(
         "dotted.vcd",
