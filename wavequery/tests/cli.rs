@@ -3,8 +3,9 @@
 
 mod common;
 
-use common::{close, counter_trace, raw_file, Sample, Scratch};
+use common::{assert_json_text_close, close, counter_trace, raw_file, Sample, Scratch};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const DC_TITLE: &str = "wavequery dc fixture: source swept from 0 v to 1 v";
@@ -1879,6 +1880,7 @@ fn every_verb_runs_on_every_supported_combination() {
             "crossings",
             "measure",
             "slew",
+            "ac",
         ] {
             let mut args = vec![verb, file.as_str()];
             let analog = matches!(verb, "crossings" | "measure" | "slew");
@@ -1896,12 +1898,14 @@ fn every_verb_runs_on_every_supported_combination() {
                 "crossings" => {
                     args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
                 }
-                "measure" | "slew" => args.extend(["--signal", "v(in)"].iter().copied()),
+                "measure" | "slew" | "ac" => args.extend(["--signal", "v(in)"].iter().copied()),
                 _ => {}
             }
             let output = wq(&args);
             let unread = verb == "transitions" || verb == "activity";
-            let refused = unread || (complex && analog);
+            // The first plot of a multi-plot file is the AC one.
+            let no_frequency_scale = verb == "ac" && !(complex || name.starts_with("multi_"));
+            let refused = unread || (complex && analog) || no_frequency_scale;
             assert_eq!(
                 output.status.code(),
                 Some(i32::from(refused)),
@@ -1913,7 +1917,7 @@ fn every_verb_runs_on_every_supported_combination() {
                     serde_json::from_slice(&output.stderr).expect("JSON diagnostic");
                 assert_eq!(
                     diagnostic["error"]["code"],
-                    if unread {
+                    if unread || no_frequency_scale {
                         "unsupported"
                     } else {
                         "complex_signal"
@@ -2280,6 +2284,7 @@ fn invalid_options_are_usage_errors() {
         "measure",
         "delay",
         "margin",
+        "ac",
     ] {
         assert!(help.contains(verb), "{verb}");
     }
@@ -5080,4 +5085,471 @@ fn readme_example_of_activity_matches() {
         .replace("hand.vcd", &file)
         + "\n"
     );
+}
+
+/// A sample of `db` dB at `deg` degrees.
+fn polar(db: f64, deg: f64) -> Sample {
+    let radians = deg * std::f64::consts::PI / 180.0;
+    let magnitude = 10f64.powf(db / 20.0);
+    Sample::Complex(magnitude * radians.cos(), magnitude * radians.sin())
+}
+
+/// An AC plot of `v(out)` and `v(in)` at each `(frequency, v(out), v(in))`.
+fn ac_file(name: &str, points: &[(f64, Sample, Sample)]) -> Scratch {
+    let points: Vec<Vec<Sample>> = points
+        .iter()
+        .map(|&(at, out, input)| vec![Sample::Complex(at, 0.0), out, input])
+        .collect();
+    Scratch::write(
+        name,
+        raw_file(
+            "AC Analysis",
+            &[
+                ("frequency", "frequency"),
+                ("v(out)", "voltage"),
+                ("v(in)", "voltage"),
+            ],
+            &points,
+            false,
+        ),
+    )
+}
+
+const ONE: Sample = Sample::Complex(1.0, 0.0);
+const CORNER: f64 = 1.0 / (2.0 * std::f64::consts::PI * 1e3 * 1e-6);
+
+#[test]
+fn ac_measures_the_corner_fixture_in_a_fixed_field_order() {
+    let file = fixture("ac_corner_ascii.raw");
+    let (text, page) = ok(&["ac", &file, "--signal", "v(out)"]);
+    assert_json_text_close(
+        &text,
+        &concat!(
+            r#"{"format":"raw","file":"FILE","plot":{"index":0,"plotname":"AC Analysis"},"scale":{"name":"frequency","kind":"frequency"},"#,
+            r#""signal":"v(out)","reference":null,"loop_gain":"inverted","limit":1000,"points":151,"start":1.0,"end":1000.000000000011,"#,
+            r#""gain":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"#,
+            r#""peak":{"at":1.0,"db":-0.00017144920495022439,"phase_deg":-0.3599952627020995,"reason":null},"#,
+            r#""bandwidth":{"level_db":-3.010471405844762,"lower":{"at":null,"edge":null,"reason":"below_sweep"},"upper":{"at":159.1474109161303,"edge":"falling","reason":null},"hz":null,"reason":"below_sweep"},"#,
+            r#""phase_margin":{"unity_hz":null,"deg":null,"reason":"no_unity_crossing"},"#,
+            r#""gain_margin":{"phase_crossover_hz":null,"db":null,"reason":"no_phase_crossover"},"#,
+            r#""unwrap":{"max_step_deg":1.3189336439649537,"half_turns":0},"edges":[{"at":159.1474109161303,"edge":"falling"}],"unity_crossings":[],"truncated":false}"#,
+            "\n"
+        )
+        .replace("FILE", &file),
+    );
+    // The upper edge is the corner of the RC: 1 / (2πRC). The sweep is 50
+    // points per decade, so the edge is interpolated within h²/8 = 8.3e-5
+    // in ln f of it.
+    let h = std::f64::consts::LN_10 / 50.0;
+    let at = page["bandwidth"]["upper"]["at"].as_f64().unwrap();
+    assert!(((at - CORNER) / CORNER).abs() < h * h / 8.0, "{at}");
+    // The binary payload of the same run agrees.
+    let (_, binary) = ok(&["ac", &fixture("ac_corner_binary.raw"), "--signal", "v(out)"]);
+    assert!(((binary["bandwidth"]["upper"]["at"].as_f64().unwrap() - at) / at).abs() < 1e-9);
+
+    // At the corner the gain is half power at -45 degrees.
+    let (_, page) = ok(&[
+        "ac",
+        &file,
+        "--signal",
+        "v(out)",
+        "--at",
+        "159.15494309189535",
+    ]);
+    let db = page["gain"]["db"].as_f64().unwrap();
+    assert!((db + 3.010_299_956_639_812).abs() < 1e-3, "{db}");
+    let phase = page["gain"]["phase_deg"].as_f64().unwrap();
+    assert!((phase + 45.0).abs() < 0.01, "{phase}");
+    assert_eq!(page["gain"]["reason"], Value::Null);
+    // A frequency outside the sweep is not extrapolated; the rest stays.
+    let (_, page) = ok(&["ac", &file, "--signal", "v(out)", "--at", "2e3"]);
+    assert_eq!(
+        page["gain"],
+        json!({"at": 2000.0, "db": null, "phase_deg": null, "reason": "outside_sweep"})
+    );
+    assert!(page["bandwidth"]["upper"]["at"].is_number());
+}
+
+#[test]
+fn ac_divides_by_a_reference_and_interpolates_in_log_frequency() {
+    // v(in) is 2 at 10 degrees at both samples: the ratio is 6 dB lower
+    // and 10 degrees behind v(out) everywhere.
+    let reference = polar(6.020599913279624, 10.0);
+    let file = ac_file(
+        "ac.raw",
+        &[
+            (10.0, polar(-1.0, 0.0), reference),
+            (100.0, polar(-21.0, -90.0), reference),
+        ],
+    );
+    let path = file.arg();
+    let args = ["ac", &path, "--signal", "v(out)", "--reference", "v(in)"];
+    let (text, page) = ok(&with(&args, &["--at", "31.622776601683793"]));
+    assert!(
+        text.contains(r#""reference":"v(in)","loop_gain":"#),
+        "{text}"
+    );
+    // Half a decade in ln f is halfway in dB and in phase: -11 dB and -45
+    // degrees before the reference, where an interpolation in frequency
+    // would give -5.8 dB. The upper edge is where 3.01 dB of the 20 dB
+    // fall from the peak has gone: a sixth of the way in ln f.
+    close(&page["gain"]["db"], -17.020599913279624);
+    close(&page["gain"]["phase_deg"], -55.0);
+    close(&page["peak"]["db"], -7.020599913279624);
+    close(&page["peak"]["phase_deg"], -10.0);
+    close(&page["bandwidth"]["upper"]["at"], 14.142135623730951);
+    let (_, page) = ok(&with(&args, &["--at", "10"]));
+    close(&page["gain"]["db"], -7.020599913279624);
+    close(&page["gain"]["phase_deg"], -10.0);
+    // Without the reference, the signal itself is the response.
+    let (_, page) = ok(&with(&args[..4], &["--at", "10"]));
+    assert_eq!(page["reference"], Value::Null);
+    close(&page["gain"]["db"], -1.0);
+    close(&page["gain"]["phase_deg"], 0.0);
+}
+
+#[test]
+fn ac_lists_every_unity_crossing_and_the_first_controls_the_margin() {
+    let gains = [-2.0, -5.0, 10.0, -2.0, 8.0, -10.0];
+    let phases = [170.0, 140.0, 110.0, 80.0, 50.0, 20.0];
+    let points: Vec<(f64, Sample, Sample)> = gains
+        .iter()
+        .zip(phases)
+        .enumerate()
+        .map(|(index, (&db, deg))| ((1 << index) as f64, polar(db, deg), ONE))
+        .collect();
+    let file = ac_file("ac.raw", &points);
+    let path = file.arg();
+    let args = ["ac", &path, "--signal", "v(out)"];
+    let (text, page) = ok(&args);
+    assert!(text.contains(r#""loop_gain":"inverted""#), "{text}");
+    let edges = |page: &Value, key: &str| -> Vec<String> {
+        page[key]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|row| row["edge"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        edges(&page, "unity_crossings"),
+        ["rising", "falling", "rising", "falling"]
+    );
+    // The scalar is the first crossing: a third of the way from 2 Hz to
+    // 4 Hz in ln f, where the phase has moved a third of the way from
+    // 140 to 110 degrees.
+    let first = &page["unity_crossings"][0];
+    close(&first["at"], 2.5198420997897464);
+    close(&first["phase_deg"], 130.0);
+    close(&first["phase_margin_deg"], 130.0);
+    assert_eq!(page["phase_margin"]["unity_hz"], first["at"]);
+    assert_eq!(page["phase_margin"]["deg"], first["phase_margin_deg"]);
+    assert_eq!(page["phase_margin"]["reason"], Value::Null);
+    // The band around the 10 dB peak at 4 Hz is bounded by the edges on
+    // either side of it.
+    assert_eq!(
+        edges(&page, "edges"),
+        ["rising", "falling", "rising", "falling"]
+    );
+    assert_eq!(page["bandwidth"]["lower"]["edge"], "rising");
+    assert_eq!(page["bandwidth"]["upper"]["edge"], "falling");
+    let (lower, upper) = (
+        page["bandwidth"]["lower"]["at"].as_f64().unwrap(),
+        page["bandwidth"]["upper"]["at"].as_f64().unwrap(),
+    );
+    assert!(2.0 < lower && lower < 4.0 && 4.0 < upper && upper < 8.0);
+    close(&page["bandwidth"]["hz"], upper - lower);
+    // With the inversion removed, the critical axis is at -180 degrees.
+    let (_, page) = ok(&with(&args, &["--loop-gain", "direct"]));
+    assert_eq!(page["loop_gain"], "direct");
+    close(&page["phase_margin"]["deg"], -50.0);
+    close(&page["unity_crossings"][0]["phase_margin_deg"], -50.0);
+    // A gain margin needs the phase to reach the axis: here it never does.
+    assert_eq!(page["gain_margin"]["reason"], "no_phase_crossover");
+}
+
+#[test]
+fn ac_caps_the_lists_but_not_the_scalars() {
+    // The gain flips between +5 and -5 dB at every sample: 2000 edges and
+    // as many unity-gain crossings, with the phase falling one degree a
+    // sample.
+    let points: Vec<(f64, Sample, Sample)> = (0..2001)
+        .map(|index| {
+            (
+                1.0 + index as f64,
+                polar(if index % 2 == 0 { 5.0 } else { -5.0 }, -(index as f64)),
+                ONE,
+            )
+        })
+        .collect();
+    let file = ac_file("ac_many.raw", &points);
+    let path = file.arg();
+    let args = ["ac", &path, "--signal", "v(out)"];
+    let (_, whole) = ok(&with(&args, &["--limit", "4000"]));
+    for key in ["edges", "unity_crossings"] {
+        assert_eq!(whole[key].as_array().unwrap().len(), 2000, "{key}");
+    }
+    assert_eq!(whole["truncated"], false);
+    // The default limit is 1000.
+    let (_, page) = ok(&args);
+    for key in ["edges", "unity_crossings"] {
+        assert_eq!(page[key].as_array().unwrap().len(), 1000, "{key}");
+    }
+    assert_eq!(page["truncated"], true);
+    for key in ["bandwidth", "phase_margin", "gain_margin"] {
+        assert_eq!(page[key], whole[key]);
+    }
+    for (limit, kept, truncated) in [
+        ("2", 2, true),
+        ("1999", 1999, true),
+        ("2000", 2000, false),
+        ("0", 0, true),
+    ] {
+        let (_, page) = ok(&with(&args, &["--limit", limit]));
+        assert_eq!(page["limit"], limit.parse::<u64>().unwrap());
+        for key in ["edges", "unity_crossings"] {
+            let list = page[key].as_array().unwrap();
+            assert_eq!(list.len(), kept, "{key} at limit {limit}");
+            for (shown, full) in list.iter().zip(whole[key].as_array().unwrap()) {
+                assert_eq!(shown, full);
+            }
+        }
+        assert_eq!(page["truncated"], truncated, "limit {limit}");
+        // The scalars cover the whole sweep whatever the cap.
+        for key in [
+            "gain",
+            "peak",
+            "bandwidth",
+            "phase_margin",
+            "gain_margin",
+            "unwrap",
+        ] {
+            assert_eq!(page[key], whole[key], "{key} at limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn ac_says_why_a_measurement_is_unavailable() {
+    // The three-point fixture ends before its corner: the gain and the peak
+    // are measured, no edge and no crossing is.
+    let file = fixture("ac_ascii.raw");
+    let (_, page) = ok(&["ac", &file, "--signal", "v(out)"]);
+    assert_eq!(
+        page["bandwidth"],
+        json!({
+            "level_db": -3.010471405844762,
+            "lower": {"at": null, "edge": null, "reason": "below_sweep"},
+            "upper": {"at": null, "edge": null, "reason": "above_sweep"},
+            "hz": null, "reason": "below_sweep"
+        })
+    );
+    assert!(page["gain"]["db"].as_f64().unwrap() < 0.0);
+    assert_eq!(page["peak"]["at"], 1.0);
+    assert_eq!(page["edges"], json!([]));
+    assert_eq!(page["unity_crossings"], json!([]));
+    assert_eq!(
+        page["phase_margin"],
+        json!({"unity_hz": null, "deg": null, "reason": "no_unity_crossing"})
+    );
+    assert_eq!(
+        page["gain_margin"],
+        json!({"phase_crossover_hz": null, "db": null, "reason": "no_phase_crossover"})
+    );
+
+    // A single point gives its gain and peak and nothing interpolated.
+    let file = ac_file("ac_one.raw", &[(1000.0, Sample::Complex(3.0, 4.0), ONE)]);
+    let path = file.arg();
+    let (text, page) = ok(&["ac", &path, "--signal", "v(out)"]);
+    close(&page["gain"]["db"], 13.979400086720375);
+    close(&page["gain"]["phase_deg"], 53.13010235415598);
+    assert_eq!(page["gain"]["reason"], Value::Null);
+    assert_eq!(page["peak"], page["gain"]);
+    assert_eq!(
+        (
+            page["points"].as_u64(),
+            page["start"].as_f64(),
+            page["end"].as_f64()
+        ),
+        (Some(1), Some(1000.0), Some(1000.0))
+    );
+    assert_eq!(page["bandwidth"]["lower"]["reason"], "below_sweep");
+    assert_eq!(page["bandwidth"]["upper"]["reason"], "above_sweep");
+    assert_eq!(page["bandwidth"]["hz"], Value::Null);
+    assert_eq!(page["phase_margin"]["reason"], "no_unity_crossing");
+    assert_eq!(page["gain_margin"]["reason"], "no_phase_crossover");
+    assert_eq!(
+        page["unwrap"],
+        json!({"max_step_deg": 0.0, "half_turns": 0})
+    );
+    assert!(
+        text.contains(r#""edges":[],"unity_crossings":[],"truncated":false}"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn ac_refuses_what_it_cannot_measure() {
+    let counter = Scratch::write("counter.vcd", counter_trace(4));
+    assert_eq!(
+        err(
+            &["ac", &counter.arg(), "--signal", "top.monitor"],
+            1,
+            "unsupported"
+        ),
+        format!(
+            "`ac` reads a SPICE rawfile plot with a frequency scale; `{}` is a VCD file",
+            counter.arg()
+        )
+    );
+    let tran = fixture("tran_ascii.raw");
+    assert_eq!(
+        err(&["ac", &tran, "--signal", "v(out)"], 1, "unsupported"),
+        format!("`ac` needs a plot with a frequency scale; plot 0 of `{tran}` scales by `time`")
+    );
+    let multi = fixture("multi_ascii.raw");
+    let message = err(
+        &[
+            "ac",
+            &multi,
+            "--signal",
+            "v(in)",
+            "--plot",
+            "Transient Analysis",
+        ],
+        1,
+        "unsupported",
+    );
+    assert!(
+        message.contains(&format!("plot 2 of `{multi}` scales by `time`")),
+        "{message}"
+    );
+    err(
+        &["ac", &fixture("ac_ascii.raw"), "--signal", "v(nope)"],
+        1,
+        "unknown_signal",
+    );
+
+    let file = ac_file(
+        "ac_zero.raw",
+        &[(1.0, ONE, ONE), (2.0, ONE, Sample::Complex(0.0, 0.0))],
+    );
+    let path = file.arg();
+    let args = ["ac", &path, "--signal", "v(out)", "--reference", "v(in)"];
+    assert_eq!(
+        err(&args, 1, "invalid_waveform"),
+        format!("`v(out)` of `{path}` plot 0: the reference at sample 1 is zero, so the ratio is undefined")
+    );
+    // A zero frequency has no logarithm, and a plot without samples nothing
+    // to measure.
+    let file = ac_file("ac_zero_hz.raw", &[(1.0, ONE, ONE), (0.0, ONE, ONE)]);
+    let zero = file.arg();
+    assert_eq!(
+        err(&["ac", &zero, "--signal", "v(out)"], 1, "invalid_waveform"),
+        format!("`v(out)` of `{zero}` plot 0: frequency at sample 1 is not positive")
+    );
+    let file = ac_file("ac_empty.raw", &[]);
+    let empty = file.arg();
+    assert_eq!(
+        err(&["ac", &empty, "--signal", "v(out)"], 1, "invalid_window"),
+        format!("`v(out)` of `{empty}` holds no samples to measure")
+    );
+
+    let file = ac_file("ac.raw", &[(1.0, ONE, ONE), (2.0, ONE, ONE)]);
+    let path = file.arg();
+    let base = ["ac", &path, "--signal", "v(out)"];
+    assert_eq!(
+        err(&["ac", &path], 2, "invalid_arguments"),
+        "`ac` needs `--signal`"
+    );
+    for (extra, message) in [
+        (
+            vec!["--at", "0"],
+            "`--at` expects a finite positive number, got `0`",
+        ),
+        (
+            vec!["--at", "-1"],
+            "`--at` expects a finite positive number, got `-1`",
+        ),
+        (
+            vec!["--at", "nan"],
+            "`--at` expects a finite positive number, got `nan`",
+        ),
+        (
+            vec!["--loop-gain", "sideways"],
+            "`--loop-gain` expects inverted or direct, got `sideways`",
+        ),
+        (vec!["--threshold", "1"], "`ac` takes no `--threshold`"),
+        (vec!["--start", "1"], "`ac` takes no `--start`"),
+        (
+            vec!["--limit", "x"],
+            "`--limit` expects a non-negative whole number, got `x`",
+        ),
+    ] {
+        assert_eq!(
+            err(&with(&base, &extra), 2, "invalid_arguments"),
+            message,
+            "{extra:?}"
+        );
+    }
+    assert_eq!(
+        err(&["ac", &path, "--reference", ""], 2, "invalid_arguments"),
+        "`--reference` needs a name"
+    );
+    // Both spellings and positions are accepted.
+    for args in [
+        vec![
+            "ac",
+            "--at=3",
+            &path,
+            "--signal=v(out)",
+            "--loop-gain=direct",
+        ],
+        vec!["--limit", "5", "ac", &path, "--signal", "v(out)"],
+    ] {
+        ok(&args);
+    }
+    let (_, page) = ok(&[
+        "ac",
+        &path,
+        "--signal",
+        "v(out)",
+        "--at=2",
+        "--loop-gain=direct",
+        "--limit=5",
+    ]);
+    assert_eq!(
+        (
+            page["gain"]["at"].as_f64(),
+            page["loop_gain"].as_str(),
+            page["limit"].as_u64()
+        ),
+        (Some(2.0), Some("direct"), Some(5))
+    );
+}
+
+#[test]
+fn readme_example_of_ac_matches() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let command = "    wq ac tests/fixtures/ac_corner_ascii.raw --signal 'v(out)'";
+    let at = readme
+        .lines()
+        .position(|line| line == command)
+        .expect("the README runs the fixture");
+    let shown = readme.lines().nth(at + 1).expect("the document follows");
+    let output = Command::new(env!("CARGO_BIN_EXE_wq"))
+        .args([
+            "ac",
+            "tests/fixtures/ac_corner_ascii.raw",
+            "--signal",
+            "v(out)",
+        ])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let printed = format!("    {}", stdout.trim_end());
+    assert_json_text_close(&printed, shown);
 }
