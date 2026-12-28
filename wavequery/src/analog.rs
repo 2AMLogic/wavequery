@@ -337,11 +337,7 @@ impl<'a> Waveform<'a> {
                 let extrema = self.exact_extrema(start, end);
                 let first = extrema.initial.to_f64().expect("finite initial level");
                 let last = extrema.final_value.to_f64().expect("finite final level");
-                let unusable = if first == last {
-                    Some(NoTransition::NoStep)
-                } else {
-                    extrema.no_step()
-                };
+                let unusable = extrema.no_step();
                 let direction: &[Edge] = if last > first {
                     &[Edge::Rising]
                 } else {
@@ -375,7 +371,8 @@ impl<'a> Waveform<'a> {
     /// [`NoTransition::NoStep`] and [`NoTransition::StepTooSmall`] rules of
     /// [`Self::transition`]. Explicit levels need not rise: a step from
     /// `initial` down to `final` is measured as the mirror image of one up.
-    /// Equal explicit levels are also `NoStep`.
+    /// Equal explicit levels are also `NoStep`. Once the window ends make a
+    /// step, the excursions are measured from their exact values.
     ///
     /// # Definitions
     ///
@@ -651,10 +648,15 @@ impl Extrema {
         }
     }
 
-    /// Compare the spans before rounding either difference. Finite extrema may
-    /// have a peak-to-peak distance larger than the greatest finite `f64`.
+    /// Whether the values at the window ends make a step, for
+    /// [`Waveform::transition`] and [`Waveform::overshoot`] alike.
+    ///
+    /// Ends that round to the same `f64` are no step, since both would be
+    /// reported as one level. The size of the step is compared before either
+    /// difference is rounded: finite extrema may have a peak-to-peak distance
+    /// larger than the greatest finite `f64`.
     fn no_step(&self) -> Option<NoTransition> {
-        if self.initial == self.final_value {
+        if self.initial.to_f64() == self.final_value.to_f64() {
             Some(NoTransition::NoStep)
         } else if (&self.final_value - &self.initial).abs()
             < rational(MIN_STEP_OF_PEAK_TO_PEAK) * (&self.max.1 - &self.min.1)
@@ -728,8 +730,8 @@ pub struct TransitionEdge {
 /// overshoot of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoTransition {
-    /// The two levels are equal: the signal has the same value at both window
-    /// ends, or the levels given to [`Waveform::overshoot`] are equal.
+    /// The two levels are equal: the values at both window ends round to the
+    /// same `f64`, or the levels given to [`Waveform::overshoot`] are equal.
     NoStep,
     /// The values at the window ends differ by less than 0.15 of the
     /// peak-to-peak value.

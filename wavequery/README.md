@@ -300,7 +300,7 @@ falling. When the window holds no complete transition, `direction` through
 
 | `reason` | Meaning |
 | -------- | ------- |
-| `no_step` | levels from the window ends, and the two are equal |
+| `no_step` | levels from the window ends, and the two round to the same number |
 | `step_too_small` | levels from the window ends, and they differ by less than 0.15 of the peak-to-peak value |
 | `neither_threshold_crossed` | neither threshold is crossed in the window |
 | `low_threshold_not_crossed` | the low threshold is not crossed |

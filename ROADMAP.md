@@ -69,9 +69,9 @@ from the command line.
 What follows from the CLI and the runner being on `main`.
 
 - Nothing approved is waiting. Overshoot and undershoot (#89) joined
-  propagation delay and setup and hold margin (#81, closed by #85) on `main`:
-  `wq measure --overshoot`, `wq delay` and `wq margin` report each beside its
-  assertion check.
+  propagation delay and setup and hold margin (#81, closed by #85) on `main`.
+  `wq measure --overshoot` and `wq delay` report a number beside the matching
+  assertion check; `wq margin` is a CLI measurement with no assertion check.
 
 ## Later
 

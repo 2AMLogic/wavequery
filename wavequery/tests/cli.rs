@@ -1469,6 +1469,24 @@ fn measure_overshoot_uses_exact_window_edges_and_levels() {
 }
 
 #[test]
+fn measure_overshoot_and_slew_agree_on_whether_a_window_holds_a_step() {
+    let pulse = Scratch::write(
+        "pulse.vcd",
+        "$var real 64 ! q $end $enddefinitions $end \
+         #0 r1 ! #1 r1.0000000000000002 ! #2 r1 !",
+    );
+    // Both ends round to 1.0, although their exact values differ.
+    for end in ["1.75", "1.875"] {
+        let file = pulse.arg();
+        let window = [file.as_str(), "--signal", "q", "--end", end];
+        let (_, measured) = ok(&[&["measure"], &window[..], &["--overshoot"]].concat());
+        let (_, slewed) = ok(&[&["slew"], &window[..]].concat());
+        assert_eq!(measured["overshoot"]["reason"], "no_step", "end {end}");
+        assert_eq!(slewed["reason"], "no_step", "end {end}");
+    }
+}
+
+#[test]
 fn measure_overshoot_respects_a_decimal_vcd_end() {
     let decimal = Scratch::write(
         "decimal.vcd",
