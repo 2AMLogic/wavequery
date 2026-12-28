@@ -1070,6 +1070,7 @@ fn edge_measurements_reject_a_port_with_skipped_values() {
     for args in [
         &["sample", &file, "--clock", "top.clk", "--signals", "top.w"][..],
         &["period", &file, "--signal", "top.clk"],
+        &["period", &file, "--signal", "top.clk", "--minus", "top.w"],
         &[
             "delay",
             &file,

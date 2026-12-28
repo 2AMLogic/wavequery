@@ -1,6 +1,6 @@
 //! The single-file verbs: what each asks of a file and how the answer is shaped.
 
-use crate::args::{Bound, Delay, Margin, Selection, Side, Verb};
+use crate::args::{Bound, Delay, Margin, Pair, Selection, Side, Verb};
 use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Quantity, Sample};
 use crate::source::{in_scope, Data, Raw, Source, Vcd, VcdSelection};
@@ -13,7 +13,8 @@ use std::fmt::Display;
 use wavequery::ac::{self, LoopGain, Reason};
 use wavequery::activity::summarize;
 use wavequery::analog::{
-    self, CrossingsIter, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
+    self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
+    TransitionSpec, Waveform,
 };
 use wavequery::model::{BitRange, Logic, SignalId, SkipReason, Trace, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
@@ -62,6 +63,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Crossings {
             signal,
+            pair,
             threshold,
             edge,
             hysteresis,
@@ -72,6 +74,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             source,
             &Crossing {
                 signal,
+                pair: pair.as_ref(),
                 threshold: *threshold,
                 edge: *edge,
                 hysteresis: *hysteresis,
@@ -82,6 +85,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Measure {
             signal,
+            pair,
             start,
             end,
             settling,
@@ -89,6 +93,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         } => measure(
             source,
             signal,
+            pair.as_ref(),
             start.as_ref(),
             end.as_ref(),
             *settling,
@@ -96,12 +101,21 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
         ),
         Verb::Slew {
             signal,
+            pair,
             start,
             end,
             spec,
-        } => slew(source, signal, start.as_ref(), end.as_ref(), spec),
+        } => slew(
+            source,
+            signal,
+            pair.as_ref(),
+            start.as_ref(),
+            end.as_ref(),
+            spec,
+        ),
         Verb::Period {
             signal,
+            pair,
             threshold,
             hysteresis,
             edge,
@@ -111,6 +125,7 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             source,
             &PeriodQuery {
                 signal,
+                pair: pair.as_ref(),
                 threshold: *threshold,
                 hysteresis: *hysteresis,
                 edge: *edge,
@@ -456,6 +471,12 @@ struct Crossings<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     signal: String,
+    /// The second signal of a pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    /// How the pair is combined, `difference` or `mean`; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
     threshold: Number,
     edge: Edge,
     hysteresis: Number,
@@ -474,6 +495,12 @@ struct Measure<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     signal: String,
+    /// The second signal of a pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    /// How the pair is combined, `difference` or `mean`; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
     start: Coordinate,
     end: Coordinate,
     min: Number,
@@ -516,6 +543,12 @@ struct Slew<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     signal: String,
+    /// The second signal of a pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    /// How the pair is combined, `difference` or `mean`; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
     start: Coordinate,
     end: Coordinate,
     low_level: Number,
@@ -539,6 +572,12 @@ struct Period<'a> {
     #[serde(flatten)]
     context: Context<'a>,
     signal: String,
+    /// The second signal of a pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    /// How the pair is combined, `difference` or `mean`; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
     /// `null` for a one-bit signal, as `hysteresis` is.
     threshold: Option<Number>,
     hysteresis: Option<Number>,
@@ -604,6 +643,12 @@ struct DelayReport<'a> {
 struct SideOut {
     index: usize,
     name: String,
+    /// The second signal of a pair; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    /// How the pair is combined, `difference` or `mean`; absent for one signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
     edge: Edge,
     /// `null` for a one-bit signal.
     threshold: Option<Number>,
@@ -1162,9 +1207,109 @@ fn transitions<'a>(
     }))
 }
 
+/// The signals a report names: one, or one combined with another.
+#[derive(Clone)]
+struct Subject {
+    /// The `--signal` the query names.
+    signal: String,
+    /// The second signal of a pair, which `combine` says how the first is
+    /// combined with; both absent for one signal.
+    with: Option<String>,
+    combine: Option<Combine>,
+}
+
+/// The samples of `signal` for `verb`, with those of the second signal of
+/// its `pair`: what the analog verbs measure.
+enum Waves<'a> {
+    One(Wave<'a>),
+    Pair { first: Wave<'a>, second: Wave<'a> },
+}
+
+/// Resolves the signal a measurement runs on, alone or with the second
+/// signal of `pair`. Both must be real, in the one selected plot.
+fn resolve<'a>(
+    source: &'a Source,
+    verb: &str,
+    signal: &str,
+    pair: Option<&Pair>,
+) -> Result<(Subject, Waves<'a>), Diagnostic> {
+    let (name, wave) = waveform(source, verb, signal)?;
+    let Some(pair) = pair else {
+        return Ok((
+            Subject {
+                signal: name,
+                with: None,
+                combine: None,
+            },
+            Waves::One(wave),
+        ));
+    };
+    let (with, second) = waveform(source, verb, &pair.other)?;
+    Ok((
+        Subject {
+            signal: name,
+            with: Some(with),
+            combine: Some(pair.combine),
+        },
+        Waves::Pair {
+            first: wave,
+            second,
+        },
+    ))
+}
+
+/// `first` combined with `second` as `subject` says, over the overlap of
+/// their sampled ranges.
+fn paired(
+    source: &Source,
+    subject: &Subject,
+    first: &Wave<'_>,
+    second: &Wave<'_>,
+) -> Result<analog::Pair, Diagnostic> {
+    let combine = subject.combine.expect("a pair combines");
+    let (time, value) = first.parts();
+    let first = Waveform::new(time, value)
+        .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+    let (time, value) = second.parts();
+    let second_name = subject.with.as_deref().expect("a pair names two");
+    let second = Waveform::new(time, value)
+        .map_err(|error| analog_failure(second_name, &source.file, error))?;
+    first.pair(&second, combine).map_err(|error| match error {
+        error @ analog::Error::NoOverlap { .. } => Code::InvalidWindow.with(format!(
+            "`{}` and `{second_name}` of `{}`: {error}",
+            subject.signal, source.file
+        )),
+        error => analog_failure(&subject.signal, &source.file, error),
+    })
+}
+
+/// A pair is defined on the overlap of its signals only, so a window of one,
+/// which the event verbs do not otherwise hold to the samples, must lie in it.
+fn pair_window(
+    source: &Source,
+    subject: &Subject,
+    time: &[f64],
+    (start, end): (Option<f64>, Option<f64>),
+    (lower, upper): (&Option<AnalogBound>, &Option<AnalogBound>),
+) -> Result<(), Diagnostic> {
+    let (Some(&first), Some(&last), Some(start), Some(end)) =
+        (time.first(), time.last(), start, end)
+    else {
+        return Ok(());
+    };
+    if TimeBound::Binary(first) <= measurement_bound(start, lower.as_ref())
+        && measurement_bound(end, upper.as_ref()) <= TimeBound::Binary(last)
+    {
+        return Ok(());
+    }
+    let error = analog::Error::Window { start, end };
+    Err(analog_failure(&subject.signal, &source.file, error))
+}
+
 /// What `crossings` searches for: the signal, the level and its band.
 struct Crossing<'a> {
     signal: &'a str,
+    pair: Option<&'a Pair>,
     threshold: f64,
     edge: Edge,
     hysteresis: f64,
@@ -1174,19 +1319,41 @@ struct Crossing<'a> {
 }
 
 fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'a>, Diagnostic> {
+    let (subject, waves) = resolve(source, "crossings", crossing.signal, crossing.pair)?;
+    match waves {
+        Waves::One(wave) => {
+            let (time, value) = wave.parts();
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            crossings_on(source, &waveform, &subject, crossing)
+        }
+        Waves::Pair { first, second } => {
+            let pair = paired(source, &subject, &first, &second)?;
+            let samples = pair.samples();
+            let waveform = pair
+                .waveform(&samples)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            crossings_on(source, &waveform, &subject, crossing)
+        }
+    }
+}
+
+fn crossings_on<'a, S: analog::Sample>(
+    source: &'a Source,
+    waveform: &Waveform<'_, S>,
+    subject: &Subject,
+    crossing: &Crossing<'_>,
+) -> Result<Report<'a>, Diagnostic> {
     let Crossing {
-        signal: name,
         threshold,
         edge,
         hysteresis,
         start,
         end,
         limit,
+        ..
     } = *crossing;
-    let (signal, wave) = waveform(source, "crossings", name)?;
-    let (time, value) = wave.parts();
-    let waveform =
-        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    let time = waveform.time();
     let (lower, upper) = analog_bounds(source, start, end)?;
     let start = lower
         .as_ref()
@@ -1199,12 +1366,15 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
+    if subject.with.is_some() {
+        pair_window(source, subject, time, (start, end), (&lower, &upper))?;
+    }
     let mut search = waveform
         .crossings(threshold)
         .edge(edge)
         .hysteresis(hysteresis)
         .iter()
-        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+        .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
     let bounds = [lower.as_ref(), upper.as_ref()];
     let (hits, truncated) = hits_in_window(
@@ -1219,7 +1389,9 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
         .collect::<Result<Vec<_>, Diagnostic>>()?;
     Ok(Report::Crossings(Crossings {
         context: source.context(),
-        signal,
+        signal: subject.signal.clone(),
+        with: subject.with.clone(),
+        combine: subject.combine,
         threshold: Number(threshold),
         edge,
         hysteresis: Number(hysteresis),
@@ -1237,12 +1409,12 @@ fn crossings<'a>(source: &'a Source, crossing: &Crossing<'_>) -> Result<Report<'
 /// inside the window. A hit equal to `upper` does not end it, because two
 /// hits can share a timestamp. Hits before `lower` are still consumed, since
 /// the hysteresis state of earlier samples is part of the search.
-fn hits_in_window(
-    mut next: impl FnMut() -> Option<analog::EventTime>,
+fn hits_in_window<S: analog::Sample>(
+    mut next: impl FnMut() -> Option<EventTime<S>>,
     lower: Option<&AnalogBound>,
     upper: Option<&AnalogBound>,
     limit: usize,
-) -> (Vec<analog::EventTime>, bool) {
+) -> (Vec<EventTime<S>>, bool) {
     let mut hits = Vec::new();
     while let Some(hit) = next() {
         if upper.is_some_and(|b| b.compare_event(hit).is_gt()) {
@@ -1261,21 +1433,48 @@ fn hits_in_window(
 fn measure<'a>(
     source: &'a Source,
     name: &str,
+    pair: Option<&Pair>,
     start: Option<&Bound>,
     end: Option<&Bound>,
     settling: Option<(f64, f64)>,
     overshoot: Option<Option<(f64, f64)>>,
 ) -> Result<Report<'a>, Diagnostic> {
-    let (signal, wave) = waveform(source, "measure", name)?;
+    let (subject, waves) = resolve(source, "measure", name, pair)?;
+    match waves {
+        Waves::One(wave) => {
+            let (time, value) = wave.parts();
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            measure_on(source, &waveform, &subject, start, end, settling, overshoot)
+        }
+        Waves::Pair { first, second } => {
+            let pair = paired(source, &subject, &first, &second)?;
+            let samples = pair.samples();
+            let waveform = pair
+                .waveform(&samples)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            measure_on(source, &waveform, &subject, start, end, settling, overshoot)
+        }
+    }
+}
+
+fn measure_on<'a, S: analog::Sample>(
+    source: &'a Source,
+    waveform: &Waveform<'_, S>,
+    subject: &Subject,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+    settling: Option<(f64, f64)>,
+    overshoot: Option<Option<(f64, f64)>>,
+) -> Result<Report<'a>, Diagnostic> {
+    let signal = &subject.signal;
     let (lower, upper) = analog_bounds(source, start, end)?;
-    let (time, value) = wave.parts();
+    let time = waveform.time();
     let start = lower.as_ref().map(|b| b.real);
     let end = upper.as_ref().map(|b| b.real);
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
-    let waveform =
-        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
     let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
         return Err(Code::InvalidWindow.with(format!(
             "`{signal}` of `{}` holds no samples to measure",
@@ -1284,13 +1483,13 @@ fn measure<'a>(
     };
     let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
     for bound in [lower.as_ref(), upper.as_ref()].into_iter().flatten() {
-        bound.check_measurement(&waveform)?;
+        bound.check_measurement(waveform)?;
     }
     let from = measurement_bound(start, lower.as_ref());
     let to = measurement_bound(end, upper.as_ref());
     let stats = waveform
         .stats_in(from, to)
-        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+        .map_err(|error| analog_failure(signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
     let bounds = [lower.as_ref(), upper.as_ref()];
     let reported_start = reported_bound(vcd, start, lower.as_ref());
@@ -1299,7 +1498,7 @@ fn measure<'a>(
         Some((target, tolerance)) => Some(
             waveform
                 .settling_entry_in(from, to, target, tolerance)
-                .map_err(|error| analog_failure(&signal, &source.file, error))?
+                .map_err(|error| analog_failure(signal, &source.file, error))?
                 .map(|entry| match entry {
                     SettlingEntry::WindowStart => Ok(reported_start),
                     SettlingEntry::BandEntry(event) => {
@@ -1314,7 +1513,7 @@ fn measure<'a>(
         Some(levels) => {
             let found = waveform
                 .overshoot_in(from, to, levels)
-                .map_err(|error| analog_failure(&signal, &source.file, error))?;
+                .map_err(|error| analog_failure(signal, &source.file, error))?;
             let (excursions, reason) = match found.excursions {
                 Ok(excursions) => (Some(excursions), None),
                 Err(reason) => (None, Some(reason_name(reason))),
@@ -1338,7 +1537,9 @@ fn measure<'a>(
     };
     Ok(Report::Measure(Measure {
         context: source.context(),
-        signal,
+        signal: subject.signal.clone(),
+        with: subject.with.clone(),
+        combine: subject.combine,
         start: reported_start,
         end: reported_end,
         min: Number(stats.min),
@@ -1354,20 +1555,46 @@ fn measure<'a>(
 fn slew<'a>(
     source: &'a Source,
     name: &str,
+    pair: Option<&Pair>,
     start: Option<&Bound>,
     end: Option<&Bound>,
     spec: &TransitionSpec,
 ) -> Result<Report<'a>, Diagnostic> {
-    let (signal, wave) = waveform(source, "slew", name)?;
+    let (subject, waves) = resolve(source, "slew", name, pair)?;
+    match waves {
+        Waves::One(wave) => {
+            let (time, value) = wave.parts();
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            slew_on(source, &waveform, &subject, start, end, spec)
+        }
+        Waves::Pair { first, second } => {
+            let pair = paired(source, &subject, &first, &second)?;
+            let samples = pair.samples();
+            let waveform = pair
+                .waveform(&samples)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            slew_on(source, &waveform, &subject, start, end, spec)
+        }
+    }
+}
+
+fn slew_on<'a, S: analog::Sample>(
+    source: &'a Source,
+    waveform: &Waveform<'_, S>,
+    subject: &Subject,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+    spec: &TransitionSpec,
+) -> Result<Report<'a>, Diagnostic> {
+    let signal = &subject.signal;
     let (lower, upper) = analog_bounds(source, start, end)?;
-    let (time, value) = wave.parts();
+    let time = waveform.time();
     let start = lower.as_ref().map(|b| b.real);
     let end = upper.as_ref().map(|b| b.real);
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
-    let waveform =
-        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
     let (Some(&first), Some(&last)) = (time.first(), time.last()) else {
         return Err(Code::InvalidWindow.with(format!(
             "`{signal}` of `{}` holds no samples to measure",
@@ -1377,7 +1604,7 @@ fn slew<'a>(
     let (start, end) = (start.unwrap_or(first), end.unwrap_or(last));
     let bounds = [lower.as_ref(), upper.as_ref()];
     for bound in bounds.into_iter().flatten() {
-        bound.check_measurement(&waveform)?;
+        bound.check_measurement(waveform)?;
     }
     let found = waveform
         .transition_in(
@@ -1385,7 +1612,7 @@ fn slew<'a>(
             measurement_bound(end, upper.as_ref()),
             spec,
         )
-        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+        .map_err(|error| analog_failure(signal, &source.file, error))?;
     let vcd = matches!(source.data, Data::Vcd(_));
     let at = |event| event_coordinate(vcd, event, "transition crossing", bounds);
     let (edge, reason) = match found.edge {
@@ -1394,7 +1621,9 @@ fn slew<'a>(
     };
     Ok(Report::Slew(Slew {
         context: source.context(),
-        signal,
+        signal: subject.signal.clone(),
+        with: subject.with.clone(),
+        combine: subject.combine,
         start: reported_bound(vcd, start, lower.as_ref()),
         end: reported_bound(vcd, end, upper.as_ref()),
         low_level: Number(found.low_level),
@@ -1679,6 +1908,7 @@ struct UnwrapOut {
 /// What `period` was asked.
 struct PeriodQuery<'a> {
     signal: &'a str,
+    pair: Option<&'a Pair>,
     threshold: Option<f64>,
     hysteresis: Option<f64>,
     edge: Edge,
@@ -1688,7 +1918,7 @@ struct PeriodQuery<'a> {
 
 /// The statistics of one signal with the window and the settings they used.
 struct Measured {
-    signal: String,
+    subject: Subject,
     threshold: Option<f64>,
     hysteresis: Option<f64>,
     start: Option<Coordinate>,
@@ -1698,12 +1928,13 @@ struct Measured {
 }
 
 fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>, Diagnostic> {
+    // A pair needs two real signals, whatever the first one is on its own.
     let digital = match &source.data {
-        Data::Vcd(vcd) => {
+        Data::Vcd(vcd) if query.pair.is_none() => {
             let selection = vcd.select_readable(&source.file, query.signal)?;
             (!selection.real).then_some((vcd, selection))
         }
-        Data::Raw(_) => None,
+        _ => None,
     };
     let measured = match digital {
         Some((vcd, selection)) => digital_period(source, vcd, selection, query)?,
@@ -1721,7 +1952,9 @@ fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>,
     });
     Ok(Report::Period(Box::new(Period {
         context: source.context(),
-        signal: measured.signal,
+        signal: measured.subject.signal,
+        with: measured.subject.with,
+        combine: measured.subject.combine,
         threshold: measured.threshold.map(Number),
         hysteresis: measured.hysteresis.map(Number),
         edge: query.edge,
@@ -1824,7 +2057,11 @@ fn digital_period(
         found.longest_period_start.map(Coordinate::Tick),
     );
     Ok(Measured {
-        signal: selection.name,
+        subject: Subject {
+            signal: selection.name,
+            with: None,
+            combine: None,
+        },
         threshold: None,
         hysteresis: None,
         start: Some(Coordinate::Tick(start)),
@@ -1837,7 +2074,7 @@ fn digital_period(
 /// The edges of a real signal are its crossings, found as `crossings` finds
 /// them: from the first sample, then limited to the window.
 fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, Diagnostic> {
-    let (signal, wave) = waveform(source, "period", query.signal)?;
+    let (subject, waves) = resolve(source, "period", query.signal, query.pair)?;
     if let Data::Raw(raw) = &source.data {
         let scale = raw.plot().variables().first();
         let kind = scale.map_or("", |variable| variable.kind());
@@ -1850,13 +2087,39 @@ fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, D
     }
     let Some(threshold) = query.threshold else {
         return Err(Diagnostic::usage(format!(
-            "`period` needs `--threshold` for the real signal `{signal}`"
+            "`period` needs `--threshold` for the real signal `{}`",
+            subject.signal
         )));
     };
     let hysteresis = query.hysteresis.unwrap_or(0.0);
-    let (time, value) = wave.parts();
-    let waveform =
-        Waveform::new(time, value).map_err(|error| analog_failure(&signal, &source.file, error))?;
+    match waves {
+        Waves::One(wave) => {
+            let (time, value) = wave.parts();
+            let waveform = Waveform::new(time, value)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            analog_period_on(source, &waveform, subject, query, threshold, hysteresis)
+        }
+        Waves::Pair { first, second } => {
+            let pair = paired(source, &subject, &first, &second)?;
+            let samples = pair.samples();
+            let waveform = pair
+                .waveform(&samples)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            analog_period_on(source, &waveform, subject, query, threshold, hysteresis)
+        }
+    }
+}
+
+fn analog_period_on<S: analog::Sample>(
+    source: &Source,
+    waveform: &Waveform<'_, S>,
+    subject: Subject,
+    query: &PeriodQuery<'_>,
+    threshold: f64,
+    hysteresis: f64,
+) -> Result<Measured, Diagnostic> {
+    let signal = &subject.signal;
+    let time = waveform.time();
     let (lower, upper) = analog_bounds(source, query.start, query.end)?;
     let start = lower
         .as_ref()
@@ -1869,15 +2132,18 @@ fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, D
     if let (Some(start), Some(end)) = (start, end) {
         window(start, end)?;
     }
+    if subject.with.is_some() {
+        pair_window(source, &subject, time, (start, end), (&lower, &upper))?;
+    }
     let mut search = waveform
         .crossings(threshold)
         .hysteresis(hysteresis)
         .iter()
-        .map_err(|error| analog_failure(&signal, &source.file, error))?;
+        .map_err(|error| analog_failure(signal, &source.file, error))?;
 
     let vcd = matches!(source.data, Data::Vcd(_));
     let bounds = [lower.as_ref(), upper.as_ref()];
-    let mut periods = accumulator::<analog::EventTime>(query.edge)?;
+    let mut periods = accumulator::<EventTime<S>>(query.edge)?;
     while let Some((direction, event)) = search.next_edge() {
         if upper
             .as_ref()
@@ -1900,7 +2166,7 @@ fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, D
     }
     let found = periods.finish();
     // A period start is written as `crossings` writes that crossing.
-    let coordinate = |event: Option<analog::EventTime>| {
+    let coordinate = |event: Option<EventTime<S>>| {
         event
             .map(|event| event_coordinate(vcd, event, "crossing", bounds))
             .transpose()
@@ -1912,7 +2178,7 @@ fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, D
     let start = start.map(|t| reported_bound(vcd, t, lower.as_ref()));
     let end = end.map(|t| reported_bound(vcd, t, upper.as_ref()));
     Ok(Measured {
-        signal,
+        subject,
         threshold: Some(threshold),
         hysteresis: Some(hysteresis),
         start,
@@ -1947,6 +2213,14 @@ fn with_starts<T>(
 struct Moment<T> {
     at: T,
     coordinate: Coordinate,
+}
+
+/// A floating-point event time, with its unrounded value when a side of the
+/// query is a pair. Instants order by the first, then the second.
+type Instant = (f64, Option<BigRational>);
+
+fn instant<S: analog::Sample>(hit: EventTime<S>, exact: bool) -> Instant {
+    (hit.time(), exact.then(|| hit.exact_time()))
 }
 
 /// The durations between two events of one axis: how they add up and how
@@ -2097,11 +2371,11 @@ struct Paired {
 fn pair_delays<T, S>(
     triggers: &mut dyn Iterator<Item = Moment<T>>,
     responses: &mut dyn Iterator<Item = Moment<T>>,
-    between: impl Fn(T, T) -> S,
+    between: impl Fn(&T, &T) -> S,
     limit: usize,
 ) -> (Found<S>, Vec<DelayRow>, Vec<Coordinate>)
 where
-    T: Copy + PartialOrd,
+    T: PartialOrd,
     S: Span,
 {
     let mut found = Found {
@@ -2113,10 +2387,13 @@ where
     let mut unmatched = Vec::new();
     let mut next = responses.next();
     for trigger in triggers {
-        while next.is_some_and(|response| response.at < trigger.at) {
+        while next
+            .as_ref()
+            .is_some_and(|response| response.at < trigger.at)
+        {
             next = responses.next();
         }
-        let Some(response) = next else {
+        let Some(response) = &next else {
             found.unmatched += 1;
             if unmatched.len() < limit {
                 unmatched.push(trigger.coordinate);
@@ -2125,7 +2402,7 @@ where
             }
             continue;
         };
-        let delay = between(trigger.at, response.at);
+        let delay = between(&trigger.at, &response.at);
         found.tally.push(delay, trigger.coordinate);
         if rows.len() < limit {
             rows.push(DelayRow {
@@ -2143,19 +2420,20 @@ where
 /// One side of a `delay` query, resolved against the file.
 enum SideSource<'a> {
     /// A one-bit signal: its clean edges are the events.
-    Bit { name: String, signal: SignalId },
-    /// A real signal: its crossings of a threshold are the events.
+    Bit { subject: Subject, signal: SignalId },
+    /// A real signal, or a pair of two: the crossings of a threshold are
+    /// the events.
     Real {
-        name: String,
-        wave: Wave<'a>,
+        subject: Subject,
+        waves: Waves<'a>,
         threshold: f64,
     },
 }
 
 impl SideSource<'_> {
-    fn into_name(self) -> String {
+    fn subject(&self) -> &Subject {
         match self {
-            Self::Bit { name, .. } | Self::Real { name, .. } => name,
+            Self::Bit { subject, .. } | Self::Real { subject, .. } => subject,
         }
     }
 }
@@ -2183,7 +2461,8 @@ fn tick_events(
     edge: Edge,
     start: u64,
     end: u64,
-) -> Result<Vec<Moment<f64>>, Diagnostic> {
+    exact: bool,
+) -> Result<Vec<Moment<Instant>>, Diagnostic> {
     clock_edges(&source.vcd("delay")?.trace, signal, edge, start, end)
         .filter(|edge| edge.clean)
         .map(|edge| {
@@ -2195,7 +2474,7 @@ fn tick_events(
                 )));
             }
             Ok(Moment {
-                at,
+                at: (at, exact.then(|| BigRational::from_integer(edge.time.into()))),
                 coordinate: Coordinate::Tick(edge.time),
             })
         })
@@ -2205,11 +2484,12 @@ fn tick_events(
 /// The crossings of a real signal as floating-point events, in time order.
 /// The first whose coordinate the file cannot carry ends the sequence and
 /// leaves its diagnostic in `failure`.
-fn floating_crossings<'a>(
-    mut search: CrossingsIter<'a>,
+fn floating_crossings<'a, S: analog::Sample>(
+    mut search: CrossingsIter<'a, S>,
     vcd: bool,
     failure: &'a mut Option<Diagnostic>,
-) -> impl Iterator<Item = Moment<f64>> + 'a {
+    exact: bool,
+) -> impl Iterator<Item = Moment<Instant>> + 'a {
     std::iter::from_fn(move || {
         if failure.is_some() {
             return None;
@@ -2217,7 +2497,7 @@ fn floating_crossings<'a>(
         let hit = search.next_crossing()?;
         match event_coordinate(vcd, hit, "crossing", [None, None]) {
             Ok(coordinate) => Some(Moment {
-                at: hit.time(),
+                at: instant(hit, exact),
                 coordinate,
             }),
             Err(error) => {
@@ -2244,18 +2524,26 @@ fn delay_side<'a>(
             (selection.index, selection.name, true)
         }
     };
+    // A pair is two real signals, so a one-bit signal on either side of
+    // one is refused before its missing threshold is asked for.
+    if side.pair.is_some() && !real {
+        return Err(Code::NotARealSignal.with(format!(
+            "`{name}` of `{}` is one bit; a pair in `delay` needs two real signals",
+            source.file
+        )));
+    }
     if real {
         let Some(threshold) = side.threshold else {
             return Err(Diagnostic::usage(format!(
                 "`delay` needs `--{label}-threshold` for the real signal `{name}`"
             )));
         };
-        let (_, wave) = waveform(source, "delay", &side.signal)?;
+        let (subject, waves) = resolve(source, "delay", &side.signal, side.pair.as_ref())?;
         return Ok((
             index,
             SideSource::Real {
-                name,
-                wave,
+                subject,
+                waves,
                 threshold,
             },
         ));
@@ -2279,10 +2567,30 @@ fn delay_side<'a>(
     Ok((
         index,
         SideSource::Bit {
-            name,
+            subject: Subject {
+                signal: name,
+                with: None,
+                combine: None,
+            },
             signal: declaration.signal,
         },
     ))
+}
+
+/// The crossings of a real side, or of its pair, over the whole file, as
+/// `crossings` searches them from the first sample.
+fn side_crossings<'w, S: analog::Sample>(
+    source: &Source,
+    subject: &Subject,
+    waveform: &'w Waveform<'w, S>,
+    threshold: f64,
+    edge: Edge,
+) -> Result<CrossingsIter<'w, S>, Diagnostic> {
+    waveform
+        .crossings(threshold)
+        .edge(edge)
+        .iter()
+        .map_err(|error| analog_failure(&subject.signal, &source.file, error))
 }
 
 fn delay<'a>(source: &'a Source, query: &Delay) -> Result<Report<'a>, Diagnostic> {
@@ -2307,12 +2615,17 @@ fn delay<'a>(source: &'a Source, query: &Delay) -> Result<Report<'a>, Diagnostic
         }
         _ => floating_delays(source, query, &trigger, &response)?,
     };
-    let side = |index: usize, resolved: SideSource<'a>, side: &Side| SideOut {
-        index,
-        name: resolved.into_name(),
-        edge: side.edge,
-        threshold: side.threshold.map(Number),
-    };
+    fn side(index: usize, resolved: SideSource<'_>, side: &Side) -> SideOut {
+        let subject = resolved.subject();
+        SideOut {
+            index,
+            name: subject.signal.clone(),
+            with: subject.with.clone(),
+            combine: subject.combine,
+            edge: side.edge,
+            threshold: side.threshold.map(Number),
+        }
+    }
     let Paired {
         summary,
         unmatched,
@@ -2359,7 +2672,7 @@ fn tick_delays(
     let (found, rows, unmatched) = pair_delays(
         &mut edges(from, query.trigger.edge, start, end),
         &mut edges(to, query.response.edge, 0, trace.end_time),
-        |from: u64, to: u64| to - from,
+        |from: &u64, to: &u64| to - from,
         query.limit,
     );
     Ok(found.report(
@@ -2378,101 +2691,162 @@ fn floating_delays(
     to: &SideSource<'_>,
 ) -> Result<Paired, Diagnostic> {
     let vcd = matches!(source.data, Data::Vcd(_));
-    let (start, end, triggers): (Option<Coordinate>, Option<Coordinate>, Vec<Moment<f64>>) =
-        match from {
-            SideSource::Bit { name, signal } => {
-                let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
-                let triggers = tick_events(source, name, *signal, query.trigger.edge, start, end)?;
-                (
-                    Some(Coordinate::Tick(start)),
-                    Some(Coordinate::Tick(end)),
-                    triggers,
-                )
-            }
-            SideSource::Real {
-                name,
-                wave,
-                threshold,
-            } => {
-                // The window is read as `crossings` reads it.
+    let exact = query.trigger.pair.is_some() || query.response.pair.is_some();
+    let (start, end, triggers): Triggers = match from {
+        SideSource::Bit { subject, signal } => {
+            let (start, end) = tick_window(source, query.start.as_ref(), query.end.as_ref())?;
+            let triggers = tick_events(
+                source,
+                &subject.signal,
+                *signal,
+                query.trigger.edge,
+                start,
+                end,
+                exact,
+            )?;
+            (
+                Some(Coordinate::Tick(start)),
+                Some(Coordinate::Tick(end)),
+                triggers,
+            )
+        }
+        SideSource::Real {
+            subject,
+            waves,
+            threshold,
+        } => match waves {
+            Waves::One(wave) => {
                 let (time, value) = wave.parts();
                 let waveform = Waveform::new(time, value)
-                    .map_err(|error| analog_failure(name, &source.file, error))?;
-                let (lower, upper) =
-                    analog_bounds(source, query.start.as_ref(), query.end.as_ref())?;
-                let start = lower
-                    .as_ref()
-                    .map(|b| b.real)
-                    .or_else(|| time.first().copied());
-                let end = upper
-                    .as_ref()
-                    .map(|b| b.real)
-                    .or_else(|| time.last().copied());
-                if let (Some(start), Some(end)) = (start, end) {
-                    window(start, end)?;
-                }
-                let bounds = [lower.as_ref(), upper.as_ref()];
-                let mut search = waveform
-                    .crossings(*threshold)
-                    .edge(query.trigger.edge)
-                    .iter()
-                    .map_err(|error| analog_failure(name, &source.file, error))?;
-                let triggers = hits_in_window(
-                    || search.next_crossing(),
-                    lower.as_ref(),
-                    upper.as_ref(),
-                    usize::MAX,
-                )
-                .0
-                .into_iter()
-                .map(|hit| {
-                    Ok(Moment {
-                        at: hit.time(),
-                        coordinate: event_coordinate(vcd, hit, "crossing", bounds)?,
-                    })
-                })
-                .collect::<Result<_, Diagnostic>>()?;
-                (
-                    start.map(|t| reported_bound(vcd, t, lower.as_ref())),
-                    end.map(|t| reported_bound(vcd, t, upper.as_ref())),
-                    triggers,
-                )
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let (start, end, triggers) =
+                    trigger_moments(source, subject, &waveform, query, *threshold)?;
+                (start, end, triggers)
             }
-        };
+            Waves::Pair { first, second, .. } => {
+                let pair = paired(source, subject, first, second)?;
+                let samples = pair.samples();
+                let waveform = pair
+                    .waveform(&samples)
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let (start, end, triggers) =
+                    trigger_moments(source, subject, &waveform, query, *threshold)?;
+                (start, end, triggers)
+            }
+        },
+    };
     let mut triggers = triggers.into_iter();
-    let between = |from: f64, to: f64| to - from;
-    let mut pair = |responses: &mut dyn Iterator<Item = Moment<f64>>| {
+    let between = |from: &Instant, to: &Instant| match (&from.1, &to.1) {
+        (Some(from), Some(to)) => {
+            num_traits::ToPrimitive::to_f64(&(to - from)).expect("finite delay")
+        }
+        _ => to.0 - from.0,
+    };
+    let mut pair = |responses: &mut dyn Iterator<Item = Moment<Instant>>| {
         pair_delays(&mut triggers, responses, between, query.limit)
     };
     // A response is the next edge of its signal, wherever it falls.
     let mut failure = None;
     let (found, rows, unmatched) = match to {
-        SideSource::Bit { name, signal } => {
+        SideSource::Bit { subject, signal } => {
             let end_time = source.vcd("delay")?.trace.end_time;
-            let responses = tick_events(source, name, *signal, query.response.edge, 0, end_time)?;
+            let responses = tick_events(
+                source,
+                &subject.signal,
+                *signal,
+                query.response.edge,
+                0,
+                end_time,
+                exact,
+            )?;
             pair(&mut responses.into_iter())
         }
         SideSource::Real {
-            name,
-            wave,
+            subject,
+            waves,
             threshold,
-        } => {
-            let (time, value) = wave.parts();
-            let waveform = Waveform::new(time, value)
-                .map_err(|error| analog_failure(name, &source.file, error))?;
-            let search = waveform
-                .crossings(*threshold)
-                .edge(query.response.edge)
-                .iter()
-                .map_err(|error| analog_failure(name, &source.file, error))?;
-            let mut responses = floating_crossings(search, vcd, &mut failure);
-            pair(&mut responses)
-        }
+        } => match waves {
+            Waves::One(wave) => {
+                let (time, value) = wave.parts();
+                let waveform = Waveform::new(time, value)
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let search =
+                    side_crossings(source, subject, &waveform, *threshold, query.response.edge)?;
+                let mut responses = floating_crossings(search, vcd, &mut failure, exact);
+                pair(&mut responses)
+            }
+            Waves::Pair { first, second, .. } => {
+                let combined = paired(source, subject, first, second)?;
+                let samples = combined.samples();
+                let waveform = combined
+                    .waveform(&samples)
+                    .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+                let search =
+                    side_crossings(source, subject, &waveform, *threshold, query.response.edge)?;
+                let mut responses = floating_crossings(search, vcd, &mut failure, exact);
+                pair(&mut responses)
+            }
+        },
     };
     if let Some(diagnostic) = failure {
         return Err(diagnostic);
     }
     Ok(found.report(rows, unmatched, start, end))
+}
+
+/// The triggers of a `delay` query: its window as the document reports it,
+/// and the trigger moments inside it.
+type Triggers = (Option<Coordinate>, Option<Coordinate>, Vec<Moment<Instant>>);
+
+/// The trigger crossings of a real side in the window, read as `crossings`
+/// reads it, with the window as the document reports it.
+fn trigger_moments<S: analog::Sample>(
+    source: &Source,
+    subject: &Subject,
+    waveform: &Waveform<'_, S>,
+    query: &Delay,
+    threshold: f64,
+) -> Result<Triggers, Diagnostic> {
+    let vcd = matches!(source.data, Data::Vcd(_));
+    let time = waveform.time();
+    let (lower, upper) = analog_bounds(source, query.start.as_ref(), query.end.as_ref())?;
+    let start = lower
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.first().copied());
+    let end = upper
+        .as_ref()
+        .map(|b| b.real)
+        .or_else(|| time.last().copied());
+    if let (Some(start), Some(end)) = (start, end) {
+        window(start, end)?;
+    }
+    if subject.with.is_some() {
+        pair_window(source, subject, time, (start, end), (&lower, &upper))?;
+    }
+    let exact = query.trigger.pair.is_some() || query.response.pair.is_some();
+    let bounds = [lower.as_ref(), upper.as_ref()];
+    let mut search = side_crossings(source, subject, waveform, threshold, query.trigger.edge)?;
+    let triggers = hits_in_window(
+        || search.next_crossing(),
+        lower.as_ref(),
+        upper.as_ref(),
+        usize::MAX,
+    )
+    .0
+    .into_iter()
+    .map(|hit| {
+        Ok(Moment {
+            at: instant(hit, exact),
+            coordinate: event_coordinate(vcd, hit, "crossing", bounds)?,
+        })
+    })
+    .collect::<Result<_, Diagnostic>>()?;
+    Ok((
+        start.map(|t| reported_bound(vcd, t, lower.as_ref())),
+        end.map(|t| reported_bound(vcd, t, upper.as_ref())),
+        triggers,
+    ))
 }
 
 /// Whether a logic value has no `x` or `z` bit.
@@ -2726,9 +3100,9 @@ fn reported_bound(vcd: bool, at: f64, bound: Option<&AnalogBound>) -> Coordinate
     }
 }
 
-fn event_coordinate(
+fn event_coordinate<S: analog::Sample>(
     vcd: bool,
-    event: analog::EventTime,
+    event: EventTime<S>,
     name: &str,
     bounds: [Option<&AnalogBound>; 2],
 ) -> Result<Coordinate, Diagnostic> {
@@ -2804,7 +3178,7 @@ impl AnalogBound {
         })
     }
 
-    fn compare_event(&self, event: analog::EventTime) -> Ordering {
+    fn compare_event<S: analog::Sample>(&self, event: EventTime<S>) -> Ordering {
         match &self.decimal {
             Some(exact) => event.compare_rational_time(exact),
             None => event.compare_time(self.real),
@@ -2814,7 +3188,10 @@ impl AnalogBound {
     /// An absolute coordinate can round-trip in decimal yet move partway
     /// across the segment. Keep the precision diagnostic when the echoed
     /// coordinate, read as a float, would select a different signal value.
-    fn check_measurement(&self, waveform: &Waveform<'_>) -> Result<(), Diagnostic> {
+    fn check_measurement<S: analog::Sample>(
+        &self,
+        waveform: &Waveform<'_, S>,
+    ) -> Result<(), Diagnostic> {
         if let Some(requested) = &self.decimal {
             if waveform.value_at_rational(requested) != waveform.value_at(self.real) {
                 return Err(Code::CoordinatePrecision.with(format!(
@@ -2881,7 +3258,7 @@ fn waveform<'a>(
 ) -> Result<(String, Wave<'a>), Diagnostic> {
     match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select(&source.file, name)?;
+            let selection = vcd.select_readable(&source.file, name)?;
             if !selection.real {
                 return Err(Code::NotARealSignal.with(format!(
                     "`{}` of `{}` is a {}; `{verb}` needs a real signal",
@@ -2943,7 +3320,9 @@ fn waveform<'a>(
 fn analog_failure(signal: &str, file: &str, error: analog::Error) -> Diagnostic {
     let at = format!("`{signal}` of `{file}`: {error}");
     match error {
-        analog::Error::Window { .. } => Code::InvalidWindow.with(at),
+        analog::Error::Window { .. } | analog::Error::NoOverlap { .. } => {
+            Code::InvalidWindow.with(at)
+        }
         analog::Error::NonFiniteSample(_)
         | analog::Error::NonIncreasingTime(_)
         | analog::Error::LengthMismatch { .. } => Code::InvalidWaveform.with(at),
