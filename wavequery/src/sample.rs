@@ -144,7 +144,7 @@ pub enum SampleError {
     /// The signal holds no value yet, or a value with an `x` or `z` digit,
     /// at this tick.
     Unknown(u64),
-    /// A tick from 2^53 up, which has no exact floating-point time.
+    /// A tick that has no exact floating-point time.
     InexactTick(u64),
     /// The word at this tick is outside the precision or range of a finite
     /// floating-point number.
@@ -255,9 +255,9 @@ fn real_sample(
 }
 
 /// The samples that [`real_samples`] would give at the last edge before
-/// `start` and at the first edge from `end` on: what a resampler needs to
-/// interpolate up to the ends of a window. One is `None` when there is no such
-/// edge or it has no exact sample.
+/// `start` and at the first edge from the exclusive `end` on, if supplied.
+/// These let a resampler interpolate up to the ends of a window. An entry
+/// is `None` when there is no such edge or it has no exact sample.
 #[allow(clippy::too_many_arguments)]
 pub fn neighbouring_samples(
     trace: &Trace,
@@ -266,21 +266,21 @@ pub fn neighbouring_samples(
     edge: Edge,
     reading: Reading,
     start: u64,
-    end: u64,
+    end: Option<u64>,
     signed: bool,
 ) -> [Option<(f64, f64)>; 2] {
     let before = start
         .checked_sub(1)
         .and_then(|last| clock_edges(trace, clock, edge, 0, last).last());
-    let after = clock_edges(trace, clock, edge, end, trace.end_time).next();
+    let after = end.and_then(|end| clock_edges(trace, clock, edge, end, trace.end_time).next());
     [before, after]
         .map(|at| at.and_then(|at| real_sample(trace, signal, at.time, reading, signed).ok()))
 }
 
 /// The values of `signal` at the edges of `clock` from `start` inclusive to
-/// `end` exclusive, as a real signal: the tick of each edge and its value
-/// under [`real_value`]. The edges are those of [`sample`] with the same
-/// arguments, read the same way.
+/// `end` exclusive, or through the capture's last tick when `end` is `None`.
+/// Returns each edge tick and its value under [`real_value`], using the
+/// edge selection and reading rules of [`sample`].
 #[allow(clippy::too_many_arguments)]
 pub fn real_samples(
     trace: &Trace,
@@ -289,15 +289,13 @@ pub fn real_samples(
     edge: Edge,
     reading: Reading,
     start: u64,
-    end: u64,
+    end: Option<u64>,
     signed: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), SampleError> {
     let mut time = Vec::new();
     let mut value = Vec::new();
-    for at in clock_edges(trace, clock, edge, start, end) {
-        if at.time >= end {
-            break;
-        }
+    let edges = clock_edges(trace, clock, edge, start, end.unwrap_or(trace.end_time));
+    for at in edges.take_while(|at| end.is_none_or(|end| at.time < end)) {
         if time.len() == MAX_REAL_SAMPLES {
             return Err(SampleError::TooManySamples);
         }
@@ -401,7 +399,7 @@ mod tests {
                 Edge::Rising,
                 Reading::Before,
                 start,
-                end,
+                Some(end),
                 true,
             )
         };
@@ -421,7 +419,7 @@ mod tests {
             Edge::Rising,
             Reading::After,
             15,
-            30,
+            Some(30),
             false,
         )
         .unwrap();

@@ -1783,7 +1783,7 @@ impl Waveform<'_, f64> {
     }
 
     /// The spectrum of the signal over the window `[start, end]`, as
-    /// [`spectrum::analyze`] measures it.
+    /// [`crate::spectrum::analyze`] measures it.
     ///
     /// The window is one period of the signal: the record is resampled at
     /// equal intervals from `start` inclusive to `end` exclusive, and the

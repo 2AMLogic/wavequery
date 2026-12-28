@@ -696,12 +696,14 @@ is 0 and `snr_db` is `"Infinity"`.
   a timescale (a VCD or FST file) or a time scale (a rawfile) for hertz;
   `unsupported` otherwise. A logic signal without `--clock` is
   `not_a_real_signal`.
-- **Window.** One period `[t0, t1]`: `--start` defaults to the first sample
+- **Window.** One period `[t0, t1)`: `--start` defaults to the first sample
   (with a clock: the first selected edge) and `--end` to the last sample
   (with a clock: one mean edge interval past the last edge, so that a uniform
-  clock's last edge is the last point of the record). The selected edges just
-  outside the window are not counted in it but are interpolated towards. VCD
-  bounds keep their decimal precision, else `coordinate_precision`. A clocked
+  clock's last edge is the last point of the record). A clock edge at the
+  capture's last tick is included by default. An explicit `--end` excludes
+  the edge at that tick. The resampler can interpolate toward the nearest
+  selected edges outside the window. VCD bounds keep their decimal
+  precision, else `coordinate_precision`. A clocked
   record also reports `coordinate_precision` if rounding its default end
   would change the last interval beyond the precision of the record. The
   window is divided into `N` equal intervals, where `N` counts samples from
@@ -1054,7 +1056,7 @@ exits nonzero:
 | 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples; `spectrum` on logic values without `--clock`, or on complex samples |
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge, or `ac` reads a plot without samples |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows; or a `spectrum` word sampled on a clock is unknown at an edge |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a clock edge of `spectrum` lies at 2^53 ticks or beyond |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a `spectrum` clock edge or window bound loses precision |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper, or its fundamental is too close to Nyquist for the `hann` taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 

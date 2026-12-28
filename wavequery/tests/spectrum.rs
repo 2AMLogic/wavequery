@@ -8,6 +8,7 @@ use common::fst_writer as w;
 use common::{raw_file, Sample, Scratch};
 use serde_json::{json, Value};
 use std::f64::consts::TAU;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -1250,6 +1251,66 @@ fn a_capture_ending_on_an_edge_samples_it_unless_an_end_excludes_it() {
     let excluded = [&args[..], &["--end", "155"]].concat();
     let message = err(&excluded, 1, "invalid_measurement");
     assert!(message.contains("holds 15 samples"), "{message}");
+}
+
+#[test]
+fn the_default_window_checks_the_edge_at_the_maximum_tick() {
+    let mut vcd = String::from(
+        "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end $enddefinitions $end\n",
+    );
+    for k in 0..16 {
+        writeln!(vcd, "#{} 0! b{:b} \"\n#{} 1!", 2 * k, k % 4, 2 * k + 1).unwrap();
+    }
+    let last = u64::MAX;
+    writeln!(vcd, "#32 0!\n#{last} 1!").unwrap();
+    let file = Scratch::write("max_tick.vcd", vcd);
+    let path = file.arg();
+    let args = ["spectrum", &path, "--clock", "clk", "--signal", "code"];
+    let message = err(&args, 1, "coordinate_precision");
+    assert!(
+        message.contains(&format!("tick {last} cannot be represented")),
+        "{message}"
+    );
+
+    let end = last.to_string();
+    let explicit = [&args[..], &["--end", &end]].concat();
+    let message = err(&explicit, 1, "coordinate_precision");
+    assert!(
+        message.contains(&format!("`--end` tick {last}")),
+        "{message}"
+    );
+}
+
+#[test]
+fn clocked_record_size_errors_report_the_sample_limits() {
+    use wavequery::spectrum::{MAX_POINTS, MIN_POINTS};
+
+    for (count, expected) in [
+        (
+            1,
+            format!("holds 1 samples; a spectrum needs at least {MIN_POINTS}"),
+        ),
+        (
+            MAX_POINTS + 1,
+            format!("holds more than {MAX_POINTS} clock edges"),
+        ),
+    ] {
+        let mut vcd = String::from(
+            "$timescale 1 ns $end $var wire 1 ! clk $end $var wire 1 \" code $end \
+             $enddefinitions $end #0 0\"\n",
+        );
+        for k in 0..count {
+            writeln!(vcd, "#{} 0!\n#{} 1!", 2 * k, 2 * k + 1).unwrap();
+        }
+        let file = Scratch::write("sample_count.vcd", vcd);
+        let path = file.arg();
+        let message = err(
+            &["spectrum", &path, "--clock", "clk", "--signal", "code"],
+            1,
+            "invalid_measurement",
+        );
+        assert!(message.contains(&expected), "{message}");
+    }
 }
 
 #[test]

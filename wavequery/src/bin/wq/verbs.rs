@@ -3090,7 +3090,7 @@ fn hertz_per_unit(source: &Source) -> Result<f64, Diagnostic> {
 /// One mean edge interval past the last sampled tick. Keep the integer and
 /// fractional ticks separate until the check against the analysis coordinate.
 fn clocked_spectrum_end(first: u64, last: u64, count: usize) -> Result<f64, Diagnostic> {
-    let gaps = (count - 1).max(1) as u64;
+    let gaps = (count - 1) as u64;
     let span = last - first;
     let whole = u128::from(last) + u128::from(span / gaps);
     let fraction = (span % gaps) as f64 / gaps as f64;
@@ -3135,19 +3135,15 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                     clock.name
                 )));
             }
-            let (first, last) = window(
-                query
-                    .start
-                    .map(|bound| bound.tick("start"))
-                    .transpose()?
-                    .unwrap_or(0),
-                query
-                    .end
-                    .map(|bound| bound.tick("end"))
-                    .transpose()?
-                    // The exclusive cutoff keeps an edge at the last tick.
-                    .unwrap_or(vcd.trace.end_time.saturating_add(1)),
-            )?;
+            let start_tick = query
+                .start
+                .map(|bound| bound.tick("start"))
+                .transpose()?
+                .unwrap_or(0);
+            let end_tick = query.end.map(|bound| bound.tick("end")).transpose()?;
+            if let Some(end_tick) = end_tick {
+                window(start_tick, end_tick)?;
+            }
             let selection = vcd.select_readable(&source.file, query.signal)?;
             let (mut time, mut value) = sample::real_samples(
                 &vcd.trace,
@@ -3155,8 +3151,8 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 selection.signal,
                 query.edge,
                 query.reading,
-                first,
-                last,
+                start_tick,
+                end_tick,
                 query.signed,
             )
             .map_err(|error| sample_failure(&selection.name, &source.file, error))?;
@@ -3183,14 +3179,23 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 Ok(at)
             };
             let start = if query.start.is_some() {
-                given(first, "start")?
+                given(start_tick, "start")?
             } else {
                 first_edge
             };
-            let end = if query.end.is_some() {
-                given(last, "end")?
-            } else {
-                clocked_spectrum_end(first_edge as u64, last_edge as u64, time.len())?
+            let end = end_tick.map(|tick| given(tick, "end")).transpose()?;
+            let failure =
+                |error| spectrum_failure(&selection.name, &source.file, hz_per_unit, error);
+            let points = time.len();
+            if points < spectrum::MIN_POINTS {
+                return Err(failure(spectrum::Error::InsufficientPoints {
+                    points,
+                    min: spectrum::MIN_POINTS,
+                }));
+            }
+            let end = match end {
+                Some(end) => end,
+                None => clocked_spectrum_end(first_edge as u64, last_edge as u64, points)?,
             };
             // The edges either side of the window are not counted in it, but
             // the grid interpolates towards them.
@@ -3200,8 +3205,8 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 selection.signal,
                 query.edge,
                 query.reading,
-                first,
-                last,
+                start_tick,
+                end_tick,
                 query.signed,
             );
             if let Some((tick, number)) = before {
@@ -3215,9 +3220,7 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
             let found = Wave::Owned(time, value)
                 .validated(&selection.name, &source.file)?
                 .spectrum(start, end, &spec)
-                .map_err(|error| {
-                    spectrum_failure(&selection.name, &source.file, hz_per_unit, error)
-                })?;
+                .map_err(failure)?;
             let coordinate = |at: f64| {
                 if at >= 0.0 && at.fract() == 0.0 {
                     Coordinate::Tick(at as u64)
@@ -3340,9 +3343,10 @@ fn sample_failure(signal: &str, file: &str, error: sample::SampleError) -> Diagn
     let at = format!("`{signal}` of `{file}`: {error}");
     match error {
         sample::SampleError::InexactTick(_) => Code::CoordinatePrecision.with(at),
-        sample::SampleError::Unknown(_)
-        | sample::SampleError::InexactWord(_)
-        | sample::SampleError::TooManySamples => Code::InvalidWaveform.with(at),
+        sample::SampleError::Unknown(_) | sample::SampleError::InexactWord(_) => {
+            Code::InvalidWaveform.with(at)
+        }
+        sample::SampleError::TooManySamples => Code::InvalidMeasurement.with(at),
     }
 }
 

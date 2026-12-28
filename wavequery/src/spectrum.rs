@@ -617,9 +617,8 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// The cycles of the tone: the bin itself when a tone on it explains the
-    /// bins or the estimate is within [`DETECTED_WHOLE_CYCLE`] of it, and
-    /// `None` when no one sinusoid near it explains them.
+    /// The fitted cycles of the tone, snapped to the bin within
+    /// [`DETECTED_WHOLE_CYCLE`], or `None` if a single tone does not fit.
     fn cycles(&self) -> Option<f64> {
         let whole = self.bin as f64;
         let residual = |at| {
@@ -627,10 +626,9 @@ impl<'a> Fit<'a> {
                 .map_or(f64::INFINITY, |(_, residual)| residual)
         };
         let mut best_residual = residual(whole);
-        if best_residual <= FIT_RESIDUAL {
-            return Some(whole);
-        }
         // Search half a bin either side, ten times finer at each pass.
+        // A small frequency offset can shift higher harmonics even when
+        // the fit at the integer bin has a small residual.
         let (mut best, mut step) = (whole, 0.05);
         for _ in 0..7 {
             let centre = best;
@@ -1224,6 +1222,36 @@ mod tests {
             assert!(!whole.fractional_cycles);
             assert_eq!(whole.cycles, 8.0);
         }
+    }
+
+    #[test]
+    fn detection_uses_the_estimated_offset_for_harmonic_assignment() {
+        const POINTS: usize = 8192;
+        let analyze = |cycles: f64| {
+            window_of(
+                POINTS + 1,
+                |tick| {
+                    let turn = TAU * tick / POINTS as f64;
+                    (cycles * turn).cos() + 0.25 * (270.0 * cycles * turn).cos()
+                },
+                0.0,
+                POINTS as f64,
+                &spec(Taper::Hann, None),
+            )
+            .unwrap()
+        };
+        let cycles = 8.0 + 1.0 / 90.0;
+        let found = analyze(cycles);
+        assert!(found.fractional_cycles && !found.unresolved_fundamental);
+        assert_close(found.cycles, cycles, 1e-6, "cycles");
+        let harmonic = found.harmonics[269];
+        assert_eq!((harmonic.harmonic, harmonic.bin), (270, 2163));
+        assert_close(harmonic.amplitude, 0.25, 1e-6, "amplitude");
+        assert_close(found.thd_db, db(0.25_f64.powi(2)), 0.001, "thd");
+
+        let snapped = analyze(8.0 + 1.0 / 110.0);
+        assert!(!snapped.fractional_cycles && !snapped.unresolved_fundamental);
+        assert_eq!(snapped.cycles, 8.0);
     }
 
     #[test]
