@@ -52,13 +52,13 @@ struct PreparedRealSignal {
 struct CrossingEvent {
     #[serde(rename = "t")]
     time: f64,
-    edge: &'static str,
+    edge: Edge,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SlewMetrics {
-    direction: &'static str,
+    direction: Edge,
     v10: f64,
     v50: f64,
     v90: f64,
@@ -582,13 +582,13 @@ fn measure_focus(
     let mut merged: Vec<CrossingEvent> = search(Edge::Rising)?
         .map(|time| CrossingEvent {
             time,
-            edge: "rising",
+            edge: Edge::Rising,
         })
         .collect();
     let rising_count = merged.len();
     merged.extend(search(Edge::Falling)?.map(|time| CrossingEvent {
         time,
-        edge: "falling",
+        edge: Edge::Falling,
     }));
     let falling_count = merged.len() - rising_count;
     // Stable sort: a rising event stays ahead of a falling one at the same time.
@@ -661,11 +661,7 @@ fn measure_slew(
         .iter()?
         .find(|&t| t >= t10 && t <= t90);
     Ok(Some(SlewMetrics {
-        direction: if edge.direction == Edge::Rising {
-            "rising"
-        } else {
-            "falling"
-        },
+        direction: edge.direction,
         v10: edge.from_level,
         v50,
         v90: edge.to_level,
