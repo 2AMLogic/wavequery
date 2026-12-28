@@ -82,6 +82,20 @@ pub fn var(out: &mut Vec<u8>, kind: u8, name: &str, length: u32, alias: u32) {
     out.extend(uvar(u64::from(alias)));
 }
 
+/// An enumeration table attribute: `text` is the table as the file spells
+/// it, and `handle` what a reference names it by.
+pub fn enum_table(out: &mut Vec<u8>, text: &str, handle: u64) {
+    out.extend([252, 0, 7]);
+    out.extend(text.as_bytes());
+    out.push(0);
+    out.extend(uvar(handle));
+}
+
+/// Gives the next variable the enumeration table `handle` names.
+pub fn enum_reference(out: &mut Vec<u8>, handle: u64) {
+    enum_table(out, "", handle);
+}
+
 /// A comment attribute, which the reader steps over.
 pub fn comment(out: &mut Vec<u8>, text: &str) {
     out.extend([252, 0, 0]);

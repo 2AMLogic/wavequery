@@ -157,9 +157,13 @@ for a rawfile. `index` is what `#<n>` selects.
 
 `kind` is the VCD `$var` type, or the SystemVerilog spelling of an FST-only
 type (`bit`, `int`, `shortint`, `longint`, `byte`, `enum`, `shortreal`,
-`string`, `port`). Three fields come and go. `enum` is the enumeration an
-FST file says the variable takes its values from: its name, and each value
-as bits with its label, in the file's order. `nine_value` marks a signal
+`string`, `port`). Three fields come and go. `enum` names the enumeration an
+FST file says the variable takes its values from, as a position (from 0) in
+the document's `enums` list. That list holds each table the listed signals
+refer to once: its name, and each value as bits with its label, in the file's
+order. `--limit` also bounds the labels of all the tables together; a table
+that was cut carries `"truncated":true`, and so does the document.
+`nine_value` marks a signal
 whose nine-value digits were read as four. `skipped` says why a signal
 holds no values: `variable_length_string` for a string, which is listed at
 the width 0 so the rest of the file loads.
@@ -171,7 +175,7 @@ the width 0 so the rest of the file loads.
     {"format":"raw",...,"limit":1000,"signals":[{"index":0,"name":"v(v-sweep)","kind":"voltage"},{"index":1,"name":"v(in)","kind":"voltage"},{"index":2,"name":"i(v1)","kind":"current"}],"truncated":false}
 
     wq signals tests/fixtures/fst/sv/verilator_sv.fst --filter state
-    {"format":"fst",...,"limit":1000,"signals":[{"index":3,"name":"TOP.top.state[2:0]","kind":"logic","width":3,"range":{"left":2,"right":0},"enum":{"name":"sv_pkg::state_t","labels":[{"value":"000","label":"IDLE"},{"value":"001","label":"RUN"},{"value":"010","label":"WAIT"},{"value":"011","label":"DONE"},{"value":"111","label":"OOPS"}]}}],"truncated":false}
+    {"format":"fst",...,"limit":1000,"signals":[{"index":3,"name":"TOP.top.state[2:0]","kind":"logic","width":3,"range":{"left":2,"right":0},"enum":0}],"enums":[{"name":"sv_pkg::state_t","labels":[{"value":"000","label":"IDLE"},{"value":"001","label":"RUN"},{"value":"010","label":"WAIT"},{"value":"011","label":"DONE"},{"value":"111","label":"OOPS"}]}],"truncated":false}
 
     wq signals tests/fixtures/fst/vhdl/nine.fst --filter nine.s
     {"format":"fst",...,"timescale":{"magnitude":1,"unit":"fs"},"nine_value":true,"limit":1000,"signals":[{"index":0,"name":"nine.s","kind":"logic","width":1,"range":null,"nine_value":true}],"truncated":false}

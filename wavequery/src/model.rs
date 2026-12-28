@@ -301,6 +301,23 @@ pub struct Declaration {
     /// Whether a value of this signal was read from one of the nine
     /// `std_logic` values that four states cannot spell, and mapped.
     pub nine_value: bool,
+    /// Why the reader kept no values of this variable, where it skipped them.
+    pub skipped: Option<SkipReason>,
+}
+
+/// Why a reader kept no values of a declared variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    /// An FST variable-length string, which [`Value`] cannot hold.
+    VariableLengthString,
+}
+
+impl SkipReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VariableLengthString => "variable_length_string",
+        }
+    }
 }
 
 /// An enumeration table of an FST hierarchy: the label of each value of an

@@ -28,7 +28,7 @@
 
 use crate::model::{
     BitRange, Declaration, EnumLabel, EnumTable, Logic, PackedVector, Scope, ScopeKind, SignalId,
-    TimeUnit, Timescale, Trace, Value, VarKind,
+    SkipReason, TimeUnit, Timescale, Trace, Value, VarKind,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -511,6 +511,8 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     trace.enums.push(table);
                     tables.insert(handle, index);
                 }
+                // A reference to a table no attribute declared is not an error:
+                // the variable is read as one without an enumeration.
                 Attribute::Reference(handle) => pending_table = tables.get(&handle).copied(),
                 Attribute::Other => {}
             },
@@ -576,6 +578,8 @@ fn read_hierarchy(plain: &[u8], geometry: &[Geometry], trace: &mut Trace) -> Res
                     signal,
                     enum_table: pending_table.take(),
                     nine_value: false,
+                    skipped: matches!(declared, Geometry::String)
+                        .then_some(SkipReason::VariableLengthString),
                 });
             }
             other => {
@@ -1260,7 +1264,8 @@ fn decode_record(
         plain.as_slice()
     };
     let width = match geometry {
-        // A variable-length string has no value to decode; its record is skipped.
+        // Defensive: `read_sections` passes over a variable-length string's
+        // record before it gets here.
         Geometry::String => return Ok(0),
         Geometry::Real => 0,
         Geometry::Bits(width) => *width,

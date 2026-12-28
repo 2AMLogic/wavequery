@@ -99,6 +99,14 @@ fn declared(page: &Json, name: &str) -> Json {
     declaration.clone()
 }
 
+/// The enumeration table of the declaration called `name` in a page.
+fn table_of(page: &Json, name: &str) -> Json {
+    let at = declared(page, name)["enum"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("`{name}` names no table in {page}"));
+    page["enums"][at as usize].clone()
+}
+
 /// The declaration `wq signals` names `name`, in a trace.
 fn declaration<'a>(trace: &'a Trace, name: &str) -> &'a Declaration {
     trace
@@ -199,7 +207,7 @@ fn scope_and_variable_kinds_keep_their_own_names() {
 fn the_enum_table_is_shown_with_its_signals() {
     let page = signals(&fixture("sv/verilator_sv.fst"));
     assert_eq!(
-        declared(&page, "TOP.top.state[2:0]")["enum"],
+        table_of(&page, "TOP.top.state[2:0]"),
         json!({
             "name": "sv_pkg::state_t",
             "labels": [
@@ -218,7 +226,7 @@ fn the_enum_table_is_shown_with_its_signals() {
 
     let page = signals(&fixture("vhdl/nine.fst"));
     assert_eq!(
-        declared(&page, "nine.c")["enum"],
+        table_of(&page, "nine.c"),
         json!({
             "name": "color",
             "labels": [
@@ -435,6 +443,73 @@ fn clock_of(file: &str) -> &'static str {
     } else {
         "tb.clk"
     }
+}
+
+#[test]
+fn an_enum_table_is_emitted_once_and_bounded_by_the_limit() {
+    // Two tables of three labels, referred to by five variables.
+    const WIRE: u8 = 16;
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    for (table, handle) in [("first", 1), ("second", 2)] {
+        w::enum_table(&mut hier, &format!("{table} 3 a b c 00 01 10"), handle);
+    }
+    for (name, handle) in [("p", 2), ("q", 2), ("r", 1), ("s", 2), ("t", 1)] {
+        w::enum_reference(&mut hier, handle);
+        w::var(&mut hier, WIRE, name, 2, 0);
+    }
+    w::upscope(&mut hier);
+    let widths = [2u32; 5];
+    let mut file = w::header(0, -9, "writer", "");
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    let fst = Scratch::write("enums.fst", w::finish(file));
+
+    let page = signals(&fst.arg());
+    let labels = json!([
+        {"value": "00", "label": "a"},
+        {"value": "01", "label": "b"},
+        {"value": "10", "label": "c"}
+    ]);
+    assert_eq!(
+        page["enums"],
+        json!([{"name": "second", "labels": labels}, {"name": "first", "labels": labels}])
+    );
+    for (name, at) in [("p", 0), ("q", 0), ("r", 1), ("s", 0), ("t", 1)] {
+        assert_eq!(declared(&page, &format!("top.{name}"))["enum"], json!(at));
+    }
+    assert_eq!(page["truncated"], json!(false));
+
+    // Five labels are left for two tables once every signal fits.
+    let (status, page) = ask(&["signals", &fst.arg(), "--limit", "5"]);
+    assert_eq!(status, 0, "{page}");
+    assert_eq!(page["signals"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        page["enums"][0],
+        json!({"name": "second", "labels": labels})
+    );
+    assert_eq!(page["enums"][1]["labels"].as_array().unwrap().len(), 2);
+    assert_eq!(page["enums"][1]["truncated"], json!(true));
+    assert_eq!(page["truncated"], json!(true));
+
+    // A table only cut signals refer to is left out.
+    let (status, page) = ask(&["signals", &fst.arg(), "--limit", "2"]);
+    assert_eq!(status, 0, "{page}");
+    assert_eq!(page["enums"].as_array().unwrap().len(), 1);
+    assert_eq!(page["enums"][0]["name"], json!("second"));
+    assert_eq!(page["truncated"], json!(true));
+}
+
+#[test]
+fn a_vcd_real_of_width_zero_is_not_listed_as_skipped() {
+    let vcd = Scratch::write(
+        "real0.vcd",
+        b"$timescale 1ns $end $scope module top $end $var real 0 ! r $end $upscope $end \
+          $enddefinitions $end\n#0\nr1.5 !\n",
+    );
+    let declaration = declared(&signals(&vcd.arg()), "top.r");
+    assert_eq!(declaration["width"], json!(0));
+    assert!(declaration.get("skipped").is_none(), "{declaration}");
 }
 
 #[test]

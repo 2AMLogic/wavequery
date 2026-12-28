@@ -440,6 +440,7 @@ fn parse_var(
         signal,
         enum_table: None,
         nine_value: false,
+        skipped: None,
     });
     Ok(())
 }

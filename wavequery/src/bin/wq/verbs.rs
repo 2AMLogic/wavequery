@@ -8,14 +8,13 @@ use num_rational::BigRational;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Display;
 use wavequery::activity::summarize;
 use wavequery::analog::{
     self, CrossingsIter, Edge, NoTransition, SettlingEntry, TimeBound, TransitionSpec, Waveform,
 };
-use wavequery::model::{BitRange, Logic, SignalId, Trace, Transition, Value, VarKind};
+use wavequery::model::{BitRange, Logic, SignalId, SkipReason, Trace, Transition, Value, VarKind};
 use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
 use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
 use wavequery::spice_raw::{Plot, Signal};
@@ -204,6 +203,11 @@ struct SignalsVcd<'a> {
     context: Context<'a>,
     limit: usize,
     signals: Vec<DeclarationOut<'a>>,
+    /// The enumeration tables the listed signals refer to, each once, in the
+    /// order first referred to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enums: Vec<EnumOut<'a>>,
+    /// Whether `--limit` cut the signals or the labels of a table.
     truncated: bool,
 }
 
@@ -217,9 +221,9 @@ struct DeclarationOut<'a> {
     /// The declared bit range, `{"left":..,"right":..}` or `{"index":..}`.
     range: Option<BitRangeOut>,
     /// The enumeration the variable takes its values from, where the file
-    /// says so: its name and, in the file's order, each value with its label.
+    /// says so: a position in the document's `enums`.
     #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
-    enumeration: Option<EnumOut<'a>>,
+    enumeration: Option<usize>,
     /// Present when a nine-value digit of this signal was read as a four-state one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     nine_value: bool,
@@ -231,7 +235,11 @@ struct DeclarationOut<'a> {
 #[derive(Serialize)]
 struct EnumOut<'a> {
     name: &'a str,
+    /// Each value with its label, in the file's order.
     labels: Vec<EnumLabelOut<'a>>,
+    /// Present when `--limit` cut the labels.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -241,37 +249,58 @@ struct EnumLabelOut<'a> {
 }
 
 impl<'a> DeclarationOut<'a> {
-    fn new(
-        index: usize,
-        name: &'a str,
-        declaration: &'a wavequery::model::Declaration,
-        trace: &'a Trace,
-    ) -> Self {
-        let enumeration = declaration.enum_table.map(|at| {
-            let table = &trace.enums[at];
-            EnumOut {
-                name: &table.name,
-                labels: table
-                    .labels
-                    .iter()
-                    .map(|label| EnumLabelOut {
-                        value: &label.value,
-                        label: &label.label,
-                    })
-                    .collect(),
-            }
-        });
+    fn new(index: usize, name: &'a str, declaration: &'a wavequery::model::Declaration) -> Self {
         Self {
             index,
             name,
             kind: declaration.kind.name(),
             width: declaration.width,
             range: declaration.range.map(BitRangeOut::from),
-            enumeration,
+            enumeration: declaration.enum_table,
             nine_value: declaration.nine_value,
-            skipped: (declaration.width == 0).then_some("variable_length_string"),
+            skipped: declaration.skipped.map(SkipReason::name),
         }
     }
+}
+
+/// The tables `signals` refer to, each once, with every reference rewritten
+/// from a position in [`Trace::enums`] to one in the returned list. `limit`
+/// bounds the labels of all of them together, so a large table, or many,
+/// cannot make an unbounded document.
+fn enum_tables<'a>(
+    signals: &mut [DeclarationOut<'a>],
+    trace: &'a Trace,
+    limit: usize,
+) -> Vec<EnumOut<'a>> {
+    let mut positions = HashMap::new();
+    let mut tables = Vec::new();
+    let mut budget = limit;
+    for signal in signals {
+        let Some(at) = signal.enumeration else {
+            continue;
+        };
+        let position = *positions.entry(at).or_insert_with(|| {
+            let table = &trace.enums[at];
+            let labels: Vec<EnumLabelOut> = table
+                .labels
+                .iter()
+                .take(budget)
+                .map(|label| EnumLabelOut {
+                    value: &label.value,
+                    label: &label.label,
+                })
+                .collect();
+            budget -= labels.len();
+            tables.push(EnumOut {
+                name: &table.name,
+                truncated: labels.len() < table.labels.len(),
+                labels,
+            });
+            tables.len() - 1
+        });
+        signal.enumeration = Some(position);
+    }
+    tables
 }
 
 #[derive(Clone, Copy)]
@@ -747,17 +776,18 @@ fn signals<'a>(
                     scope.is_none_or(|prefix| in_scope(&vcd.trace, declaration, prefix))
                         && matching(name)
                 })
-                .map(|(index, (name, declaration))| {
-                    DeclarationOut::new(index, name, declaration, &vcd.trace)
-                })
+                .map(|(index, (name, declaration))| DeclarationOut::new(index, name, declaration))
                 .take(limit.saturating_add(1))
                 .collect();
-            let truncated = signals.len() > limit;
+            let cut = signals.len() > limit;
             signals.truncate(limit);
+            let enums = enum_tables(&mut signals, &vcd.trace, limit);
+            let truncated = cut || enums.iter().any(|table| table.truncated);
             Report::SignalsVcd(SignalsVcd {
                 context: source.context(),
                 limit,
                 signals,
+                enums,
                 truncated,
             })
         }
