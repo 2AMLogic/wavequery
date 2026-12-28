@@ -307,7 +307,7 @@ struct SliceSignal {
 #[derive(Serialize)]
 struct Initial<'a> {
     index: usize,
-    signal: String,
+    signal: &'a str,
     /// `null` before the signal's first sample.
     value: Option<Sample<'a>>,
 }
@@ -316,7 +316,7 @@ struct Initial<'a> {
 struct Event<'a> {
     at: Coordinate,
     index: usize,
-    signal: String,
+    signal: &'a str,
     value: Sample<'a>,
 }
 
@@ -850,7 +850,7 @@ fn vcd_slice<'a>(
         .iter()
         .map(|selection| Initial {
             index: selection.index,
-            signal: selection.name.clone(),
+            signal: vcd.names[selection.index].as_str(),
             value: trace.value_at(selection.signal, start).map(Sample::Logic),
         })
         .collect();
@@ -876,7 +876,7 @@ fn vcd_slice<'a>(
         events.push(Event {
             at: Coordinate::Tick(at),
             index: selected[order].index,
-            signal: selected[order].name.clone(),
+            signal: vcd.names[selected[order].index].as_str(),
             value: Sample::Logic(&changes[index].value),
         });
         if let Some(next) = changes.get(index + 1).filter(|change| change.time <= end) {
@@ -1028,7 +1028,7 @@ fn raw_slice<'a>(
         .zip(&selected_samples)
         .map(|(selection, signal)| Initial {
             index: selection.index,
-            signal: selection.name.clone(),
+            signal: plot.variables()[selection.index].name(),
             value: initial_point.and_then(|(point, _)| sample((*signal)?, point)),
         })
         .collect();
@@ -1051,7 +1051,7 @@ fn raw_slice<'a>(
                 events.push(Event {
                     at,
                     index: selection.index,
-                    signal: selection.name.clone(),
+                    signal: plot.variables()[selection.index].name(),
                     value,
                 });
             }
