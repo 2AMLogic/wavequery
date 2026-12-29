@@ -3,4 +3,5 @@ V1 in 0 PULSE(0 1 0 1u 1u 5u 10u)
 R1 in out 1k
 C1 out 0 1u
 .tran 1u 6u
+.meas tran supply_charge INTEG i(V1) from=0 to=5u
 .end

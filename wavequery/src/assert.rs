@@ -68,6 +68,11 @@
 //!   repeats `with` and `combine`, and its samples list both variables. A
 //!   `delay` record with a pair on either side also names the response in
 //!   `to_signal`, `to_with` and `to_combine`.
+//! - `integral` bounds the signed area of `signal`, or its time average
+//!   with `"quantity": "average"`. `times` names an optional second factor
+//!   and `negate` reverses the first signal. The check accepts real rawfile,
+//!   VCD and FST signals. [`Waveform::integrate`] integrates exactly and
+//!   the inclusive `min` and `max` limits apply before reporting rounds.
 //! - **Timing checks** (`period`, `slew`, `margin`) share their measurement
 //!   with the `wq` verbs of the same name, so a check decides on the numbers
 //!   the verb prints. `period` and `slew` read real rawfile plots and real
@@ -189,6 +194,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 mod activity;
+mod sampled;
 mod timing;
 
 /// The default [`Manifest::max_events`].
@@ -278,8 +284,19 @@ pub enum PlotSelector {
     Name(String),
 }
 
+/// Which result of an integration is held to the assertion's limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegralQuantity {
+    /// Signed area over the window.
+    #[default]
+    Integral,
+    /// Time average, or the instantaneous value in a point window.
+    Average,
+}
+
 /// What one assertion checks. Digital checks, `margin` and `activity` need a
-/// VCD or FST trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
+/// VCD or FST trace, analog checks a real rawfile plot, and `integral`, `period`, `slew` and `diff`
 /// read both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -509,6 +526,28 @@ pub enum Check {
         start: Option<f64>,
         /// The last coordinate of the window. The last sample when absent.
         #[serde(default)]
+        end: Option<f64>,
+    },
+    /// The signed integral or average of a real signal or product lies
+    /// between the inclusive limits. At least one limit is required.
+    Integral {
+        /// First signal of the integrand.
+        signal: String,
+        /// Optional second factor.
+        times: Option<String>,
+        /// Negate the first signal before integration.
+        #[serde(default)]
+        negate: bool,
+        /// Check the integral by default, or the average.
+        #[serde(default)]
+        quantity: IntegralQuantity,
+        /// Least allowed value.
+        min: Option<f64>,
+        /// Greatest allowed value.
+        max: Option<f64>,
+        /// First coordinate, defaulting to the start of the sampled overlap.
+        start: Option<f64>,
+        /// Last coordinate, defaulting to the end of the sampled overlap.
         end: Option<f64>,
     },
     /// The gain of a frequency response in dB at `at` Hz, the lowest
@@ -854,6 +893,7 @@ impl Check {
             Self::Delay { .. } => "delay",
             Self::Mean { .. } => "mean",
             Self::Rms { .. } => "rms",
+            Self::Integral { .. } => "integral",
             Self::Gain { .. } => "gain",
             Self::Bandwidth { .. } => "bandwidth",
             Self::PhaseMargin { .. } => "phase_margin",
@@ -938,7 +978,8 @@ impl Check {
                 end,
                 ..
             } => (Subject::new(signal, with, combine), start, end),
-            Self::Equals { .. }
+            Self::Integral { .. }
+            | Self::Equals { .. }
             | Self::NoXz { .. }
             | Self::Gain { .. }
             | Self::Bandwidth { .. }
@@ -978,6 +1019,7 @@ impl Check {
             | Self::Settling { signal, .. }
             | Self::Crossings { signal, .. }
             | Self::Mean { signal, .. }
+            | Self::Integral { signal, .. }
             | Self::Rms { signal, .. }
             | Self::Gain { signal, .. }
             | Self::Bandwidth { signal, .. }
@@ -1206,7 +1248,19 @@ impl Manifest {
                 ordered(id, *start, *end)
             }
             Check::NoXz { start, end, .. } => ordered(id, *start, *end),
-            Check::Bounds {
+            Check::Integral {
+                times: Some(name), ..
+            } if name.is_empty() => {
+                Err(invalid(format!("assertion `{id}`: `times` names a signal")))
+            }
+            Check::Integral {
+                min,
+                max,
+                start,
+                end,
+                ..
+            }
+            | Check::Bounds {
                 min,
                 max,
                 start,
@@ -1457,6 +1511,18 @@ pub struct Response {
     pub to_combine: Option<Combine>,
 }
 
+/// The operands and result selected by an integral assertion, alongside
+/// the first operand in [`Failure::signal`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IntegratedSignal {
+    /// Second factor, when requested.
+    pub times: Option<String>,
+    /// Whether the first operand was negated.
+    pub negate: bool,
+    /// Which result exceeded its limits.
+    pub quantity: IntegralQuantity,
+}
+
 /// One counterexample: the coordinate where an assertion did not hold, what it
 /// expected and what it measured, and a slice of the signal around it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1486,6 +1552,9 @@ pub struct Failure {
     /// trigger.
     #[serde(flatten)]
     pub response: Option<Box<Response>>,
+    /// The integrand and quantity of an integral check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Box<IntegratedSignal>>,
     /// What did not hold.
     pub reason: Violation,
     /// The coordinate of the counterexample.
@@ -2253,6 +2322,7 @@ impl Frame<'_> {
             with: None,
             combine: None,
             response: None,
+            integration: None,
             reason,
             at: None,
             expected: None,
@@ -2344,8 +2414,9 @@ fn evaluate(
             match check {
                 Check::Diff { .. } => reference_diff(&frame, check, unit, references),
                 Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
-                Check::Period { .. } => timing::period(&frame, timing::Input::Vcd(trace), check),
-                Check::Slew { .. } => timing::slew(&frame, timing::Input::Vcd(trace), check),
+                Check::Integral { .. } => sampled::integral(&frame, sampled::Input::Vcd(trace), check).unwrap_or_else(Outcome::Errored),
+                Check::Period { .. } => timing::period(&frame, sampled::Input::Vcd(trace), check),
+                Check::Slew { .. } => timing::slew(&frame, sampled::Input::Vcd(trace), check),
                 Check::Margin { .. } => timing::margin(&frame, trace, check),
                 Check::Activity { .. } => activity::activity(&frame, trace, check),
                 _ if check.is_frequency() => Outcome::Errored(frame.fault(
@@ -2371,8 +2442,10 @@ fn evaluate(
         Unit::Raw { plot, .. } => match check {
             Check::Diff { .. } => reference_diff(&frame, check, unit, references),
             _ if check.is_frequency() => frequency(&frame, plot, check),
-            Check::Period { .. } => timing::period(&frame, timing::Input::Raw(plot), check),
-            Check::Slew { .. } => timing::slew(&frame, timing::Input::Raw(plot), check),
+            Check::Integral { .. } => sampled::integral(&frame, sampled::Input::Raw(plot), check)
+                .unwrap_or_else(Outcome::Errored),
+            Check::Period { .. } => timing::period(&frame, sampled::Input::Raw(plot), check),
+            Check::Slew { .. } => timing::slew(&frame, sampled::Input::Raw(plot), check),
             Check::Margin { .. } => Outcome::Errored(frame.fault(
                 check.signal(),
                 Problem::Unsupported,
