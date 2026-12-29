@@ -11,7 +11,7 @@ delay and setup and hold margins, and runs declarative batch assertion manifests
 
 The browser workbench (`wavequery-wasm` and `site/`) queries and diffs VCD, FST
 and SPICE rawfiles. For an FST file its JSON also names each signal's `enum`
-table and says where values were mapped (`nine_value`) or not read (`skipped`).
+table (`aliasEnums` for its differently declared aliases) and says where values were mapped (`nine_value`) or not read (`skipped`).
 It returns at most `MAX_EVENTS` enum labels across all tables, and marks a table
 that lost any with `truncated: true`.
 

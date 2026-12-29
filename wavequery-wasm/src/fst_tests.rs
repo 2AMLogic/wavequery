@@ -174,6 +174,78 @@ fn enum_labels_are_bounded_and_deterministic() {
     assert_eq!(enums[0]["truncated"], true);
 }
 
+/// One bit declared three times: plain, and as two differently typed
+/// enumerations. Each path keeps its own table, or none.
+#[test]
+fn aliases_keep_their_own_enum_tables() {
+    const WIRE: u8 = 16;
+    let widths = [1u32];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, WIRE, "bits", 1, 0);
+    for (handle, name, table) in [(1, "enable", "enable_t"), (2, "state", "state_t")] {
+        let labels = if handle == 1 { "OFF ON" } else { "IDLE RUN" };
+        w::enum_table(&mut hier, &format!("{table} 2 {labels} 0 1"), handle);
+        w::enum_reference(&mut hier, handle);
+        w::var(&mut hier, WIRE, name, 1, 1);
+    }
+    w::upscope(&mut hier);
+    let records = [(0, w::one_bit(0, b'1'))];
+    let mut file = w::header(10, -9, "writer", "");
+    file.extend(w::section(
+        0,
+        10,
+        &widths,
+        &[5],
+        Some(&w::frame_of(&widths)),
+        &records,
+    ));
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    let data = w::finish(file);
+
+    let response = ask("auto", &data, None);
+    for view in [&response, &response["agentSummary"]] {
+        let table = |at: &Value| view["enums"][at.as_u64().unwrap() as usize]["name"].clone();
+        assert_eq!(view["signals"].as_array().unwrap().len(), 1, "{view}");
+        let row = &view["signals"][0];
+        assert_eq!(row["path"], "top.bits");
+        assert!(row.get("enum").is_none(), "{view}");
+        let aliases: Vec<_> = row["aliasEnums"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alias| (alias["path"].clone(), table(&alias["enum"])))
+            .collect();
+        assert_eq!(
+            aliases,
+            [
+                (json!("top.enable"), json!("enable_t")),
+                (json!("top.state"), json!("state_t"))
+            ]
+        );
+    }
+
+    // The label budget is shared by every table referred to.
+    let response: Value = serde_json::from_str(&request("auto", &data, None, 3)).unwrap();
+    assert_eq!(response["enums"][0]["labels"].as_array().unwrap().len(), 2);
+    assert_eq!(response["enums"][1]["labels"].as_array().unwrap().len(), 1);
+    assert_eq!(response["enums"][1]["truncated"], true);
+}
+
+#[test]
+fn a_comparison_that_cannot_run_is_reported() {
+    let data = fixture("port/port.fst");
+    let response = ask("auto", &data, Some(&data));
+    for view in [&response, &response["agentSummary"]] {
+        assert_eq!(view["diff"]["pass"], false, "{view}");
+        assert!(view["diff"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("values skipped (port_strength)"));
+    }
+}
+
 #[test]
 fn mapped_and_skipped_values_are_reported() {
     let response = ask("auto", &fixture("vhdl/nine.fst"), None);

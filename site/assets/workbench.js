@@ -392,6 +392,9 @@
         return;
       }
       hideError();
+      if (resp.diff && resp.diff.error) {
+        showError(`diff could not run: ${resp.diff.error}`);
+      }
       setWasmStatus(
         "ready",
         `WASM · READY (${formatBytes(state.wasmBytes)})`
@@ -777,7 +780,12 @@
       : "None in window";
     const isGlitch = shortest && shortest.durationTicks <= 4;
 
+    const notCompared = resp.diff && resp.diff.error
+      ? [{ k: "Diff Verdict", v: "NOT COMPARED", tone: "red" }]
+      : [];
+
     setMetricsCells([
+      ...notCompared,
       {
         k: "Hierarchy",
         v: `${resp.scopeCount} scopes // ${(resp.signals || []).length} signals`,
