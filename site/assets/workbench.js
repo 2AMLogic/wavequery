@@ -611,7 +611,7 @@
     el.analogSignalCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
     el.analogThresholdCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
     el.analogSettleCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
-    el.diffTolCluster.classList.toggle("hidden", !(resp.format === "vcd" && hasDiff));
+    el.diffTolCluster.classList.toggle("hidden", !((resp.format === "vcd" || resp.format === "fst") && hasDiff));
 
     el.scopeTimingLabel.textContent = `WASM: ${state.lastWallMs.toFixed(2)} ms`;
 
@@ -1935,9 +1935,9 @@
   function resetCursorPrompt(resp) {
     el.cursorValues.innerHTML = "";
     if (resp.format === "spice_raw") {
-      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample values (drop .vcd/.raw on scope)`;
+      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample values (drop .vcd/.fst/.raw on scope)`;
     } else {
-      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex (drop .vcd/.raw on scope)`;
+      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex (drop .vcd/.fst/.raw on scope)`;
     }
   }
 

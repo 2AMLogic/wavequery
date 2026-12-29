@@ -9,6 +9,12 @@ The `wq` CLI answers bounded JSON queries, compares traces, reports propagation
 delay and setup and hold margins, and runs declarative batch assertion manifests
 ([CLI guide](wavequery/README.md)).
 
+The browser workbench (`wavequery-wasm` and `site/`) queries and diffs VCD, FST
+and SPICE rawfiles. For an FST file its JSON also names each signal's `enum`
+table and says where values were mapped (`nine_value`) or not read (`skipped`).
+It returns at most `MAX_EVENTS` enum labels across all tables, and marks a table
+that lost any with `truncated: true`.
+
 ## Why build this
 
 AI hardware agents and automated CI benches cannot squint at a waveform viewer,

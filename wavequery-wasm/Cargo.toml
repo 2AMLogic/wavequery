@@ -13,3 +13,7 @@ publish = false
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 wavequery = { path = "../wavequery" }
+
+[dev-dependencies]
+# Compresses the hierarchy of a hand-built FST in the tests.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }

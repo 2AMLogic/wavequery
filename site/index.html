@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>wavequery // VCD &amp; SPICE Waveform Engine | 2AM Logic</title>
-  <meta name="description" content="Query IEEE 1364 VCD and ngspice SPICE .raw waveforms into bounded, deterministic JSON in WebAssembly.">
-  <meta property="og:title" content="wavequery // VCD &amp; SPICE Waveform Engine | 2AM Logic">
+  <title>wavequery // VCD, FST &amp; SPICE Waveform Engine | 2AM Logic</title>
+  <meta name="description" content="Query IEEE 1364 VCD, FST and ngspice SPICE .raw waveforms into bounded, deterministic JSON in WebAssembly.">
+  <meta property="og:title" content="wavequery // VCD, FST &amp; SPICE Waveform Engine | 2AM Logic">
   <meta property="og:description" content="Interactive Rust-to-WebAssembly digital logic analyzer, analog SPICE measurement engine, and trace diff workbench by 2AM Logic.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wavequery.2amlogic.com/">
@@ -26,7 +26,7 @@
         <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
         <span class="brand-sep">//</span>
         <span class="instrument-id">wavequery</span>
-        <span class="instrument-tag">VCD &amp; SPICE WAVEFORM ENGINE</span>
+        <span class="instrument-tag">VCD, FST &amp; SPICE WAVEFORM ENGINE</span>
       </div>
       <div class="topbar-right">
         <div class="status-pill" id="wasm-status-pill">
@@ -47,10 +47,10 @@
       </div>
 
       <div class="toolbar-cluster">
-        <input type="file" id="file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
-        <input type="file" id="ref-file-input" accept=".vcd,.raw,text/plain,application/octet-stream" class="hidden">
-        <button type="button" class="btn btn-orange" id="open-file-btn" title="Load or drop a local .vcd or SPICE .raw file onto the scope">Open .vcd/.raw</button>
-        <button type="button" class="btn" id="open-ref-btn" title="Load a reference .vcd or .raw file to run wavequery::diff">Diff...</button>
+        <input type="file" id="file-input" accept=".vcd,.fst,.raw,text/plain,application/octet-stream" class="hidden">
+        <input type="file" id="ref-file-input" accept=".vcd,.fst,.raw,text/plain,application/octet-stream" class="hidden">
+        <button type="button" class="btn btn-orange" id="open-file-btn" title="Load or drop a local .vcd, .fst or SPICE .raw file onto the scope">Open .vcd/.fst/.raw</button>
+        <button type="button" class="btn" id="open-ref-btn" title="Load a reference .vcd, .fst or .raw file to run wavequery::diff">Diff...</button>
       </div>
 
       <div class="toolbar-cluster">
@@ -113,7 +113,7 @@
         </div>
 
         <div class="cursor-readout" id="cursor-readout">
-          <span class="cursor-time" id="cursor-time">CURSOR: hover trace to inspect instantaneous values (drop .vcd/.raw on scope)</span>
+          <span class="cursor-time" id="cursor-time">CURSOR: hover trace to inspect instantaneous values (drop .vcd/.fst/.raw on scope)</span>
           <div class="cursor-values" id="cursor-values"></div>
         </div>
 
