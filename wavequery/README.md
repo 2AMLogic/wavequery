@@ -37,7 +37,7 @@ accident. `wq --help` prints the synopsis.
   state and two strengths per bit, which have no four-state value: it is
   listed at its width with `"skipped":"port_strength"`, and its changes are
   not read. Not read, each an `invalid_fst` diagnostic that
-  names the construct: FastLZ, bzip2 and zstd blocks, a scope, variable or
+  names the construct: bzip2 and zstd blocks, a scope, variable or
   attribute type the reader does not know, and a declared length or count
   larger than its bytes can carry (no block may expand past 1 GiB).
 - A rawfile holds one or more plots. `--plot <n>` selects one by index and

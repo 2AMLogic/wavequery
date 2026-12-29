@@ -3,7 +3,7 @@
 mod common;
 
 use common::fst_writer as w;
-use common::{close, dump_blocks_vcd, one_change_per_line, vcd_corpus, Scratch};
+use common::{close, dump_blocks_vcd, one_change_per_line, repeating_vcd, vcd_corpus, Scratch};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -242,6 +242,10 @@ fn regenerate_fixtures() {
         .filter_map(|entry| entry.ok())
     {
         let path = entry.path();
+        // The fixtures in subdirectories have generators of their own.
+        if path.is_dir() {
+            continue;
+        }
         if path.file_name().is_some_and(|name| name != "generate.sh") {
             std::fs::remove_file(path).unwrap();
         }
@@ -284,6 +288,16 @@ fn regenerate_fixtures() {
         assert!(output.status.success(), "{variant}: {:?}", output);
     }
     std::fs::remove_file(source).unwrap();
+    // Records long and regular enough that `-F` compresses them.
+    let source = dir.join("repeating_fastlz.vcd");
+    std::fs::write(&source, one_change_per_line(&repeating_vcd())).unwrap();
+    let output = Command::new(tool)
+        .arg("-F")
+        .arg(&source)
+        .arg(dir.join("repeating_fastlz.fst"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "repeating_fastlz: {output:?}");
     println!("wrote fixtures to {}", dir.display());
 }
 
@@ -299,6 +313,7 @@ fn the_committed_conversions_cover_the_corpus() {
                 "counter_zlib.fst",
                 "counter_gzip.fst",
                 "counter_fastlz.fst",
+                "repeating_fastlz.fst",
             ]
             .map(str::to_owned),
         )
@@ -316,17 +331,167 @@ fn the_committed_conversions_cover_the_corpus() {
 }
 
 #[test]
-fn each_compression_the_converter_offers_is_read_or_refused() {
+fn each_compression_the_converter_offers_is_read() {
     let counter = &vcd_corpus()[0].1;
     let expected = parse_vcd(counter.as_bytes()).unwrap();
-    for variant in ["counter_zlib", "counter_gzip"] {
+    for variant in ["counter_zlib", "counter_gzip", "counter_fastlz"] {
         let bytes = std::fs::read(fixtures().join(format!("{variant}.fst"))).unwrap();
         assert!(is_fst(&bytes), "{variant}");
         same_trace(variant, &expected, &parse_fst(&bytes).unwrap()).unwrap();
     }
-    let fastlz = std::fs::read(fixtures().join("counter_fastlz.fst")).unwrap();
-    let error = parse_fst(&fastlz).expect_err("FastLZ is not read");
-    assert!(matches!(error.kind, ErrorKind::Unsupported(_)), "{error}");
+}
+
+#[test]
+fn fastlz_compressed_records_read_as_their_vcd() {
+    // Every record of `counter_fastlz.fst` is stored raw; these are not.
+    let source = std::fs::read_to_string(fixtures().join("repeating_fastlz.vcd")).unwrap();
+    assert_eq!(source, one_change_per_line(&repeating_vcd()));
+    let mut bytes = std::fs::read(fixtures().join("repeating_fastlz.fst")).unwrap();
+    let expected = parse_vcd(source.as_bytes()).unwrap();
+    same_trace("repeating_fastlz", &expected, &parse_fst(&bytes).unwrap()).unwrap();
+
+    // Read as zlib the same records fail, so they really are compressed.
+    let data = lengths(&bytes)
+        .into_iter()
+        .find(|(block, _)| matches!(block, 1 | 5 | 8))
+        .unwrap()
+        .1;
+    let pack = data + bytes[data..].iter().position(|&byte| byte == b'F').unwrap();
+    bytes[pack] = b'Z';
+    let error = parse_fst(&bytes).expect_err("FastLZ records are not zlib");
+    assert!(matches!(error.kind, ErrorKind::Decompress(_)), "{error}");
+}
+
+/// The record of an 8-bit vector whose change `i` puts the value `i % 256`
+/// one time table entry after the change before: 9 bytes a change.
+fn counting_record(changes: usize) -> Vec<u8> {
+    (0..changes)
+        .flat_map(|i| w::vector(u32::from(i > 0), format!("{:08b}", i % 256).as_bytes()))
+        .collect()
+}
+
+/// A file with one 8-bit vector whose FastLZ record declares `declared`
+/// bytes and holds `stream`, over a time table of `times` entries.
+fn fastlz_file(declared: u64, stream: &[u8], times: u64) -> Vec<u8> {
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 16, "v", 8, 0);
+    w::upscope(&mut hier);
+    let record = [w::uvar(declared), stream.to_vec()].concat();
+    let times: Vec<u64> = (0..times).collect();
+    let end = times.len() as u64 - 1;
+    let mut file = w::header(end, -9, "writer", "");
+    file.extend(w::packed_section(
+        b'F',
+        0,
+        end,
+        &[8],
+        &times,
+        Some(&w::frame_of(&[8])),
+        &[(0, record)],
+    ));
+    file.extend(w::geometry(&[8]));
+    file.extend(w::hierarchy(&hier));
+    w::finish(file)
+}
+
+/// Checks that change `i` of the file's one signal holds `value(i)`.
+fn holds(file: &[u8], changes: usize, value: impl Fn(usize) -> usize) {
+    let trace = parse_fst(file).unwrap();
+    let v = trace.find(&["top"], "v", None).unwrap();
+    assert_eq!(trace.end_time, changes as u64 - 1);
+    for i in 0..changes {
+        let expected = format!("{:08b}", value(i) % 256);
+        assert_eq!(
+            trace.value_at(v.signal, i as u64),
+            Some(&Value::Vector(vector(&expected))),
+            "change {i}"
+        );
+    }
+}
+
+#[test]
+fn fastlz_level_1_records_decode() {
+    // 100 changes spelled out; changes 1 to 10 again, from 891 bytes back;
+    // then the last of them 20 times more, each match over its own output.
+    let mut stream = Vec::new();
+    w::fastlz_literals(&mut stream, &counting_record(100));
+    w::fastlz_match(&mut stream, 1, 90, 891);
+    w::fastlz_match(&mut stream, 1, 180, 9);
+    // A short match: all but the last digit of the change before.
+    w::fastlz_match(&mut stream, 1, 8, 9);
+    w::fastlz_literals(&mut stream, b"1");
+    let file = fastlz_file(131 * 9, &stream, 131);
+    holds(&file, 131, |i| match i {
+        0..100 => i,
+        100..110 => i - 99,
+        110..130 => 10,
+        _ => 11,
+    });
+}
+
+#[test]
+fn fastlz_level_2_records_decode() {
+    // 1000 changes spelled out; changes 1 to 10 again, from 8991 bytes back,
+    // past what 13 bits reach; then the last of them 40 times more, a match
+    // over its own output whose length takes a second byte.
+    let mut stream = Vec::new();
+    w::fastlz_literals(&mut stream, &counting_record(1000));
+    stream[0] |= 1 << 5;
+    w::fastlz_match(&mut stream, 2, 90, 8991);
+    w::fastlz_match(&mut stream, 2, 360, 9);
+    let file = fastlz_file(1050 * 9, &stream, 1050);
+    holds(&file, 1050, |i| match i {
+        0..1000 => i,
+        1000..1010 => i - 999,
+        _ => 10,
+    });
+}
+
+#[test]
+fn malformed_fastlz_records_are_typed_errors() {
+    let plain = counting_record(2);
+    let mut good = Vec::new();
+    w::fastlz_literals(&mut good, &plain);
+    holds(&fastlz_file(18, &good, 2), 2, |i| i);
+
+    let after = |instruction: &[u8]| [&good[..], instruction].concat();
+    let mut unknown_level = good.clone();
+    unknown_level[0] |= 2 << 5;
+    let cases: [(&str, u64, Vec<u8>); 11] = [
+        ("an empty stream", 18, vec![]),
+        ("a cut literal run", 18, good[..good.len() - 1].to_vec()),
+        ("a match with no offset", 27, after(&[0x20])),
+        ("a long match with no length", 27, after(&[0xe0])),
+        ("a long match with no offset", 27, after(&[0xe0, 0])),
+        ("a match before the output", 27, after(&[0x20, 18])),
+        ("an unknown level", 18, unknown_level),
+        ("a literal past the length", 17, good.clone()),
+        ("a match past the length", 20, after(&[0x20, 8])),
+        ("an output short of the length", 19, good.clone()),
+        // Level 2 spells a far offset in two more bytes.
+        ("a far match cut short", 27, {
+            let mut stream = after(&[0x3f, 255, 0]);
+            stream[0] |= 1 << 5;
+            stream
+        }),
+    ];
+    for (what, declared, stream) in cases {
+        let error = parse_fst(&fastlz_file(declared, &stream, 3))
+            .err()
+            .unwrap_or_else(|| panic!("{what} parses"));
+        assert!(
+            matches!(error.kind, ErrorKind::Decompress(_) | ErrorKind::Corrupt(_)),
+            "{what}: {error:?}"
+        );
+    }
+    for declared in [30_000, MAX_BLOCK_BYTES + 1, u64::MAX] {
+        let error = parse_fst(&fastlz_file(declared, &good, 3)).unwrap_err();
+        assert!(
+            matches!(error.kind, ErrorKind::Limit(_)),
+            "{declared}: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -740,7 +905,7 @@ fn committed_fixtures() -> Vec<(String, Vec<u8>)> {
 fn every_cut_of_a_file_is_an_error() {
     for (name, bytes) in committed_fixtures() {
         let whole = parse_fst(&bytes);
-        assert_eq!(whole.is_ok(), !name.contains("fastlz"), "{name}: {whole:?}");
+        assert!(whole.is_ok(), "{name}: {whole:?}");
         for cut in 0..bytes.len() {
             let error = parse_fst(&bytes[..cut]).err().unwrap_or_else(|| {
                 panic!(
@@ -972,10 +1137,10 @@ fn constructs_the_model_cannot_hold_are_typed_errors() {
         "a scope type the reader does not know",
         build(&scope, &widths, &records),
     );
-    let mut fastlz = build(&hier, &widths, &records);
-    let position = fastlz.iter().position(|&b| b == b'Z').unwrap();
-    fastlz[position] = b'F';
-    unsupported("FastLZ value changes", fastlz);
+    let mut method = build(&hier, &widths, &records);
+    let position = method.iter().position(|&b| b == b'Z').unwrap();
+    method[position] = b'Q';
+    unsupported("an unknown pack type", method);
     let mut unknown = build(&hier, &widths, &records);
     let geometry_at = lengths(&unknown)
         .iter()

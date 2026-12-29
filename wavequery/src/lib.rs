@@ -6,6 +6,7 @@ pub mod activity;
 pub mod analog;
 pub mod assert;
 pub mod diff;
+mod fastlz;
 pub mod fst;
 pub mod model;
 pub mod period;

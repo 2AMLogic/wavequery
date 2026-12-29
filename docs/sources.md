@@ -10,6 +10,7 @@ row here.
 |---|---|---|---|
 | [`fst-reader`](https://crates.io/crates/fst-reader) (Kevin Laeufer, Cornell; formerly `fst-native`) | 0.17.1, crates.io | BSD-3-Clause (the `LICENSE` file in the crate: the Regents of the University of California, three clauses, no other licence text) | Behavioural reference for the file layout. Not a dependency. For #100 also its scope and variable types (`src/types.rs`), the attribute layouts, the enumeration table string and the variable-length string record (`src/io.rs`, `src/reader.rs`). |
 | [`fst-writer`](https://crates.io/crates/fst-writer) (Kevin Laeufer, Cornell) | 0.3.2, crates.io | BSD-3-Clause (the `LICENSE` file in the crate: Cornell University, three clauses) | Read for the two lengths the reader had no file to check against: a `port` variable carries `3 * bits + 2` in its length field, and a variable-length string is the geometry value `u32::MAX` with the length 0. Not a dependency. |
+| [FastLZ](https://github.com/ariya/FastLZ) (Ariya Hidayat and others) | commit `b1342da` | MIT (`LICENSE.MIT` in the repository) | For #114, the block format of the `F` pack type: the level 1 description and examples in `README.md`, and for level 2, which the description leaves unwritten, the behaviour of `fastlz2_decompress` in `fastlz.c`. `wavequery/src/fastlz.rs` is our own code, not a translation; its format-example tests use the four byte sequences of the `README.md`. Not a dependency. |
 | [`wellen`](https://crates.io/crates/wellen) | none | BSD-3-Clause, per `CONTRIBUTING.md` | Not read for this reader. |
 | `vcd2fst`, `fst2vcd` (GTKWave) | 3.3.116 (Ubuntu package), 3.3.121 and 3.3.127 (Debian packages) | Copyleft; run only as external black-box programs, never opened | Differential tests: `wavequery/tests/fst.rs` and the fixtures under `wavequery/tests/fixtures/fst/`. |
 | Verilator | 5.050 | `LGPL-3.0-only OR Artistic-2.0` (the notice in its headers); run only as an external black-box program, never opened | Wrote `wavequery/tests/fixtures/fst/sv/verilator_sv.{vcd,fst}`: `wavequery/tests/fst_hdl.rs`. |
@@ -62,7 +63,7 @@ Differences from the reference, found with `vcd2fst` output:
   change by two.
 - The first block's frame holds the values in effect when the block starts,
   and is recorded only where no change falls on that time.
-- FastLZ, bzip2 and zstd blocks, and any block type not listed in the
+- bzip2 and zstd blocks, and any block type not listed in the
   reader, are a typed `Unsupported` error rather than an attempt, as are a
   scope, variable or attribute type the reference does not define and a
   one-bit value with no nine-value form.
