@@ -109,7 +109,7 @@ pub fn is_known(value: &Value) -> bool {
         Value::Vector(bits) => {
             (0..bits.width()).all(|index| matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
         }
-        Value::Real(_) => false,
+        Value::Real(_) | Value::String(_) => false,
     }
 }
 

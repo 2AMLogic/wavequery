@@ -1,0 +1,31 @@
+$date wavequery fixture $end
+$version wavequery $end
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var string 0 " text $end
+$var wire 8 # data [7:0] $end
+$var string 0 $ caption $end
+$var string 0 " text_alias $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 #
+#5
+1!
+b00000001 #
+shello "
+#10
+0!
+b00000010 #
+s "
+sready $
+#15
+saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "
+#20
+sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "
+#25
+s\377\000\200 "
+#30
+sdone "

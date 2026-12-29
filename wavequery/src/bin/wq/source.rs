@@ -377,10 +377,17 @@ impl Vcd {
         Code::UnknownSignal.with(format!("no VCD signal named `{name}` in `{path}`"))
     }
 
-    /// Select a measurement input whose values the reader supports.
-    pub fn select_readable(&self, path: &str, name: &str) -> Result<VcdSelection, Diagnostic> {
+    /// Select a bit or numeric measurement input.
+    pub fn select_numeric(&self, path: &str, name: &str) -> Result<VcdSelection, Diagnostic> {
         let selection = self.select(path, name)?;
-        if let Some(reason) = self.trace.declarations()[selection.index].skipped {
+        let declaration = &self.trace.declarations()[selection.index];
+        if declaration.is_variable_length_string() {
+            return Err(Code::Unsupported.with(format!(
+                "`{}` in `{path}` is a variable-length string",
+                selection.name
+            )));
+        }
+        if let Some(reason) = declaration.skipped {
             return Err(Code::Unsupported.with(format!(
                 "values of `{}` in `{path}` were skipped ({})",
                 selection.name,

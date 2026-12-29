@@ -2,7 +2,7 @@
 //! [`crate::activity::summarize`], which `wq activity` prints.
 
 use super::*;
-use crate::activity::{digit, summarize, Summary};
+use crate::activity::{digit, summarize, Error as ActivityError, Summary};
 use crate::model::{Transition, VarKind};
 
 // A compact VCD can declare a wide signal with a one-digit value. Bound the
@@ -331,8 +331,12 @@ pub(super) fn activity(frame: &Frame, trace: &model::Trace, check: &Check) -> Ou
         max_distinct,
     ) {
         Ok(summary) => summary,
-        Err(reversed) => {
-            return Outcome::Errored(frame.fault(Some(signal), Problem::InvalidWindow, reversed))
+        Err(err) => {
+            let reason = match err {
+                ActivityError::ReversedWindow(_) => Problem::InvalidWindow,
+                ActivityError::UnsupportedSignal => Problem::Unsupported,
+            };
+            return Outcome::Errored(frame.fault(Some(signal), reason, err));
         }
     };
     let mut failures = frame.failures();

@@ -32,7 +32,7 @@ impl<'a> Operand<'a> {
     pub(super) fn load(frame: &Frame, input: Input<'a>, name: &str) -> Result<Self, Fault> {
         let (time, value) = match input {
             Input::Vcd(trace) => {
-                let declaration = vcd_declaration(frame, trace, name)?;
+                let declaration = numeric_declaration(frame, trace, name)?;
                 if !declaration.kind.is_real() {
                     return Err(frame.fault(
                         Some(name),
@@ -77,35 +77,6 @@ impl<'a> Operand<'a> {
     pub(super) fn waveform(&self, frame: &Frame) -> Result<Waveform<'_>, Fault> {
         Waveform::new(&self.time, &self.value)
             .map_err(|error| measurement_fault(frame, &self.name, error))
-    }
-}
-
-/// A declaration whose values the reader holds.
-pub(super) fn vcd_declaration<'a>(
-    frame: &Frame,
-    trace: &'a model::Trace,
-    name: &str,
-) -> Result<&'a Declaration, Fault> {
-    let declaration = find_declaration(trace, name).map_err(|reason| {
-        let message = match reason {
-            Problem::AmbiguousSignal => {
-                format!("several VCD signals are named `{name}` in `{}`", frame.path)
-            }
-            _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
-        };
-        frame.fault(Some(name), reason, message)
-    })?;
-    match declaration.skipped {
-        Some(reason) => Err(frame.fault(
-            Some(name),
-            Problem::Unsupported,
-            format!(
-                "values of `{name}` in `{}` were skipped ({})",
-                frame.path,
-                reason.name()
-            ),
-        )),
-        None => Ok(declaration),
     }
 }
 
