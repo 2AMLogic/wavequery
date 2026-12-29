@@ -3329,6 +3329,16 @@ fn spectrum_failure(
             fundamental * hz_per_unit,
             highest * hz_per_unit
         ),
+        Error::UnresolvedTone {
+            harmonic,
+            frequency,
+            nyquist,
+        } => Error::UnresolvedTone {
+            harmonic,
+            frequency: frequency * hz_per_unit,
+            nyquist: nyquist * hz_per_unit,
+        }
+        .to_string(),
         Error::FundamentalTooLow {
             fundamental,
             lowest,
@@ -3349,7 +3359,8 @@ fn spectrum_failure(
         | spectrum::Error::InvalidFundamental(_)
         | spectrum::Error::AboveNyquist { .. }
         | spectrum::Error::FundamentalTooHigh { .. }
-        | spectrum::Error::FundamentalTooLow { .. } => Code::InvalidMeasurement.with(at),
+        | spectrum::Error::FundamentalTooLow { .. }
+        | spectrum::Error::UnresolvedTone { .. } => Code::InvalidMeasurement.with(at),
     }
 }
 

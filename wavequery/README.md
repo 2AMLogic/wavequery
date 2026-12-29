@@ -731,7 +731,8 @@ is 0 and `snr_db` is `"Infinity"`.
   at the strongest nonzero-frequency bin, taking the lowest bin in a tie,
   and `fundamental_source` says `detected`. A sinusoid fitted to that bin and
   its neighbours estimates the offset within half a bin, rounded to zero
-  within 0.01 bin. If the fit leaves more than 10⁻⁴ of their power unexplained,
+  within 0.01 bin; an estimate at the half-bin edge is compared with the fit
+  at the next bin, and the better one stands. If the fit leaves more than 10⁻⁴ of their power unexplained,
   as with a neighbouring tone, detection uses the peak bin and sets
   `warning` to `unresolved_fundamental`. `fundamental_hz` is the frequency
   given or estimated, and `cycles` is that frequency times the window
@@ -744,6 +745,15 @@ is 0 and `snr_db` is `"Infinity"`.
   (3 under `hann`). On an even-length rectangular record a fundamental
   that rounds to the Nyquist bin is also refused. Its positive and negative
   frequencies overlap there, so its measured power depends on phase.
+  Under `rectangular`, a fundamental or harmonic off a bin whose
+  negative-frequency image would move its reading by more than about 0.8 %
+  (near Nyquist) has that image solved for and removed: its `amplitude` and
+  power are what its bin would hold from the tone alone. Such a tone within
+  a quarter cycle of the record below `nyquist_hz`, or above it and rounding
+  to the last bin, cannot be resolved, and the whole measurement is
+  `invalid_measurement`, naming the harmonic. This treatment is for the
+  fundamental and harmonics; a non-harmonic spur there is read from its bin
+  and depends on phase.
 - **Taper.** `--taper rectangular` (the default) leaves the record as it is:
   its kernel is one bin wide, so every harmonic is its own bin and DC is bin
   0. `--taper hann` multiplies the record, after its mean is removed, by

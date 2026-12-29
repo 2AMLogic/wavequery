@@ -318,14 +318,21 @@ fn number(value: &Value, signed: bool) -> Result<f64, NoNumber> {
         },
         Value::Vector(bits) => {
             let width = bits.width();
-            if (0..width).any(|index| !matches!(bits.bit(index), Some(Logic::Zero | Logic::One))) {
+            // Only the stored digits are walked: the rest repeat one digit,
+            // which is never a one.
+            let (stored, extension) = bits.stored();
+            if (stored < width && extension != Logic::Zero)
+                || (0..stored)
+                    .any(|index| !matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
+            {
                 return Err(NoNumber::Unknown);
             }
             let negative = signed && width > 0 && bits.bit(width - 1) == Some(Logic::One);
             // The magnitude of a negative two's complement word keeps its
             // low bits through the first one and inverts every bit above it.
             let mut invert = false;
-            let mut set_bits = (0..width).filter(|&index| {
+            // A negative word has a one at the top, so all of it is stored.
+            let mut set_bits = (0..stored).filter(|&index| {
                 let bit = bits.bit(index) == Some(Logic::One);
                 let set = bit ^ invert;
                 invert |= negative && bit;
@@ -581,5 +588,20 @@ mod tests {
         assert_eq!(edges(changes, 5, 5), []);
         assert_eq!(edges(changes, 9, 9), []);
         assert_eq!(edges("", 0, 9), []);
+    }
+
+    #[test]
+    fn implicit_padding_is_not_walked() {
+        // A walk of the declared width would never finish.
+        let number_of = |digits: &[u8], signed| {
+            let bits = crate::model::PackedVector::parse(digits, 1 << 60).unwrap();
+            real_value(&Value::Vector(bits), signed)
+        };
+        for signed in [false, true] {
+            assert_eq!(number_of(b"101", signed), Some(5.0));
+            assert_eq!(number_of(b"0", signed), Some(0.0));
+            assert_eq!(number_of(b"x", signed), None);
+            assert_eq!(number_of(b"z01", signed), None);
+        }
     }
 }

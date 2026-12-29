@@ -44,6 +44,7 @@ use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use std::fmt;
+use std::ops::RangeInclusive;
 
 /// The fewest samples a record holds.
 pub const MIN_POINTS: usize = 16;
@@ -61,6 +62,17 @@ const DETECTED_WHOLE_CYCLE: f64 = 0.01;
 /// The share of the power in the detected bin and its neighbours that one
 /// sinusoid may leave unexplained and still be taken for what they hold.
 const FIT_RESIDUAL: f64 = 1e-4;
+/// A fitted offset this close to half a bin has run into the edge of the
+/// search.
+const SEARCH_EDGE: f64 = 1e-3;
+/// The largest share of a tone's bin that its negative-frequency image may
+/// contribute, rectangular, before it is taken out. Half a bin of scalloping
+/// is 3.92 dB; this much cancellation on top stays within 4 dB.
+const IMAGE_SHARE: f64 = 0.008;
+/// A rectangular tone off a bin and nearer the Nyquist frequency than this
+/// many cycles of the record is less than half a bin from its image, and the
+/// record hardly holds its quadrature part: it is refused.
+const UNRESOLVED_BELOW_NYQUIST: f64 = 0.25;
 /// The SINAD of an ideal quantizer, in decibels: `1.76 + 6.02 N` for `N` bits.
 const IDEAL_SINAD_OFFSET_DB: f64 = 1.76;
 const IDEAL_SINAD_PER_BIT_DB: f64 = 6.02;
@@ -228,6 +240,14 @@ pub enum Error {
         lowest: f64,
         taper: Taper,
     },
+    /// A rectangular tone off a bin lies so near the Nyquist frequency that
+    /// its amplitude cannot be told from its phase. Holds the harmonic
+    /// number (one is the fundamental), its frequency and Nyquist.
+    UnresolvedTone {
+        harmonic: usize,
+        frequency: f64,
+        nyquist: f64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -271,6 +291,14 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "fundamental {fundamental} is too low; the {taper} taper measures from {lowest}"
+            ),
+            Self::UnresolvedTone {
+                harmonic,
+                frequency,
+                nyquist,
+            } => write!(
+                f,
+                "harmonic {harmonic} at {frequency} is too close to the Nyquist frequency {nyquist} to resolve its amplitude; choose a window that holds a whole number of periods"
             ),
         }
     }
@@ -434,8 +462,7 @@ pub fn analyze(
             if peak > highest_fundamental {
                 return Err(too_high(peak as f64 / duration));
             }
-            let fit = Fit::new(&transform, peak, spec.taper);
-            let cycles = match fit.cycles() {
+            let cycles = match detect(&transform, peak, spec.taper) {
                 Some(cycles) => cycles,
                 None => {
                     unresolved_fundamental = true;
@@ -457,6 +484,24 @@ pub fn analyze(
         return Err(too_high(fundamental));
     }
     let fractional_cycles = (cycles - cycles.round()).abs() > WHOLE_CYCLE;
+    // The power of the tone of `at` cycles in `bin`, and whether it was
+    // separated from its image. Within a quarter cycle of the Nyquist
+    // frequency the two cannot be told apart.
+    let tone = |harmonic: usize, bin: usize, at: f64| {
+        if spec.taper == Taper::Rectangular && (at - at.round()).abs() > WHOLE_CYCLE {
+            if at > limit - UNRESOLVED_BELOW_NYQUIST + WHOLE_CYCLE {
+                return Err(Error::UnresolvedTone {
+                    harmonic,
+                    frequency: at / duration,
+                    nyquist,
+                });
+            }
+            if let Some(power) = without_image(&transform, bin, at) {
+                return Ok((power, true));
+            }
+        }
+        Ok((zone(bin), false))
+    };
 
     let mut assigned = vec![false; half + 1];
     assigned[..dc_bins].fill(true);
@@ -481,8 +526,13 @@ pub fn analyze(
         if at > limit + WHOLE_CYCLE || bin > highest_bin {
             break;
         }
-        let power = zone(bin);
-        let amplitude = peak_amplitude(bin, power);
+        let (power, separated) = tone(harmonic, bin, at)?;
+        // A separated tone has both sides, on the Nyquist bin too.
+        let amplitude = if separated {
+            (2.0 * power).sqrt() * scale
+        } else {
+            peak_amplitude(bin, power)
+        };
         let frequency = harmonic as f64 * fundamental;
         assigned[bins(bin)].fill(true);
         if harmonic >= 2 {
@@ -515,7 +565,7 @@ pub fn analyze(
         }
         harmonic_count += 1;
     }
-    let signal_power = zone(fundamental_bin);
+    let (signal_power, _) = tone(1, fundamental_bin, cycles)?;
 
     let mut noise_power = 0.0;
     for bin in dc_bins..=half {
@@ -627,9 +677,9 @@ impl<'a> Fit<'a> {
         }
     }
 
-    /// The fitted cycles of the tone, snapped to the bin within
-    /// [`DETECTED_WHOLE_CYCLE`], or `None` if a single tone does not fit.
-    fn cycles(&self) -> Option<f64> {
+    /// The cycles within half a bin whose tone leaves the least of the
+    /// fitted bins unexplained, and the share it leaves.
+    fn best(&self) -> (f64, f64) {
         let whole = self.bin as f64;
         let residual = |at| {
             self.solve(at)
@@ -655,18 +705,17 @@ impl<'a> Fit<'a> {
             }
             step /= 10.0;
         }
-        if best_residual > FIT_RESIDUAL {
-            None
-        } else if (best - whole).abs() <= DETECTED_WHOLE_CYCLE {
-            Some(whole)
-        } else {
-            Some(best)
-        }
+        (best, best_residual)
     }
 
     /// The complex coefficient of the best-fitting sinusoid of `cycles`
     /// and the share of the fitted bins' power that it leaves unexplained.
     fn solve(&self, cycles: f64) -> Option<(Complex<f64>, f64)> {
+        self.solve_over(cycles, self.bin - 1..=(self.bin + 1).min(self.points / 2))
+    }
+
+    /// [`Fit::solve`] over the bins of `range`.
+    fn solve_over(&self, cycles: f64, range: RangeInclusive<usize>) -> Option<(Complex<f64>, f64)> {
         let n = self.points as f64;
         // The sum of `e^(2πixm/N)` over the record.
         let sum = |x: f64| {
@@ -686,9 +735,7 @@ impl<'a> Fit<'a> {
         // What `e^(±2πi cycles m/N)`, its mean removed, puts in bin `k`.
         let kernel = |cycles: f64, k: f64| tapered(cycles - k) - tapered(-k) * (sum(cycles) / n);
         let (mut uu, mut uv, mut vv, mut ux, mut vx, mut xx) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        let first = self.bin - 1;
-        let fitted = &self.transform[first..=(self.bin + 1).min(self.points / 2)];
-        for (k, &x) in (first..).zip(fitted) {
+        for (k, &x) in range.clone().zip(&self.transform[range]) {
             let (up, down) = (kernel(cycles, k as f64), kernel(-cycles, k as f64));
             // The real and imaginary parts of the complex amplitude.
             let (u, v) = (up + down, (up - down) * Complex::new(0.0, 1.0));
@@ -708,6 +755,63 @@ impl<'a> Fit<'a> {
         let im = (uu * vx - uv * ux) / determinant;
         Some((Complex::new(re, im), (xx - (re * ux + im * vx)) / xx))
     }
+}
+
+/// The cycles of the single tone behind the `peak` bin, snapped to a whole
+/// number within [`DETECTED_WHOLE_CYCLE`], or `None` if no single tone fits.
+/// The negative-frequency image can lift the bin on the far side of a tone
+/// that lies near half way, so a fit that runs into the edge of its search is
+/// compared with the fit at the bin beyond that edge.
+fn detect(transform: &[Complex<f64>], peak: usize, taper: Taper) -> Option<f64> {
+    let (mut best, mut residual) = Fit::new(transform, peak, taper).best();
+    let offset = best - peak as f64;
+    if offset.abs() > 0.5 - SEARCH_EDGE {
+        let beside = if offset < 0.0 { peak - 1 } else { peak + 1 };
+        if (1..=transform.len() / 2).contains(&beside) {
+            let other = Fit::new(transform, beside, taper).best();
+            if other.1 < residual {
+                (best, residual) = other;
+            }
+        }
+    }
+    if residual > FIT_RESIDUAL {
+        None
+    } else if (best - best.round()).abs() <= DETECTED_WHOLE_CYCLE {
+        Some(best.round())
+    } else {
+        Some(best)
+    }
+}
+
+/// The power that the tone of `at` cycles puts in `bin` of a rectangular
+/// record with its negative-frequency image taken out, when that image would
+/// change the reading by more than the documented bound allows. `None` when
+/// the image is too weak to matter or the tone lies on a bin, so that the bin
+/// power stands.
+fn without_image(transform: &[Complex<f64>], bin: usize, at: f64) -> Option<f64> {
+    let points = transform.len();
+    let offset = at - bin as f64;
+    if (at - at.round()).abs() <= WHOLE_CYCLE {
+        return None;
+    }
+    // The magnitude of the rectangular kernel `x` bins from its tone.
+    let kernel = |x: f64| {
+        let half_step = std::f64::consts::PI * x / points as f64;
+        ((half_step * points as f64).sin() / half_step.sin()).abs()
+    };
+    let (own, image) = (kernel(offset), kernel(at + bin as f64));
+    // Only the image across the Nyquist frequency is taken out, not the one
+    // across DC.
+    if 2.0 * (at + bin as f64) <= points as f64 || image <= IMAGE_SHARE * own {
+        return None;
+    }
+    // One complex bin holds the two real unknowns of the tone. The real
+    // Nyquist coefficient holds one, so it needs the bin below as well.
+    let lowest = if 2 * bin == points { bin - 1 } else { bin };
+    let (coefficient, _) =
+        Fit::new(transform, bin, Taper::Rectangular).solve_over(at, lowest..=bin)?;
+    // The bin of the tone alone, scaled as the bin powers are.
+    Some(2.0 * (coefficient.norm() * own / points as f64).powi(2))
 }
 
 /// The first index of `range` at which `value` is greatest.
@@ -1724,5 +1828,80 @@ mod tests {
             end: 0.0
         })
         .contains("sampled time range"));
+    }
+
+    #[test]
+    fn detection_looks_past_the_edge_of_the_peak_bin() {
+        for phase in [0.0, TAU / 8.0, TAU / 4.0, 3.0 * TAU / 8.0] {
+            let signal = |t: f64| (TAU * 8.49 * t + phase).cos();
+            let found = second(signal, &spec(Taper::Rectangular, None)).unwrap();
+            assert_close(found.cycles, 8.49, 1e-6, "cycles");
+            assert_eq!(found.fundamental_bin, 8);
+            assert!(!found.unresolved_fundamental);
+        }
+    }
+
+    #[test]
+    fn a_tone_near_nyquist_reads_the_same_at_any_phase() {
+        // A unit tone 0.4 bin above a bin reads the rectangular kernel there.
+        let kernel = |offset: f64, points: f64| {
+            let half_step = std::f64::consts::PI * offset / points;
+            ((half_step * points).sin() / half_step.sin() / points).abs()
+        };
+        for (points, cycles) in [(127_usize, 63.25), (128, 63.4), (128, 62.5)] {
+            for phase in [0.0, TAU / 8.0, TAU / 4.0, 3.0 * TAU / 8.0] {
+                let found = periodic(points, cycles, phase, |_| 0.0).unwrap();
+                let tone = &found.harmonics[0];
+                let expected = kernel(cycles - tone.bin as f64, points as f64);
+                assert_close(tone.amplitude, expected, 1e-9, "amplitude");
+                assert_close(found.signal_power, expected * expected / 2.0, 1e-9, "power");
+            }
+        }
+    }
+
+    #[test]
+    fn a_harmonic_near_nyquist_reads_the_same_at_any_phase() {
+        let found = [TAU / 8.0, 3.0 * TAU / 8.0].map(|phase| {
+            let signal =
+                move |t: f64| (TAU * 31.875 * t).cos() + 0.25 * (TAU * 63.75 * t + phase).cos();
+            second(signal, &spec(Taper::Rectangular, Some(31.875 / 128.0))).unwrap()
+        });
+        for spectrum in &found {
+            // 0.25 read a quarter bin off, within the fundamental's leakage.
+            assert_close(spectrum.harmonics[1].amplitude, 0.225, 0.02, "amplitude");
+        }
+        assert_close(found[0].thd_db, found[1].thd_db, 0.2, "thd");
+    }
+
+    #[test]
+    fn a_tone_that_nyquist_hides_is_refused() {
+        for phase in [0.0, TAU / 4.0] {
+            assert!(matches!(
+                periodic(127, 63.49, phase, |_| 0.0),
+                Err(Error::UnresolvedTone { harmonic: 1, .. })
+            ));
+            let second_harmonic = move |x: f64| 0.25 * (2.0 * x + phase).cos();
+            assert!(matches!(
+                periodic(128, 31.95, 0.0, second_harmonic),
+                Err(Error::UnresolvedTone { harmonic: 2, .. })
+            ));
+        }
+    }
+
+    /// The spectrum of `points` samples of a unit tone of `cycles` plus
+    /// `rest` of its angle, the fundamental supplied.
+    fn periodic(
+        points: usize,
+        cycles: f64,
+        phase: f64,
+        rest: impl Fn(f64) -> f64,
+    ) -> Result<Spectrum, Error> {
+        let signal = |n: f64| {
+            let angle = TAU * cycles * n / points as f64;
+            (angle + phase).cos() + rest(angle)
+        };
+        let fundamental = Some(cycles / points as f64);
+        let spec = spec(Taper::Rectangular, fundamental);
+        window_of(points + 1, signal, 0.0, points as f64, &spec)
     }
 }
