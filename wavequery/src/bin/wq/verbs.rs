@@ -17,6 +17,7 @@ use wavequery::analog::{
     self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
     TransitionSpec, Waveform,
 };
+use wavequery::eye;
 use wavequery::model::{BitRange, SignalId, SkipReason, Trace, Transition, VarKind};
 use wavequery::period::{
     self as analysis, crossing_marks, digital_marks, frequency_hz, Accumulator, Spread, Statistics,
@@ -133,6 +134,13 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
             end.as_ref(),
             spec,
         ),
+        Verb::Eye {
+            signal,
+            pair,
+            ui,
+            phase,
+            clock,
+        } => eye_report(source, signal, pair.as_ref(), *ui, *phase, clock.as_deref()),
         Verb::Period {
             signal,
             pair,
@@ -214,6 +222,7 @@ enum Report<'a> {
     Measure(Measure<'a>),
     Integral(IntegralReport<'a>),
     Slew(Slew<'a>),
+    Eye(Box<EyeReport<'a>>),
     Period(Box<Period<'a>>),
     Delay(DelayReport<'a>),
     Margin(MarginReport<'a>),
@@ -2118,6 +2127,111 @@ struct UnwrapOut {
     half_turns: usize,
 }
 
+fn require_time_scale(source: &Source, verb: &str) -> Result<(), Diagnostic> {
+    if let Data::Raw(raw) = &source.data {
+        let scale = raw.plot().variables().first();
+        let kind = scale.map_or("", |variable| variable.kind());
+        if !kind.eq_ignore_ascii_case("time") {
+            return Err(Code::Unsupported.with(format!(
+                "`{verb}` needs a time scale; the scale of `{}` plot {} is of kind `{kind}`",
+                source.file, raw.index
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct EyeReport<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combine: Option<Combine>,
+    clock: Option<String>,
+    ui: f64,
+    #[serde(flatten)]
+    measurement: Option<eye::Eye>,
+    reason: Option<eye::Reason>,
+}
+
+fn eye_clock(
+    source: &Source,
+    name: &str,
+) -> Result<(String, Result<BigRational, eye::Reason>), Diagnostic> {
+    if let Data::Vcd(vcd) = &source.data {
+        let selection = vcd.select_numeric(&source.file, name)?;
+        if !selection.real {
+            if vcd.trace.declarations()[selection.index].width != 1
+                || selection.kind == VarKind::Event
+            {
+                return Err(Code::Unsupported
+                    .with(format!("`{name}`: an eye clock must be one bit or real")));
+            }
+            return Ok((
+                selection.name,
+                eye::digital_clock_origin(&vcd.trace, selection.signal),
+            ));
+        }
+    }
+    let RealSignal { name, wave, .. } = waveform(source, "eye", name)?;
+    let origin = eye::real_clock_origin(&wave.validated(&name, &source.file)?);
+    Ok((name, origin))
+}
+
+fn eye_report<'a>(
+    source: &'a Source,
+    signal: &str,
+    pair: Option<&Pair>,
+    ui: f64,
+    phase: Option<f64>,
+    clock: Option<&str>,
+) -> Result<Report<'a>, Diagnostic> {
+    require_time_scale(source, "eye")?;
+    let (subject, waves) = resolve(source, "eye", signal, pair)?;
+    let (clock, origin) = match clock {
+        Some(clock) => {
+            let (name, origin) = eye_clock(source, clock)?;
+            (Some(name), origin.map(Some))
+        }
+        None => (None, Ok(None)),
+    };
+    let result = match waves {
+        Waves::One(wave) => {
+            let wave = wave.validated(&subject.signal, &source.file)?;
+            origin.and_then(|r| eye::measure(&wave, ui, phase, r.as_ref()))
+        }
+        Waves::Pair { first, second } => {
+            let pair = paired(source, &subject, &first, &second)?;
+            let samples = pair.samples();
+            let wave = pair
+                .waveform(&samples)
+                .map_err(|error| analog_failure(&subject.signal, &source.file, error))?;
+            origin.and_then(|r| eye::measure(&wave, ui, phase, r.as_ref()))
+        }
+    };
+    let (measurement, reason) = match result {
+        Ok(eye) if matches!(source.data, Data::Vcd(_)) && !eye.has_reportable_tick_origins() => {
+            return Err(Code::CoordinatePrecision
+                .with("interpolated eye origin cannot be represented at this VCD tick"));
+        }
+        Ok(eye) => (Some(eye), None),
+        Err(reason) => (None, Some(reason)),
+    };
+    Ok(Report::Eye(Box::new(EyeReport {
+        context: source.context(),
+        signal: subject.signal,
+        with: subject.with,
+        combine: subject.combine,
+        clock,
+        ui,
+        measurement,
+        reason,
+    })))
+}
+
 /// What `period` was asked.
 struct PeriodQuery<'a> {
     signal: &'a str,
@@ -2255,16 +2369,7 @@ fn digital_period(
 /// them: from the first sample, then limited to the window.
 fn analog_period(source: &Source, query: &PeriodQuery<'_>) -> Result<Measured, Diagnostic> {
     let (subject, waves) = resolve(source, "period", query.signal, query.pair)?;
-    if let Data::Raw(raw) = &source.data {
-        let scale = raw.plot().variables().first();
-        let kind = scale.map_or("", |variable| variable.kind());
-        if !kind.eq_ignore_ascii_case("time") {
-            return Err(Code::Unsupported.with(format!(
-                "`period` needs a time scale; the scale of `{}` plot {} is of kind `{kind}`",
-                source.file, raw.index
-            )));
-        }
-    }
+    require_time_scale(source, "period")?;
     let Some(threshold) = query.threshold else {
         return Err(Diagnostic::usage(format!(
             "`period` needs `--threshold` for the real signal `{}`",

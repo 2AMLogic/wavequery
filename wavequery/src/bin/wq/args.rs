@@ -34,6 +34,7 @@ usage: wq [options] info <file> [--limit <n>]
        wq [options] integrate <file> --signal <s> [--times <s>] [--negate] [--start <t0>] [--end <t1>]
        wq [options] slew <file> --signal <s> [--minus <s> | --mean <s>] [--start <t0>] [--end <t1>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
+       wq [options] eye <file> --signal <s> --ui <time> [--phase <time>] [--clock <s>] [--minus <s> | --mean <s>]
        wq [options] period <file> --signal <s> [--minus <s> | --mean <s>] [--threshold <v>] [--hysteresis <band>]
                     [--edge rising|falling] [--start <t0>] [--end <t1>]
        wq [options] spectrum <file> --signal <s> [--clock <c>] [--signed] [--edge rising|falling|either]
@@ -80,6 +81,28 @@ gives the fundamental in hertz; without it the greatest tone besides DC is
 taken. `--taper` selects the spectral window. `--limit` bounds the harmonic
 list, never the figures.
 
+`eye` folds real serial data on a fixed --ui (ticks or rawfile seconds).
+bits_used counts complete UIs from phase_origin, with at least two required.
+A clock anchors boundaries at its first clean 0-to-1 edge or first rising
+real midrange crossing, then every UI. Without a clock, --phase uses the
+first data sample as origin. With neither option, the first data midrange
+crossing sets the boundary phase. UI must be at least the mean sample gap
+(last minus first time divided by the number of gaps).
+low_level and high_level are extrema over the complete bits. width is the
+longest common interval within a UI where zeros are at or below 20% and ones
+at or above 80% of that swing (width_low_threshold and width_high_threshold).
+best_phase is its midpoint (earliest tie, null for zero width). sample_phase
+is --phase in [0,ui), else best_phase, else half a UI. height is the lowest
+one minus the highest zero sampled there. Quarter- and three-quarter-UI
+probes on the same outer rail identify that symbol. Otherwise rising values
+identify a one, falling a zero, and a tie uses midrange. closed means height
+<= 0 or width = 0. At crossing_threshold (midrange), jitter_peak_to_peak
+is the range of signed offsets to the nearest boundary from jitter_origin,
+in [-ui/2,ui/2). jitter_origin is the first clock rise with --clock, the
+first data sample with --phase alone, or the recovered phase_origin with
+neither. jitter_rms is the population RMS of those offsets about their mean.
+An unavailable eye reports a reason.
+
 `delay` measures, for each edge of `--trigger` in the window, the time to the
 next edge of `--response`. Each side takes its own `--trigger-edge` or
 `--response-edge` (rising unless given). A real signal also needs its
@@ -87,7 +110,7 @@ next edge of `--response`. Each side takes its own `--trigger-edge` or
 `--threshold`; a one-bit signal refuses one. `--limit` bounds the lists, not
 the summary.
 
-`crossings`, `measure`, `slew` and `period` measure a pair when `--minus <s>`
+`crossings`, `measure`, `slew`, `period` and `eye` measure a pair when `--minus <s>`
 or `--mean <s>` names a second real signal next to `--signal`: the first
 minus the second, or the mean of the two. `delay` takes a pair on either side
 with `--trigger-minus`, `--trigger-mean`, `--response-minus` or
@@ -162,7 +185,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 54] = [
+const FLAGS: &[&str] = &[
     "format",
     "plot",
     "limit",
@@ -190,6 +213,8 @@ const FLAGS: [&str; 54] = [
     "negate",
     "initial",
     "final",
+    "ui",
+    "phase",
     "time-tol",
     "edge-tol",
     "align-ref",
@@ -220,9 +245,9 @@ const FLAGS: [&str; 54] = [
 ];
 
 /// The flags that stand alone and take no value.
-const SWITCHES: [&str; 3] = ["overshoot", "negate", "signed"];
+const SWITCHES: &[&str] = &["overshoot", "negate", "signed"];
 
-const VERBS: [&str; 17] = [
+const VERBS: &[&str] = &[
     "info",
     "signals",
     "slice",
@@ -231,6 +256,7 @@ const VERBS: [&str; 17] = [
     "crossings",
     "measure",
     "integrate",
+    "eye",
     "period",
     "slew",
     "delay",
@@ -316,6 +342,13 @@ pub enum Verb {
         end: Option<Bound>,
         /// The library judges the numbers, so any `f64` gets this far.
         spec: TransitionSpec,
+    },
+    Eye {
+        signal: String,
+        pair: Option<Pair>,
+        ui: f64,
+        phase: Option<f64>,
+        clock: Option<String>,
     },
     Period {
         signal: String,
@@ -508,6 +541,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "transitions" => transitions(&own),
         "sample" => sample(&own),
         "crossings" => crossings(&own),
+        "eye" => eye(&own),
         "period" => period(&own),
         "slew" => slew(&own),
         "integrate" => integrate(&own),
@@ -964,6 +998,33 @@ fn slew(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         start,
         end,
         spec,
+    })
+}
+
+fn eye(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let (mut signal, mut minus, mut mean, mut clock) = (None, None, None, None);
+    let (mut ui, mut phase) = (None, None);
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "minus" => minus = Some(name(flag, value)?),
+            "mean" => mean = Some(name(flag, value)?),
+            "clock" => clock = Some(name(flag, value)?),
+            "ui" => ui = Some(above_zero(flag, value)?),
+            "phase" => phase = Some(non_negative(flag, value)?),
+            _ => return Err(unexpected("eye", flag)),
+        }
+    }
+    let ui = required("eye", "ui", ui)?;
+    if phase.is_some_and(|p| p >= ui) {
+        return Err(Diagnostic::usage("`--phase` must be smaller than `--ui`"));
+    }
+    Ok(Verb::Eye {
+        signal: required("eye", "signal", signal)?,
+        pair: pair("eye", "", minus, mean)?,
+        ui,
+        phase,
+        clock,
     })
 }
 
