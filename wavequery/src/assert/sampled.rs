@@ -21,6 +21,18 @@ pub(super) fn coordinate(vcd: bool, at: f64) -> Time {
     }
 }
 
+/// The coordinate of a window end. An exact whole tick of a VCD trace is
+/// written as an integer even when binary64 cannot hold it.
+pub(super) fn bound_coordinate(vcd: bool, at: TimeBound<'_>) -> Time {
+    match at {
+        TimeBound::Binary(at) => coordinate(vcd, at),
+        TimeBound::Exact(at) => match at.to_u64().filter(|_| vcd && at.is_integer()) {
+            Some(tick) => Time::Tick(tick),
+            None => Time::Real(nearest(at)),
+        },
+    }
+}
+
 /// One real signal of a trace.
 pub(super) struct Operand<'a> {
     pub(super) name: String,
@@ -116,44 +128,58 @@ pub(super) fn real_slice(
     frame: &Frame,
     operands: &[Operand<'_>],
     vcd: bool,
-    (start, end): Span,
+    (start, end): (TimeBound<'_>, TimeBound<'_>),
     max_events: usize,
 ) -> (Vec<Event>, bool) {
-    let mut events = Vec::new();
+    let mut first_end = Vec::new();
+    let mut last_end = Vec::new();
     let mut context = Vec::new();
     let mut more = false;
     for (rank, operand) in operands.iter().enumerate() {
         let Ok(wave) = operand.waveform(frame) else {
             continue;
         };
-        let ends = std::iter::once(start).chain((end != start).then_some(end));
-        events.extend(ends.filter_map(|at| wave.value_at(at).map(|value| (at, rank, value))));
-        let first = operand.time.partition_point(|&t| t <= start);
-        let last = operand.time.partition_point(|&t| t < end).max(first);
+        let event = |at: TimeBound<'_>| {
+            let value = match at {
+                TimeBound::Binary(at) => wave.value_at(at),
+                TimeBound::Exact(at) => wave.value_at_rational(at),
+            };
+            value.map(|value| Event {
+                at: bound_coordinate(vcd, at),
+                signal: operand.name.clone(),
+                value: Sample::Real(value),
+            })
+        };
+        first_end.extend(event(start));
+        if end != start {
+            last_end.extend(event(end));
+        }
+        let first = operand
+            .time
+            .partition_point(|&t| TimeBound::Binary(t) <= start);
+        let last = operand
+            .time
+            .partition_point(|&t| TimeBound::Binary(t) < end)
+            .max(first);
         // Never more than the slice can hold, however long the window is.
         let kept = (last - first).min(max_events);
         more |= last - first > kept;
         context.extend((first..first + kept).map(|i| (operand.time[i], rank, operand.value[i])));
     }
-    let order = |a: &(f64, usize, f64), b: &(f64, usize, f64)| {
-        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-    };
-    events.sort_by(order);
-    context.sort_by(order);
-    let room = max_events.saturating_sub(events.len());
-    let truncated = more || events.len() > max_events || context.len() > room;
+    context.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let ends = first_end.len() + last_end.len();
+    let room = max_events.saturating_sub(ends);
+    let truncated = more || ends > max_events || context.len() > room;
     context.truncate(room);
-    events.truncate(max_events);
-    events.extend(context);
-    events.sort_by(order);
-    let events = events
-        .into_iter()
-        .map(|(at, rank, value)| Event {
-            at: coordinate(vcd, at),
-            signal: operands[rank].name.clone(),
-            value: Sample::Real(value),
-        })
-        .collect();
+    first_end.truncate(max_events);
+    last_end.truncate(max_events - first_end.len());
+    let mut events = first_end;
+    events.extend(context.into_iter().map(|(at, rank, value)| Event {
+        at: coordinate(vcd, at),
+        signal: operands[rank].name.clone(),
+        value: Sample::Real(value),
+    }));
+    events.extend(last_end);
     (events, truncated)
 }
 
@@ -220,7 +246,10 @@ pub(super) fn integral(frame: &Frame, input: Input<'_>, check: &Check) -> Result
             frame,
             &operands,
             vcd,
-            (result.start, result.end),
+            (
+                TimeBound::Binary(result.start),
+                TimeBound::Binary(result.end),
+            ),
             frame.limits.events,
         );
         failure

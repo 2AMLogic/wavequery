@@ -101,12 +101,12 @@ pub struct Eye {
     pub jitter_peak_to_peak: Number,
     /// Population RMS of crossing offsets about their mean.
     pub jitter_rms: Number,
-    /// The two samples determining the height, in time order.
+    /// The exact times of the two samples determining the height, in order.
     #[serde(skip)]
-    pub(crate) height_window: (f64, f64),
-    /// The complete bits on which the width was measured.
+    pub(crate) height_window: Interval,
+    /// The exact bounds of the complete bits on which width was measured.
     #[serde(skip)]
-    pub(crate) span: (f64, f64),
+    pub(crate) span: Interval,
 }
 
 impl Eye {
@@ -114,11 +114,15 @@ impl Eye {
     /// Whole ticks serialize as integers. Fractional ticks at and beyond
     /// 2^52 would round to a different coordinate.
     pub fn has_reportable_tick_origins(&self) -> bool {
-        let limit = BigRational::from_integer((1u64 << 52).into());
         [&self.phase_origin, &self.jitter_origin]
             .into_iter()
-            .all(|t| t.is_integer() || t < &limit)
+            .all(is_reportable_tick)
     }
+}
+
+/// Whether a coordinate on the VCD tick axis survives serialization.
+pub(crate) fn is_reportable_tick(t: &BigRational) -> bool {
+    t.is_integer() || t < &BigRational::from_integer((1u64 << 52).into())
 }
 
 /// First clean rising edge of a one-bit clock. Later edges do not retime the UI.
@@ -375,7 +379,7 @@ pub fn measure<S: Sample>(
         jitter_peak_to_peak,
         jitter_rms,
         height_window,
-        span: (number(&origin).0, number(&end).0),
+        span: (origin, end),
     })
 }
 
@@ -386,7 +390,7 @@ fn height_at<S: Sample>(
     mut at: BigRational,
     ui: &BigRational,
     symbols: Vec<bool>,
-) -> Result<(BigRational, (f64, f64)), Reason> {
+) -> Result<(BigRational, Interval), Reason> {
     let mut min_one = None;
     let mut max_zero = None;
     for one in symbols {
@@ -403,7 +407,6 @@ fn height_at<S: Sample>(
         at += ui;
     }
     let ((one, t1), (zero, t0)) = min_one.zip(max_zero).ok_or(Reason::OneSymbol)?;
-    let t1 = number(&t1).0;
-    let t0 = number(&t0).0;
-    Ok((one - zero, (t0.min(t1), t0.max(t1))))
+    let window = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+    Ok((one - zero, window))
 }

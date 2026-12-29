@@ -2,7 +2,7 @@
 //! [`crate::period`], [`crate::eye`], [`crate::analog`] and [`crate::sample`], which the `wq`
 //! verbs of the same names use.
 
-use super::sampled::{coordinate, real_slice, vcd_declaration, Input, Operand};
+use super::sampled::{bound_coordinate, coordinate, real_slice, vcd_declaration, Input, Operand};
 use super::*;
 use crate::analog::{Error, EventTime, NoTransition, TransitionSpec};
 use crate::eye;
@@ -250,7 +250,10 @@ impl<'a> Measured<'a> {
                 frame,
                 operands,
                 *vcd,
-                (start.real(), end.real()),
+                (
+                    TimeBound::Binary(start.real()),
+                    TimeBound::Binary(end.real()),
+                ),
                 max_events,
             ),
         };
@@ -1022,46 +1025,56 @@ pub(super) fn eye(frame: &Frame, input: Input<'_>, check: &Check) -> Outcome {
                 ))
             }
         };
-        let mut failures = frame.failures();
+        let mut findings = Vec::new();
+        if eye.closed {
+            let (value, window) = if eye.height <= exact(0.) {
+                (&eye.height, &eye.height_window)
+            } else {
+                (&eye.width, &eye.span)
+            };
+            findings.push((Violation::EyeClosed, None, value, window));
+        } else {
+            if let Some(h) = min_height.filter(|h| eye.height < exact(*h)) {
+                findings.push((
+                    Violation::EyeTooLow,
+                    Some(h),
+                    &eye.height,
+                    &eye.height_window,
+                ));
+            }
+            if let Some(w) = min_width.filter(|w| eye.width < exact(*w)) {
+                findings.push((Violation::EyeTooNarrow, Some(w), &eye.width, &eye.span));
+            }
+        }
         let vcd = matches!(input, Input::Vcd(_));
-        let mut record = |reason, expected: Option<f64>, actual, (start, end)| {
+        let unreportable = findings.iter().any(|(.., (start, end))| {
+            !(eye::is_reportable_tick(start) && eye::is_reportable_tick(end))
+        });
+        if vcd && unreportable {
+            return Outcome::Errored(frame.fault(
+                Some(signal),
+                Problem::InvalidWaveform,
+                "interpolated eye window cannot be represented at this VCD tick",
+            ));
+        }
+        let Measured::Real { operands, .. } = &measured else {
+            return misrouted(frame);
+        };
+        let mut failures = frame.failures();
+        for (reason, expected, actual, (start, end)) in findings {
             failures.record(|| {
                 let mut failure = measured.failure(frame, reason);
                 failure.expected = expected.map(Sample::Real);
-                failure.actual = Some(Sample::Real(actual));
-                measured.evidence(
-                    frame,
-                    &mut failure,
-                    coordinate(vcd, start),
-                    coordinate(vcd, end),
-                );
+                failure.actual = Some(Sample::Real(nearest(actual)));
+                let (start, end) = (TimeBound::Exact(start), TimeBound::Exact(end));
+                failure.window = Some(Window {
+                    start: bound_coordinate(vcd, start),
+                    end: bound_coordinate(vcd, end),
+                });
+                (failure.samples, failure.truncated) =
+                    real_slice(frame, operands, vcd, (start, end), frame.limits.events);
                 failure
             });
-        };
-        if eye.closed {
-            let (value, window) = if eye.height <= exact(0.) {
-                (&eye.height, eye.height_window)
-            } else {
-                (&eye.width, eye.span)
-            };
-            record(Violation::EyeClosed, None, nearest(value), window);
-        } else {
-            if let Some(h) = min_height.filter(|h| eye.height < exact(*h)) {
-                record(
-                    Violation::EyeTooLow,
-                    Some(h),
-                    nearest(&eye.height),
-                    eye.height_window,
-                );
-            }
-            if let Some(w) = min_width.filter(|w| eye.width < exact(*w)) {
-                record(
-                    Violation::EyeTooNarrow,
-                    Some(w),
-                    nearest(&eye.width),
-                    eye.span,
-                );
-            }
         }
         failures.finish()
     })

@@ -459,3 +459,44 @@ fn a_pair_retains_a_swing_smaller_than_one_rounded_rail_step() {
         0
     );
 }
+
+#[test]
+fn assertion_evidence_keeps_exact_ticks_beyond_binary64_integer_precision() {
+    use std::fmt::Write;
+    // Samples every two ticks, so all inputs stay exact above 2^53. The
+    // limiting one and zero are sampled at the odd offsets 1 and 5.
+    let run = |base: u64, fields: Value| {
+        let mut trace = String::from("$var real 64 ! data $end $enddefinitions $end\n");
+        let values = [0.5, 0., 0.5, 1., 0.5, 0., 0.5, 1., 0.5];
+        for (i, v) in values.iter().enumerate() {
+            writeln!(trace, "#{} r{v} !", base + 2 * i as u64).unwrap();
+        }
+        let file = Scratch::write("exact.vcd", trace);
+        let (status, mut r) = gate(&file, fields);
+        assert_eq!(status, 3, "{r}");
+        let record = r["records"][0].take();
+        let offset = |v: &Value| v.as_u64().expect("integer tick") - base;
+        let window = (
+            offset(&record["window"]["start"]),
+            offset(&record["window"]["end"]),
+        );
+        let samples = record["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (offset(&s["at"]), s["value"].as_f64().unwrap()))
+            .collect::<Vec<_>>();
+        (window, samples)
+    };
+    let height = json!({"ui":4, "phase":1, "min_height":0.75});
+    let width = json!({"ui":4, "phase":1, "min_width":4});
+    for base in [0, 1 << 53] {
+        let (window, samples) = run(base, height.clone());
+        assert_eq!(window, (1, 5));
+        assert_eq!(samples, [(1, 0.25), (2, 0.), (4, 0.5), (5, 0.75)]);
+        let (window, samples) = run(base, width.clone());
+        assert_eq!(window, (0, 16));
+        assert_eq!(samples.first(), Some(&(0, 0.5)));
+        assert_eq!(samples.last(), Some(&(16, 0.5)));
+    }
+}
