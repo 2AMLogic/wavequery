@@ -84,13 +84,34 @@ fixture that exercises the FastLZ decompressor. The two were written by
 `PATH` (or named by `VCD2FST`) and reads these files where it is not, so a
 checkout without the converter compares the same cases.
 
+### Variable-length strings
+
+`vcd2fst` 3.3.121 (Debian package `gtkwave`) wrote `fst/strings.fst`
+from the string extension in the hand-authored `fst/inputs/strings.vcd`.
+From the `fst/` directory, regenerate it with
+`vcd2fst inputs/strings.vcd strings.fst`.
+
+The `top.text` and `top.text_alias` declarations share a handle. In a
+standalone check, `fst-reader = "=0.17.1"` read the following assignments
+from that handle with `FstReader::read_signals`. The test in `fst_hdl.rs`
+checks the library and CLI against them.
+
+| Tick | Complete payload |
+| ---: | --- |
+| 5 | `hello` |
+| 10 | Zero bytes |
+| 15 | 256 ASCII `a` bytes |
+| 20 | 257 ASCII `b` bytes |
+| 25 | Hex `ff 00 80` |
+| 30 | `done` |
+
 ### Regenerating
 
     VCD2FST=/path/to/vcd2fst wavequery/tests/fixtures/fst/generate.sh
 
-It rewrites every file here. The converter stamps its own date and version
-where the VCD has none, so regenerated files differ in those header strings
-and in the gzip wrapper's timestamp.
+It rewrites the generated files at the top of `fst/`. The converter stamps
+its own date and version where the VCD has none, so regenerated files differ
+in those header strings and in the gzip wrapper's timestamp.
 
 ### SystemVerilog and VHDL fixtures (`fst/sv/`, `fst/vhdl/`)
 

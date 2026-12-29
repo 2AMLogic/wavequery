@@ -12,7 +12,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Display;
 use wavequery::ac::{self, LoopGain, Reason};
-use wavequery::activity::summarize;
+use wavequery::activity::{summarize, Error as ActivityError};
 use wavequery::analog::{
     self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
     TransitionSpec, Waveform,
@@ -1041,7 +1041,7 @@ struct Sampling<'q> {
 
 fn sample_vcd<'a>(source: &'a Source, query: &Sampling<'_>) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("sample")?;
-    let clock = vcd.select_readable(&source.file, query.clock)?;
+    let clock = vcd.select_numeric(&source.file, query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 {
         let what = if clock.real {
@@ -2072,7 +2072,7 @@ fn eye_clock(
     name: &str,
 ) -> Result<(String, Result<BigRational, eye::Reason>), Diagnostic> {
     if let Data::Vcd(vcd) = &source.data {
-        let selection = vcd.select_readable(&source.file, name)?;
+        let selection = vcd.select_numeric(&source.file, name)?;
         if !selection.real {
             if vcd.trace.declarations()[selection.index].width != 1
                 || selection.kind == VarKind::Event
@@ -2168,7 +2168,7 @@ fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>,
     // A pair needs two real signals, whatever the first one is on its own.
     let digital = match &source.data {
         Data::Vcd(vcd) if query.pair.is_none() => {
-            let selection = vcd.select_readable(&source.file, query.signal)?;
+            let selection = vcd.select_numeric(&source.file, query.signal)?;
             (!selection.real).then_some((vcd, selection))
         }
         _ => None,
@@ -2710,7 +2710,7 @@ fn delay_side<'a>(
 ) -> Result<(usize, SideSource<'a>), Diagnostic> {
     let (index, name, real) = match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select_readable(&source.file, &side.signal)?;
+            let selection = vcd.select_numeric(&source.file, &side.signal)?;
             (selection.index, selection.name, selection.real)
         }
         Data::Raw(raw) => {
@@ -3041,7 +3041,7 @@ fn trigger_moments<S: analog::Sample>(
 
 fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("margin")?;
-    let clock = vcd.select_readable(&source.file, &query.clock)?;
+    let clock = vcd.select_numeric(&source.file, &query.clock)?;
     let width = vcd.trace.declarations()[clock.index].width;
     if clock.real || width != 1 || clock.kind == VarKind::Event {
         let what = if clock.real {
@@ -3056,7 +3056,7 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
             clock.name
         )));
     }
-    let data = vcd.select_readable(&source.file, &query.data)?;
+    let data = vcd.select_numeric(&source.file, &query.data)?;
     if data.real || data.kind == VarKind::Event {
         let what = if data.real {
             "a real signal"
@@ -3173,7 +3173,10 @@ fn activity<'a>(
             end,
             max_distinct,
         )
-        .map_err(|reversed| Code::InvalidWindow.with(reversed.to_string()))?;
+        .map_err(|err| match err {
+            ActivityError::ReversedWindow(_) => Code::InvalidWindow.with(err.to_string()),
+            ActivityError::UnsupportedSignal => Code::Unsupported.with(err.to_string()),
+        })?;
         described += width;
         signals.push(SignalActivity {
             index: selection.index,
@@ -3225,7 +3228,10 @@ fn activity<'a>(
 fn one_per_timeline(trace: &Trace, selected: Vec<VcdSelection>) -> (Vec<VcdSelection>, usize) {
     let (mut digital, other): (Vec<_>, Vec<_>) = selected.into_iter().partition(|selection| {
         let decl = &trace.declarations()[selection.index];
-        decl.skipped.is_none() && !decl.kind.is_real() && decl.kind != VarKind::Event
+        decl.skipped.is_none()
+            && !decl.is_variable_length_string()
+            && !decl.kind.is_real()
+            && decl.kind != VarKind::Event
     });
     let mut seen = HashSet::new();
     digital.retain(|selection| seen.insert(selection.signal));
@@ -3422,7 +3428,7 @@ struct RealSignal<'a> {
 fn waveform<'a>(source: &'a Source, verb: &str, name: &str) -> Result<RealSignal<'a>, Diagnostic> {
     match &source.data {
         Data::Vcd(vcd) => {
-            let selection = vcd.select_readable(&source.file, name)?;
+            let selection = vcd.select_numeric(&source.file, name)?;
             if !selection.real {
                 return Err(Code::NotARealSignal.with(format!(
                     "`{}` of `{}` is a {}; `{verb}` needs a real signal",

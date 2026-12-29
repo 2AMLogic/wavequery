@@ -1,6 +1,7 @@
 //! Analytical finite-record eyes, exercised through the library and both CLI entry points.
 mod common;
 
+use common::fst_writer as fst;
 use common::{raw_file, wq, Sample::Real, Scratch};
 use num_traits::ToPrimitive;
 use serde_json::{json, Value};
@@ -313,6 +314,74 @@ fn first_clean_digital_rise_and_interpolated_real_clock_set_the_same_grid() {
             .0,
             0
         );
+    }
+}
+
+#[test]
+fn fst_eye_accepts_a_bit_clock_and_rejects_a_string_clock() {
+    let widths = [0, 1, u32::MAX];
+    let mut hierarchy = Vec::new();
+    fst::scope(&mut hierarchy, 0, "top");
+    fst::var(&mut hierarchy, 3, "data", 8, 0);
+    fst::var(&mut hierarchy, 16, "clk", 1, 0);
+    fst::var(&mut hierarchy, 21, "text", 0, 0);
+    fst::upscope(&mut hierarchy);
+    let times = [0, 2, 4, 6, 8, 10, 12, 14, 16];
+    let data = [0.5, 0., 0.5, 1., 0.5, 0., 0.5, 1., 0.5]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, value)| fst::real(u32::from(index > 0), value))
+        .collect();
+    let frame = [0.5_f64.to_le_bytes().as_slice(), b"0"].concat();
+    let records = [
+        (0, data),
+        (1, [fst::one_bit(0, b'0'), fst::one_bit(2, b'1')].concat()),
+        (2, fst::string(0, b"ready")),
+    ];
+    let mut bytes = fst::header(16, -9, "writer", "");
+    bytes.extend(fst::section(0, 16, &widths, &times, Some(&frame), &records));
+    bytes.extend(fst::geometry(&widths));
+    bytes.extend(fst::hierarchy(&hierarchy));
+    let trace = Scratch::write("clock.fst", fst::finish(bytes));
+
+    let query = |clock| {
+        wq(&[
+            "eye",
+            &trace.arg(),
+            "--signal",
+            "top.data",
+            "--ui",
+            "4",
+            "--phase",
+            "2",
+            "--clock",
+            clock,
+        ])
+    };
+    let assert_eye = |clock| {
+        gate(
+            &trace,
+            json!({"signal":"top.data","clock":clock,"ui":4,"phase":2,"min_height":1}),
+        )
+    };
+    let (status, eye) = query("top.clk");
+    assert_eq!(status, 0, "{eye}");
+    assert_eq!(eye["phase_origin"], 4, "{eye}");
+    assert_eq!(eye["height"], 1.);
+    let (status, result) = assert_eye("top.clk");
+    assert_eq!(status, 0, "{result}");
+    assert_eq!(result["passed"], 1);
+
+    let (status, query_error) = query("top.text");
+    assert_eq!(status, 1, "{query_error}");
+    assert_eq!(query_error["error"]["code"], "unsupported");
+    let (status, result) = assert_eye("top.text");
+    assert_eq!(status, 1, "{result}");
+    let record = &result["records"][0];
+    assert_eq!(record["reason"], "unsupported");
+    assert_eq!(record["signal"], "top.text");
+    for message in [&query_error["error"]["message"], &record["message"]] {
+        assert!(message.as_str().unwrap().contains("variable-length string"));
     }
 }
 

@@ -113,7 +113,8 @@ pub(crate) fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
 /// A maximal run of unequal values is one window, classified at its start.
 /// Results are ordered by path and then start time.
 /// A selected declaration whose values were skipped by the reader returns
-/// [`DiffError::SkippedSignal`].
+/// [`DiffError::SkippedSignal`]. A selected variable-length string returns
+/// [`DiffError::StringSignal`].
 pub fn diff_vcd(
     reference: &Trace,
     candidate: &Trace,
@@ -125,7 +126,8 @@ pub fn diff_vcd(
 /// Compare two VCD or FST traces on the reference time axis.
 /// The existing interval tolerance and the edge-pair tolerance are exclusive.
 /// A selected signal or marker whose values were skipped by the reader
-/// returns [`DiffError::SkippedSignal`].
+/// returns [`DiffError::SkippedSignal`]. A variable-length string returns
+/// [`DiffError::StringSignal`].
 pub fn diff_vcd_with_capture(
     reference: &Trace,
     candidate: &Trace,
@@ -267,6 +269,9 @@ fn declarations<'a>(
         let path = trace.diff_path(decl);
         if selected.is_some_and(|names| !names.contains(path.as_str())) {
             continue;
+        }
+        if decl.is_variable_length_string() {
+            return Err(DiffError::StringSignal(path));
         }
         if let Some(reason) = decl.skipped {
             return Err(DiffError::SkippedSignal { path, reason });

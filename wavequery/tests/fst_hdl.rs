@@ -12,8 +12,8 @@ use common::fst_writer as w;
 use common::{wq, Scratch};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
-use wavequery::fst::parse_fst;
-use wavequery::model::{Declaration, ScopeKind, Trace, Value, VarKind};
+use wavequery::fst::{parse_fst, ErrorKind};
+use wavequery::model::{Declaration, ScopeKind, StringValue, Trace, Value, VarKind};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fst")
@@ -582,156 +582,189 @@ fn a_vcd_real_of_width_zero_is_not_listed_as_skipped() {
     assert!(declaration.get("skipped").is_none(), "{declaration}");
 }
 
-fn string_trace(hierarchy_length: u32, initial_text: &[u8]) -> Vec<u8> {
-    // An FST laid out by hand with strings beside a clock and a bus. The
-    // frame holds no bytes for a string, and each of its changes is a
-    // length and that many bytes.
-    const WIRE: u8 = 16;
-    const STRING: u8 = 21;
-    const REG: u8 = 5;
-    let widths = [1u32, u32::MAX, 8, u32::MAX];
+#[test]
+fn string_changes_preserve_ticks_and_bounded_bytes() {
+    let trace = parse_fst(&read("strings.fst")).unwrap();
+    let text = declaration(&trace, "top.text");
+    assert_eq!(
+        (text.kind, text.width, text.skipped),
+        (VarKind::String, 0, None)
+    );
+    assert_eq!(text.signal, declaration(&trace, "top.text_alias").signal);
+    assert_eq!(trace.value_at(text.signal, 4), None);
+    let actual: Vec<_> = trace
+        .transitions(text.signal)
+        .unwrap()
+        .iter()
+        .map(|change| {
+            let Value::String(value) = &change.value else {
+                panic!("expected string")
+            };
+            (change.time, value.bytes.as_ref(), value.truncated)
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (5, b"hello".as_slice(), false),
+            (10, b"", false),
+            (15, &[b'a'; 256], false),
+            (20, &[b'b'; 256], true),
+            (25, &[255, 0, 128], false),
+            (30, b"done", false),
+        ]
+    );
+}
+
+#[test]
+fn string_queries_distinguish_empty_undefined_and_truncated() {
+    let file = fixture("strings.fst");
+    let text = "top.text";
+    assert_eq!(
+        declared(&signals(&file), text),
+        json!({"index": 1, "name": text, "kind": "string", "width": 0, "range": null})
+    );
+    let empty = json!({"text": "", "truncated": false});
+    let expected = json!([
+        {"at": 5, "value": {"text": "hello","truncated": false}},
+        {"at": 10,"value": empty},
+        {"at": 15,"value": {"text": "a".repeat(256),"truncated": false}},
+        {"at": 20,"value": {"text": "b".repeat(256),"truncated": true}},
+        {"at": 25,"value": {"bytes": [255,0,128],"truncated": false}},
+        {"at": 30,"value": {"text": "done","truncated": false}}
+    ]);
+    for name in [text, "top.text_alias"] {
+        let page = transitions(&file, name);
+        assert_eq!(page["events"], expected);
+        assert_eq!(page["truncated"], false);
+    }
+    let (status, limited) = wq(&["transitions", &file, "--signal", text, "--max-events", "4"]);
+    assert_eq!(status, 0, "{limited}");
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(
+        limited["events"].as_array().unwrap(),
+        &expected.as_array().unwrap()[..4]
+    );
+
+    let slice = |start: &str, end: &str| {
+        let (status, page) = wq(&[
+            "slice",
+            &file,
+            "--signals",
+            text,
+            "--start",
+            start,
+            "--end",
+            end,
+        ]);
+        assert_eq!(status, 0, "{page}");
+        page
+    };
+    let before = slice("0", "4");
+    assert_eq!(before["initial"][0]["value"], Json::Null);
+    assert_eq!(before["events"], json!([]));
+    let during = slice("11", "20");
+    assert_eq!(during["initial"][0]["value"], empty);
+    assert_eq!(
+        during["events"],
+        json!([
+            {"at": 15, "index": 1, "signal": text, "value": expected[2]["value"]},
+            {"at": 20, "index": 1, "signal": text, "value": expected[3]["value"]}
+        ])
+    );
+    assert_eq!(during["truncated"], false);
+
+    for (name, values) in [
+        ("top.clk", ["0", "1", "0"]),
+        ("top.data[7:0]", ["00000000", "00000001", "00000010"]),
+    ] {
+        assert_eq!(
+            transitions(&file, name)["events"],
+            json!([
+                {"at": 0,"value": values[0]}, {"at": 5,"value": values[1]}, {"at": 10,"value": values[2]}
+            ])
+        );
+    }
+    let (status, page) = wq(&[
+        "sample",
+        &file,
+        "--clock",
+        "top.clk",
+        "--signals",
+        text,
+        "--reading",
+        "after",
+    ]);
+    assert_eq!(status, 0, "{page}");
+    assert_eq!(page["rows"][0]["values"][0], expected[0]["value"]);
+}
+
+// A raw string record beside a valid one, so a short payload must fail at
+// its own record boundary even when later file bytes could satisfy the length.
+fn string_record(hierarchy_length: u32, record: &[u8]) -> Vec<u8> {
+    let widths = [u32::MAX, 1];
     let mut hier = Vec::new();
     w::scope(&mut hier, 0, "top");
-    w::var(&mut hier, WIRE, "clk", 1, 0);
-    w::var(&mut hier, STRING, "text", hierarchy_length, 0);
-    w::var(&mut hier, REG, "data [7:0]", 8, 0);
-    w::var(&mut hier, STRING, "caption", 0, 0);
-    w::var(&mut hier, STRING, "text_alias", 0, 2);
+    w::var(&mut hier, 21, "text", hierarchy_length, 0);
+    w::var(&mut hier, 16, "clk", 1, 0);
     w::upscope(&mut hier);
-    let records: Vec<(usize, Vec<u8>)> = vec![
-        (0, [w::one_bit(0, b'1'), w::one_bit(1, b'0')].concat()),
-        (
-            1,
-            [w::string(0, initial_text), w::string(1, b"wq")].concat(),
-        ),
-        (
-            2,
-            [w::vector(0, b"00000001"), w::vector(1, b"00000010")].concat(),
-        ),
-        (3, w::string(1, b"ready")),
-    ];
-    let frame = w::frame_of(&[1, 8]);
-    let data = w::section(0, 10, &widths, &[5, 10], Some(&frame), &records);
-    let mut file = w::header(10, -9, "writer", "");
-    file.extend(&data);
+    let clock = [w::one_bit(0, b'1'), w::one_bit(1, b'0')].concat();
+    let records = [(0, record.to_vec()), (1, clock)];
+    let mut file = w::header(30, -9, "writer", "");
+    file.extend(w::section(0, 30, &widths, &[5, 10], Some(b"0"), &records));
     file.extend(w::geometry(&widths));
     file.extend(w::hierarchy(&hier));
     w::finish(file)
 }
 
 #[test]
-fn a_variable_length_string_is_listed_and_its_changes_skipped() {
-    let file = string_trace(0, b"hello");
-    let trace = parse_fst(&file).unwrap();
-    assert_eq!(trace.end_time, 10);
-    let text = trace.find(&["top"], "text", None).unwrap();
-    assert_eq!((text.kind, text.width), (VarKind::String, 0));
-    assert!(trace.transitions(text.signal).unwrap().is_empty());
-    for (name, at, value) in [
-        ("clk", 5, "1"),
-        ("clk", 10, "0"),
-        ("data", 5, "00000001"),
-        ("data", 10, "00000010"),
+fn malformed_string_lengths_return_typed_errors() {
+    for (record, overflow) in [
+        (vec![0, 3, b'a', b'b'], false),
+        (vec![0, 0x80], false),
+        ([vec![0], w::uvar(u32::MAX.into())].concat(), false),
+        ([vec![0], w::uvar(u64::from(u32::MAX) + 1)].concat(), true),
     ] {
-        let declaration = trace
-            .declarations()
-            .iter()
-            .find(|d| d.reference == name)
-            .unwrap();
-        assert_eq!(
-            trace
-                .value_at(declaration.signal, at)
-                .map(|value| match value {
-                    Value::Scalar(logic) => logic.name().to_owned(),
-                    Value::Vector(bits) => bits.to_string(),
-                    Value::Real(real) => real.to_string(),
-                }),
-            Some(value.to_owned()),
-            "{name} at {at}"
-        );
+        let error = parse_fst(&string_record(0, &record)).unwrap_err();
+        if overflow {
+            assert!(matches!(error.kind, ErrorKind::Corrupt(_)), "{error}");
+        } else {
+            assert!(matches!(error.kind, ErrorKind::UnexpectedEof(_)), "{error}");
+        }
     }
-
-    // `wq signals` lists the string with the reason it holds nothing, and
-    // the clock and the bus as usual.
-    let fst = Scratch::write("strings.fst", &file);
-    let page = signals(&fst.arg());
-    assert_eq!(
-        declared(&page, "top.text"),
-        json!({"index": 1, "name": "top.text", "kind": "string", "width": 0, "range": null,
-               "skipped": "variable_length_string"})
-    );
-    for name in ["top.clk", "top.data[7:0]"] {
-        assert!(declared(&page, name).get("skipped").is_none(), "{name}");
-    }
-    assert_eq!(declared(&page, "top.data[7:0]")["width"], json!(8));
-    let (status, page) = ask(&["transitions", &fst.arg(), "--signal", "top.text"]);
-    assert_eq!((status, page["events"].clone()), (0, json!([])));
-    let (status, page) = ask(&[
-        "slice",
-        &fst.arg(),
-        "--signals",
-        "top.text,top.clk,top.data[7:0]",
-        "--start",
-        "0",
-        "--end",
-        "10",
-    ]);
-    assert_eq!(status, 0, "{page}");
-    assert_eq!(page["initial"][0]["value"], json!(null));
-    assert_eq!(page["events"].as_array().unwrap().len(), 6);
-
-    // The verbs that take the string name answer without a panic: a
-    // signal with no values is empty, unsupported or not a clock, never a
-    // crash.
-    let text = "top.text";
-    for args in [
-        vec!["transitions", &fst.arg(), "--signal", text],
-        vec!["period", &fst.arg(), "--signal", text],
-        vec![
-            "delay",
-            &fst.arg(),
-            "--trigger",
-            text,
-            "--response",
-            "top.clk",
-        ],
-        vec![
-            "sample",
-            &fst.arg(),
-            "--clock",
-            text,
-            "--signals",
-            "top.clk",
-        ],
-        vec![
-            "sample",
-            &fst.arg(),
-            "--clock",
-            "top.clk",
-            "--signals",
-            text,
-        ],
-    ] {
-        let (status, _) = wq(&args);
-        assert!(
-            matches!(status, 0 | 1),
-            "{}: wq exits with {status}",
-            args.join(" ")
-        );
-    }
-
-    // A string whose hierarchy length is not a string's is declared one
-    // way in the hierarchy and another in the geometry.
-    let error = parse_fst(&string_trace(3, b"hello")).expect_err("a corrupt file");
+    let error = parse_fst(&string_record(3, &w::string(0, b"hello"))).unwrap_err();
     assert!(
-        matches!(error.kind, wavequery::fst::ErrorKind::Corrupt(ref text) if text.contains("`text` is declared one way")),
+        matches!(error.kind, ErrorKind::Corrupt(ref text) if text.contains("`text` is declared one way")),
         "{error}"
     );
 }
 
 #[test]
+fn a_byte_cap_inside_a_utf8_character_preserves_the_prefix() {
+    let mut payload = vec![b'a'; StringValue::MAX_BYTES - 1];
+    payload.extend_from_slice("é".as_bytes());
+    let value = StringValue::new(&payload);
+    assert_eq!(
+        serde_json::to_value(value).unwrap(),
+        json!({"bytes": &payload[..StringValue::MAX_BYTES], "truncated": true})
+    );
+}
+
+#[test]
+fn activity_of_a_string_timeline_is_unsupported() {
+    use wavequery::activity::{summarize, Error};
+    let trace = parse_fst(&read("strings.fst")).unwrap();
+    let text = declaration(&trace, "top.text");
+    let changes = trace.transitions(text.signal).unwrap();
+    assert_eq!(
+        summarize(changes, text.width, 0, trace.end_time, 10),
+        Err(Error::UnsupportedSignal)
+    );
+}
+
+#[test]
 fn activity_counts_skipped_strings_once_per_timeline() {
-    let fst = Scratch::write("activity.fst", string_trace(0, b"hello"));
+    let fst = fixture("strings.fst");
     for (flag, selection, truncated) in [
         (
             "--signals",
@@ -741,7 +774,7 @@ fn activity_counts_skipped_strings_once_per_timeline() {
         // The eight-bit bus also falls in this scope, beyond the one-bit budget.
         ("--scope", "top", true),
     ] {
-        let (status, page) = wq(&["activity", &fst.arg(), flag, selection, "--limit", "1"]);
+        let (status, page) = wq(&["activity", &fst, flag, selection, "--limit", "1"]);
         assert_eq!(status, 0, "{page}");
         assert_eq!(page["skipped"], 2, "{page}");
         assert_eq!(page["truncated"], truncated);
@@ -753,39 +786,116 @@ fn activity_counts_skipped_strings_once_per_timeline() {
 }
 
 #[test]
-fn margin_rejects_skipped_data_and_clocks() {
-    let fst = Scratch::write("margin.fst", string_trace(0, b"hello"));
+fn strings_cannot_supply_clocks_or_numeric_measurements() {
+    let file = fixture("strings.fst");
+    for args in [
+        &[
+            "sample",
+            &file,
+            "--clock",
+            "top.text_alias",
+            "--signals",
+            "top.clk",
+        ][..],
+        &["measure", &file, "--signal", "top.text_alias"],
+        &["period", &file, "--signal", "top.text_alias"],
+        &[
+            "delay",
+            &file,
+            "--trigger",
+            "top.text_alias",
+            "--response",
+            "top.clk",
+        ],
+    ] {
+        let (status, page) = wq(args);
+        assert_eq!(status, 1, "{args:?}: {page}");
+        assert_eq!(page["error"]["code"], "unsupported");
+        assert!(page["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("top.text_alias"));
+    }
+}
+
+#[test]
+fn integral_rejects_a_string_in_either_operand() {
+    let widths = [0, u32::MAX];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 3, "v", 8, 0);
+    w::var(&mut hier, 21, "text", 0, 0);
+    w::upscope(&mut hier);
+    let records = [(0, w::real(0, 2.0)), (1, w::string(0, b"ready"))];
+    let mut file = w::header(10, -9, "writer", "");
+    file.extend(w::section(0, 10, &widths, &[10], Some(&[0; 8]), &records));
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    let fst = Scratch::write("integral.fst", w::finish(file));
+
+    for (signal, times) in [("top.text", "top.v"), ("top.v", "top.text")] {
+        let (status, page) = wq(&[
+            "integrate",
+            &fst.arg(),
+            "--signal",
+            signal,
+            "--times",
+            times,
+        ]);
+        assert_eq!(status, 1, "{page}");
+        assert_eq!(page["error"]["code"], "unsupported");
+
+        let manifest = Scratch::write(
+            "assert.json",
+            json!({
+                "targets": [{"source": "files", "paths": [fst.arg()]}],
+                "assertions": [
+                    {"id": "ramp", "kind": "integral", "signal": "top.v", "min": 10, "max": 10},
+                    {"id": "product", "kind": "integral", "signal": signal, "times": times, "min": 0}
+                ]
+            })
+            .to_string(),
+        );
+        let (status, report) = wq(&["assert", &manifest.arg()]);
+        assert_eq!(status, 1, "{report}");
+        assert_eq!(report["passed"], 1);
+        let record = &report["records"][0];
+        assert_eq!(record["assertion"], "product");
+        assert_eq!(record["reason"], "unsupported");
+        assert_eq!(record["signal"], "top.text");
+        let message = record["message"].as_str().unwrap();
+        assert!(message.contains("variable-length string"), "{message}");
+    }
+}
+
+#[test]
+fn margin_rejects_string_data_and_clocks() {
+    let fst = fixture("strings.fst");
     for (clock, data) in [("top.clk", "top.text"), ("top.text", "top.clk")] {
         let (status, page) = wq(&[
-            "margin",
-            &fst.arg(),
-            "--clock",
-            clock,
-            "--data",
-            data,
-            "--edge",
-            "falling",
+            "margin", &fst, "--clock", clock, "--data", data, "--edge", "falling",
         ]);
         assert_eq!(status, 1, "{page}");
         assert_eq!(page["error"]["code"], "unsupported");
         let message = page["error"]["message"].as_str().unwrap();
         assert!(message.contains("top.text"), "{message}");
-        assert!(message.contains("variable_length_string"), "{message}");
+        assert!(message.contains("variable-length string"), "{message}");
     }
 }
 
 #[test]
-fn four_state_checks_report_skipped_values_as_errors() {
-    let fst = Scratch::write("assert.fst", string_trace(0, b"hello"));
+fn digital_assertions_reject_strings() {
+    let fst = fixture("strings.fst");
     for check in [
         json!({"id": "text_known", "kind": "no_x_z", "signal": "top.text"}),
         json!({"id": "text_value", "kind": "equals", "signal": "top.text", "expected": "1", "times": [5]}),
+        json!({"id": "text_activity", "kind": "activity", "signal": "top.text","min_changes": 1}),
         json!({"id": "text_clock", "kind": "equals", "signal": "top.clk", "expected": "1", "clock": "top.text"}),
     ] {
         let manifest = Scratch::write(
             "assert.json",
             json!({
-                "targets": [{"source": "files", "paths": [fst.arg()]}],
+                "targets": [{"source": "files", "paths": [fst]}],
                 "assertions": [check, {"id": "clk_known", "kind": "no_x_z", "signal": "top.clk", "start": 5}]
             })
             .to_string(),
@@ -804,15 +914,14 @@ fn four_state_checks_report_skipped_values_as_errors() {
         assert_eq!(record["signal"], "top.text");
         let message = record["message"].as_str().unwrap();
         assert!(message.contains("top.text"), "{message}");
-        assert!(message.contains("variable_length_string"), "{message}");
+        assert!(message.contains("variable-length string"), "{message}");
     }
 }
 
 #[test]
-fn a_skipped_string_cannot_pass_a_diff() {
-    let reference = Scratch::write("reference.fst", string_trace(0, b"hello"));
-    let candidate = Scratch::write("candidate.fst", string_trace(0, b"other"));
-    let reference_path = reference.arg();
+fn a_selected_string_cannot_pass_a_diff() {
+    let reference_path = fixture("strings.fst");
+    let candidate = Scratch::write("candidate.fst", string_record(0, &w::string(0, b"other")));
     let candidate_path = candidate.arg();
     let command = ["diff", &reference_path, &candidate_path];
     let selections: &[&[&str]] = &[
@@ -835,7 +944,7 @@ fn a_skipped_string_cannot_pass_a_diff() {
         assert_eq!(report["error"]["code"], "unsupported");
         let message = report["error"]["message"].as_str().unwrap();
         assert!(message.contains("top.text"), "{message}");
-        assert!(message.contains("variable_length_string"), "{message}");
+        assert!(message.contains("variable-length string"), "{message}");
     }
     let (status, report) = wq(&[&command[..], &["--signals", "top.clk"]].concat());
     assert_eq!(status, 0, "{report}");
@@ -994,7 +1103,7 @@ fn every_scope_and_variable_kind_is_read_under_its_own_name() {
 }
 
 #[test]
-fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
+fn every_cut_is_rejected_and_corruption_of_fst_fixtures_does_not_panic() {
     for name in [
         "sv/verilator_sv.fst",
         "sv/icarus_sv.fst",
@@ -1002,6 +1111,7 @@ fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
         "vhdl/ext.fst",
         "vhdl/latin.fst",
         "port/port.fst",
+        "strings.fst",
     ] {
         let bytes = read(name);
         assert!(parse_fst(&bytes).is_ok(), "{name}");

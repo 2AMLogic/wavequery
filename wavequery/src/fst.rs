@@ -23,9 +23,9 @@
 //! have no four-state spelling, so `u`, `w` and `-` read as `x`, `l` as `0`
 //! and `h` as `1` (the `to_X01Z` rule of IEEE 1164), and a declaration whose
 //! values were mapped says so. A variable-length string has no width: it is
-//! listed with the width 0 and its changes are not read. A port whose geometry
-//! is its encoded length (a state and two strengths per bit, as `vcd2fst`
-//! writes it) is listed with its bit width and its changes are not read.
+//! listed at width 0 and each change retains a bounded byte prefix. A port
+//! whose geometry is its encoded length (a state and two strengths per bit,
+//! as `vcd2fst` writes it) is listed with its bit width and its changes are not read.
 //! Metadata the model
 //! has no field for (source locations, comments, array and pack attributes)
 //! is skipped. A kind or block this reader does not know, and a value with
@@ -34,7 +34,7 @@
 use crate::fastlz;
 use crate::model::{
     BitRange, Declaration, EnumLabel, EnumTable, Logic, PackedVector, Scope, ScopeKind, SignalId,
-    SkipReason, TimeUnit, Timescale, Trace, Value, VarKind,
+    SkipReason, StringValue, TimeUnit, Timescale, Trace, Value, VarKind,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -609,9 +609,8 @@ fn read_hierarchy(plain: &[u8], geometry: &mut [Geometry], trace: &mut Trace) ->
                     enum_table: pending_table.take(),
                     nine_value: false,
                     skipped: match declared {
-                        Geometry::String => Some(SkipReason::VariableLengthString),
                         Geometry::Port(_) => Some(SkipReason::PortStrength),
-                        Geometry::Bits(_) | Geometry::Real => None,
+                        Geometry::Bits(_) | Geometry::Real | Geometry::String => None,
                     },
                 });
             }
@@ -960,9 +959,7 @@ fn read_sections(
             let Location::Offset(offset, length) = location else {
                 continue;
             };
-            // A variable-length string's or an encoded port's record holds
-            // bytes, not a value the model keeps, so it is left where it lies.
-            if matches!(geometry[index], Geometry::String | Geometry::Port(_)) {
+            if matches!(geometry[index], Geometry::Port(_)) {
                 continue;
             }
             let Some(record) = offset
@@ -1368,20 +1365,19 @@ fn decode_record(
         plain = inflate(&record[cursor.pos..], declared, stream)?;
         plain.as_slice()
     };
-    let width = match geometry {
-        // Defensive: `read_sections` passes over these records before they
-        // get here.
-        Geometry::String | Geometry::Port(_) => return Ok(0),
-        Geometry::Real => 0,
-        Geometry::Bits(width) => *width,
-    };
     let mut cursor = Cursor::new(source, at);
     let mut index = 0usize;
     let mut last = 0u64;
     while cursor.remaining() {
         let vli = cursor.uvar32()?;
-        let (delta, value) = match width {
-            0 => {
+        let (delta, value) = match *geometry {
+            Geometry::Port(_) => return Ok(0), // Encoded port records are skipped.
+            Geometry::String => {
+                let len = cursor.uvar32()?;
+                let payload = cursor.take(len as usize, "a string value")?;
+                (vli >> 1, Value::String(StringValue::new(payload)))
+            }
+            Geometry::Real => {
                 let bytes: [u8; 8] = cursor
                     .take(8, "a real value")?
                     .try_into()
@@ -1393,7 +1389,7 @@ fn decode_record(
                 };
                 (vli >> 1, Value::Real(raw))
             }
-            1 => {
+            Geometry::Bits(1) => {
                 let code = vli & 1;
                 let digit = if code == 0 {
                     b'0' | ((vli >> 1) & 1) as u8
@@ -1409,7 +1405,7 @@ fn decode_record(
                 mapped[signal.index()] |= nine;
                 (vli >> (2 << code), Value::Scalar(logic))
             }
-            width => {
+            Geometry::Bits(width) => {
                 let packed = vli & 1 == 0;
                 let bytes = if packed {
                     cursor.take(width.div_ceil(8) as usize, "a packed vector value")?

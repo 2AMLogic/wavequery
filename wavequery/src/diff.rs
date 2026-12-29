@@ -55,6 +55,8 @@ pub enum DiffError {
         path: String,
         reason: SkipReason,
     },
+    /// A selected FST string has no bit or numeric value to compare.
+    StringSignal(String),
     InvalidCaptureOptions(String),
     InvalidMarker(String),
     InvalidSamples(analog::Error),
@@ -70,6 +72,9 @@ impl fmt::Display for DiffError {
             Self::KindMismatch => f.write_str("cannot compare a real plot with a complex plot"),
             Self::UnknownSignal(path) => write!(f, "unknown signal {path}"),
             Self::AmbiguousSignal(path) => write!(f, "multiple signals declared at {path}"),
+            Self::StringSignal(path) => {
+                write!(f, "cannot compare signal {path}: variable-length string")
+            }
             Self::SkippedSignal { path, reason } => {
                 write!(
                     f,
