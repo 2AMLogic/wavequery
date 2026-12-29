@@ -59,6 +59,10 @@ const WHOLE_CYCLE: f64 = 1e-6;
 /// The share of the power in the detected bin and its neighbours that one
 /// sinusoid may leave unexplained and still be taken for what they hold.
 const FIT_RESIDUAL: f64 = 1e-4;
+/// The most a fitted offset may leave unexplained, as a share of what the
+/// whole bin leaves. A lone off-bin tone puts energy on both sides of its
+/// bin, so a tone in one neighbour alone is explained at most by half.
+const OFFSET_SHARE: f64 = 0.1;
 /// A fitted offset this close to half a bin has run into the edge of the
 /// search.
 const SEARCH_EDGE: f64 = 1e-3;
@@ -509,7 +513,7 @@ pub fn analyze(
     // The largest component besides DC and the fundamental, with its power.
     let mut worst: Option<(f64, Spur)> = None;
     let mut note = |power: f64, spur: Spur| {
-        if worst.is_none_or(|(best, _)| power > best) {
+        if power > 0.0 && worst.is_none_or(|(best, _)| power > best) {
             worst = Some((power, spur));
         }
     };
@@ -521,7 +525,9 @@ pub fn analyze(
     for harmonic in 1.. {
         let at = harmonic as f64 * cycles;
         let bin = at.round() as usize;
-        if at > limit + WHOLE_CYCLE || bin > highest_bin {
+        // A rectangular harmonic at the Nyquist frequency of an odd record
+        // rounds past the last bin: `tone` has to refuse it, not lose it.
+        if at > limit + WHOLE_CYCLE || (spec.taper == Taper::Hann && bin > highest_bin) {
             break;
         }
         let (power, separated) = tone(harmonic, bin, at)?;
@@ -797,7 +803,8 @@ impl<'a> Fit<'a> {
 /// that lies near half way, so a fit that runs into the edge of its search is
 /// compared with the fit at the bin beyond that edge.
 fn detect(transform: &[Complex<f64>], peak: usize, taper: Taper) -> Option<f64> {
-    let (mut best, mut residual) = Fit::new(transform, peak, taper).best();
+    let mut bin = peak;
+    let (mut best, mut residual) = Fit::new(transform, bin, taper).best();
     let offset = best - peak as f64;
     if offset.abs() > 0.5 - SEARCH_EDGE {
         let beside = if offset < 0.0 { peak - 1 } else { peak + 1 };
@@ -805,10 +812,17 @@ fn detect(transform: &[Complex<f64>], peak: usize, taper: Taper) -> Option<f64> 
             let other = Fit::new(transform, beside, taper).best();
             if other.1 < residual {
                 (best, residual) = other;
+                bin = beside;
             }
         }
     }
-    (residual <= FIT_RESIDUAL).then_some(best)
+    // An offset stands only if it explains what the whole bin does not: a
+    // weak tone beside a strong one passes the share of the total power, yet
+    // the offset it suggests moves high harmonics to other bins.
+    let whole = Fit::new(transform, bin, taper).solve(bin as f64);
+    let supported = (best - bin as f64).abs() <= WHOLE_CYCLE
+        || whole.is_some_and(|(_, unexplained)| residual <= OFFSET_SHARE * unexplained);
+    (residual <= FIT_RESIDUAL && supported).then_some(best)
 }
 
 /// The power that the tone of `at` cycles puts in `bin` of a rectangular
@@ -1458,6 +1472,73 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_tone_in_one_neighbour_does_not_move_a_high_harmonic() {
+        const POINTS: usize = 4096;
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            for spur in [-0.01, 0.01] {
+                let found = whole(
+                    POINTS + 1,
+                    |tick| {
+                        let turn = TAU * tick / POINTS as f64;
+                        (8.0 * turn).cos() + spur * (9.0 * turn).cos() + 0.1 * (1280.0 * turn).cos()
+                    },
+                    &spec(taper, None),
+                );
+                assert!(found.unresolved_fundamental, "{taper} {spur}");
+                assert_eq!(found.cycles, 8.0);
+                assert_eq!(found.harmonics[159].bin, 1280);
+                // Under hann the lobes of the adjacent tones overlap.
+                if taper == Taper::Rectangular {
+                    assert_close(found.thd_db, -20.0, 1e-9, "thd");
+                    assert_close(found.snr_db, 40.0, 1e-9, "snr");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_harmonic_at_the_nyquist_frequency_of_an_odd_record_is_refused() {
+        let signal = |tick: f64| {
+            (TAU * 10.5 * tick / 63.0).cos() + 0.4 * (std::f64::consts::PI * tick).cos()
+        };
+        for cycles in [10.5, 10.499_999_999_9] {
+            for limit in [0, 1000] {
+                let spec = Spec {
+                    limit,
+                    ..spec(Taper::Rectangular, Some(cycles / 63.0))
+                };
+                let error = window_of(64, signal, 0.0, 63.0, &spec).unwrap_err();
+                assert!(
+                    matches!(error, Error::UnresolvedTone { harmonic: 3, .. }),
+                    "{cycles}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_component_without_power_is_not_a_spur() {
+        for taper in [Taper::Rectangular, Taper::Hann] {
+            let found = whole(
+                65,
+                |tick| [1.0, 0.0, -1.0, 0.0][tick as usize % 4],
+                &spec(taper, None),
+            );
+            if found.noise_power == 0.0 && found.harmonic_power == 0.0 {
+                assert_eq!(found.spur, None, "{taper}");
+                assert_eq!(found.sfdr_db, f64::INFINITY);
+            }
+            assert!(
+                found.spur.is_none_or(|spur| spur.amplitude > 0.0),
+                "{taper}"
+            );
+            if taper == Taper::Rectangular {
+                assert_eq!(found.spur, None);
+            }
+        }
+    }
+
+    #[test]
     fn hann_detection_starts_at_the_strongest_bin() {
         let signal = |t: f64| {
             (TAU * 8.0 * t).cos() + 0.8 * ((TAU * 31.0 * t).cos() + (TAU * 33.0 * t).cos())
@@ -1698,12 +1779,12 @@ mod tests {
         let value: Vec<f64> = (0..40).map(|t| (TAU * f64::from(t) / 8.0).cos()).collect();
         let found = Waveform::new(&time, &value)
             .unwrap()
-            .spectrum(origin, origin + 33.0, &spec(Taper::Rectangular, None))
+            .spectrum(origin, origin + 34.0, &spec(Taper::Rectangular, None))
             .unwrap();
         let near: Vec<f64> = (0..40).map(f64::from).collect();
         let expected = Waveform::new(&near, &value)
             .unwrap()
-            .spectrum(0.0, 33.0, &spec(Taper::Rectangular, None))
+            .spectrum(0.0, 34.0, &spec(Taper::Rectangular, None))
             .unwrap();
         assert_eq!(found, expected);
     }

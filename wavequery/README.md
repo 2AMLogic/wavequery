@@ -842,8 +842,9 @@ is 0 and `snr_db` is `"Infinity"`.
   the Nyquist checks, including for harmonics beyond `--limit`. An estimate
   at the half-bin edge is compared with the fit at the next bin, and the
   better one stands. If the fit leaves more than 10⁻⁴ of the fitted bins'
-  power unexplained, as with a neighbouring tone, detection uses the peak
-  bin and sets `warning` to `unresolved_fundamental`. `fundamental_hz` is the
+  power unexplained, or an offset from the bin leaves more than a tenth of
+  what the whole bin leaves, as with a neighbouring tone, detection uses the
+  peak bin and sets `warning` to `unresolved_fundamental`. `fundamental_hz` is the
   frequency given or estimated, and `cycles` is that frequency times the window
   duration. For a supplied frequency or a resolved fit, `warning` is
   `fractional_cycles` when that is not within 10⁻⁶ of a whole number: the
@@ -891,7 +892,9 @@ is 0 and `snr_db` is `"Infinity"`.
   at Nyquist has one bin, so its amplitude is the square root of its power.
   `--limit` (1000) bounds the list, and `truncated` is `true` when
   `harmonic_count`, the harmonics below Nyquist, is more; the figures cover
-  them all. A harmonic above Nyquist is not followed to its alias: it counts
+  them all. A rectangular harmonic exactly at Nyquist in an odd-length record
+  has no bin of its own and is refused as `invalid_measurement`. A harmonic
+  above Nyquist is not followed to its alias: it counts
   as noise.
 - **Figures.** Every ratio is of powers, in decibels, and `enob` is
   `(sinad_db − 1.76) / 6.02`. A ratio whose denominator is zero is
@@ -917,7 +920,7 @@ is 0 and `snr_db` is `"Infinity"`.
 | `signal_power` | the power of the fundamental's bins |
 | `harmonic_power` | the power of every harmonic from the second up |
 | `noise_power` | the power of every bin that is neither DC nor a harmonic: noise and tones that are no harmonic |
-| `spur` | the largest isolated component other than DC and the fundamental: `bin`, `hz`, `amplitude`, and `harmonic`, the harmonic it is or `null`; `null` when no such component is isolated |
+| `spur` | the largest isolated component other than DC and the fundamental: `bin`, `hz`, `amplitude`, and `harmonic`, the harmonic it is or `null`; `null` when no such component with nonzero power is isolated |
 | `thd_db` | harmonic power over signal power |
 | `snr_db` | signal power over noise power |
 | `sinad_db` | signal power over harmonic and noise power |
