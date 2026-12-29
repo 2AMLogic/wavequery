@@ -1206,8 +1206,8 @@
       return;
     }
 
-    if (sig.width > 1) {
-      // Multi-bit hexagonal logic-analyzer bus ribbons
+    if (sig.width !== 1) {
+      // Multi-bit and string values share labeled ribbons.
       for (const seg of segments) {
         const sx0 = xOf(seg.t0);
         const sx1 = xOf(seg.t1);
@@ -1245,7 +1245,7 @@
           svgEl("polygon", { points: pts, fill, stroke, "stroke-width": 1.3 })
         );
 
-        const label = seg.val.hex || "";
+        const label = seg.val.kind === "string" ? stringLabel(seg.val) : seg.val.hex || "";
         const minLabelPx = Math.max(28, label.length * 6.5 + 10);
         if (sw >= minLabelPx) {
           svg.appendChild(
@@ -1949,6 +1949,11 @@
     }
   }
 
+  function stringLabel(value) {
+    const text = JSON.stringify(value.text ?? value.bytes);
+    return value.truncated ? text + "…" : text;
+  }
+
   function sampleDigitalAt(sig, t) {
     let cur = sig.initialValue || null;
     for (const tr of sig.transitions || []) {
@@ -1959,6 +1964,7 @@
       }
     }
     if (!cur) return "--";
+    if (cur.kind === "string") return stringLabel(cur);
     if (cur.kind === "vector" || cur.hex) return cur.hex;
     if (cur.kind === "real" || typeof cur.real === "number") return cur.real.toFixed(3);
     return String(cur.state || "?").toUpperCase();

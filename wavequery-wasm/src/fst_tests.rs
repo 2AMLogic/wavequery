@@ -281,28 +281,28 @@ fn vcd_responses_carry_no_fst_metadata() {
     }
 }
 
-/// A string variable beside a clock, laid out by hand: no committed fixture
-/// holds one.
 #[test]
-fn a_skipped_string_is_reported() {
-    const WIRE: u8 = 16;
-    const STRING: u8 = 21;
-    let widths = [1u32, u32::MAX];
-    let mut hier = Vec::new();
-    w::scope(&mut hier, 0, "top");
-    w::var(&mut hier, WIRE, "clk", 1, 0);
-    w::var(&mut hier, STRING, "text", 0, 0);
-    w::upscope(&mut hier);
-    let records = [(0, w::one_bit(0, b'1')), (1, w::string(0, b"wq"))];
-    let frame = w::frame_of(&[1]);
-    let mut file = w::header(10, -9, "writer", "");
-    file.extend(w::section(0, 10, &widths, &[5, 10], Some(&frame), &records));
-    file.extend(w::geometry(&widths));
-    file.extend(w::hierarchy(&hier));
-
-    let response = ask("auto", &w::finish(file), None);
+fn fst_strings_report_bounded_values_and_aliases() {
+    let response = ask("auto", &fixture("strings.fst"), None);
     let text = signal(&response, "top.text");
-    assert_eq!(text["skipped"], "variable_length_string", "{response}");
-    assert_eq!(text["transitions"], json!([]));
-    assert!(signal(&response, "top.clk").get("skipped").is_none());
+    assert_eq!(text["kind"], "string");
+    assert_eq!(text["width"], 0);
+    assert!(text.get("skipped").is_none());
+    assert_eq!(text["aliases"], json!(["top.text_alias"]));
+    assert!(text["initialValue"].is_null());
+    assert_eq!(
+        text["transitions"],
+        json!([
+            {"t": 5.0, "kind": "string", "text": "hello", "truncated": false},
+            {"t": 10.0, "kind": "string", "text": "", "truncated": false},
+            {"t": 15.0, "kind": "string", "text": "a".repeat(256), "truncated": false},
+            {"t": 20.0, "kind": "string", "text": "b".repeat(256), "truncated": true},
+            {"t": 25.0, "kind": "string", "bytes": [255,0,128], "truncated": false},
+            {"t": 30.0, "kind": "string", "text": "done", "truncated": false}
+        ])
+    );
+    assert_eq!(
+        signal(&response["agentSummary"], "top.text")["valueAtEnd"],
+        json!({"text": "done","truncated": false})
+    );
 }

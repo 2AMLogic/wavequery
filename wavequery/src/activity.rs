@@ -34,6 +34,24 @@ impl fmt::Display for ReversedWindow {
 
 impl std::error::Error for ReversedWindow {}
 
+/// Why a bit-activity summary could not be computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    ReversedWindow(ReversedWindow),
+    UnsupportedSignal,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReversedWindow(window) => window.fmt(f),
+            Self::UnsupportedSignal => f.write_str("activity requires a signal with logic bits"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// What one bit did over the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitActivity {
@@ -81,7 +99,8 @@ pub struct Summary {
 /// closed window `[start, end]`, counting at most `max_distinct` distinct
 /// values. Every change inside the window counts, at `start` and `end` too;
 /// dwell is elapsed time, so a window without duration has none. A `start`
-/// after `end` is a [`ReversedWindow`].
+/// after `end` gives [`Error::ReversedWindow`]. A zero-width or string signal
+/// gives [`Error::UnsupportedSignal`].
 ///
 /// ```
 /// use wavequery::activity::summarize;
@@ -105,9 +124,16 @@ pub fn summarize(
     start: u64,
     end: u64,
     max_distinct: usize,
-) -> Result<Summary, ReversedWindow> {
+) -> Result<Summary, Error> {
     if start > end {
-        return Err(ReversedWindow { start, end });
+        return Err(Error::ReversedWindow(ReversedWindow { start, end }));
+    }
+    if width == 0
+        || changes
+            .first()
+            .is_some_and(|change| matches!(change.value, Value::String(_)))
+    {
+        return Err(Error::UnsupportedSignal);
     }
     let mut bits = vec![BitActivity::NOTHING; width];
     let mut distinct = Distinct {
@@ -179,7 +205,7 @@ pub(crate) fn digit(value: Option<&Value>, bit: usize) -> Option<Logic> {
         None => None,
         Some(Value::Scalar(logic)) => (bit == 0).then_some(*logic),
         Some(Value::Vector(bits)) => bits.bit(bit),
-        Some(Value::Real(_)) => None,
+        Some(Value::Real(_) | Value::String(_)) => None,
     }
 }
 
@@ -272,7 +298,7 @@ mod tests {
     fn a_reversed_window_is_refused() {
         assert_eq!(
             super::summarize(&[], 1, 10, 9, 4),
-            Err(ReversedWindow { start: 10, end: 9 })
+            Err(Error::ReversedWindow(ReversedWindow { start: 10, end: 9 }))
         );
     }
 

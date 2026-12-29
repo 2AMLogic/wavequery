@@ -275,6 +275,12 @@ fn regenerate_fixtures() {
             std::fs::remove_file(&source).unwrap();
         }
     }
+    let status = Command::new(tool)
+        .arg(fixtures().join("inputs/strings.vcd"))
+        .arg(dir.join("strings.fst"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "converting the string fixture");
     let counter = one_change_per_line(&vcd_corpus().remove(0).1);
     let source = dir.join("counter.vcd");
     std::fs::write(&source, &counter).unwrap();
@@ -314,6 +320,7 @@ fn the_committed_conversions_cover_the_corpus() {
                 "counter_gzip.fst",
                 "counter_fastlz.fst",
                 "repeating_fastlz.fst",
+                "strings.fst",
             ]
             .map(str::to_owned),
         )

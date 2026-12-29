@@ -170,7 +170,7 @@ impl Operand {
     fn load(frame: &Frame, input: Input<'_>, name: &str) -> Result<Self, Fault> {
         let (time, value) = match input {
             Input::Vcd(trace) => {
-                let declaration = vcd_declaration(frame, trace, name)?;
+                let declaration = numeric_declaration(frame, trace, name)?;
                 if !declaration.kind.is_real() {
                     return Err(frame.fault(
                         Some(name),
@@ -214,35 +214,6 @@ impl Operand {
     fn waveform(&self, frame: &Frame) -> Result<Waveform<'_>, Fault> {
         Waveform::new(&self.time, &self.value)
             .map_err(|error| measurement_fault(frame, &self.name, error))
-    }
-}
-
-/// A declaration whose values the reader holds.
-fn vcd_declaration<'a>(
-    frame: &Frame,
-    trace: &'a model::Trace,
-    name: &str,
-) -> Result<&'a Declaration, Fault> {
-    let declaration = find_declaration(trace, name).map_err(|reason| {
-        let message = match reason {
-            Problem::AmbiguousSignal => {
-                format!("several VCD signals are named `{name}` in `{}`", frame.path)
-            }
-            _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
-        };
-        frame.fault(Some(name), reason, message)
-    })?;
-    match declaration.skipped {
-        Some(reason) => Err(frame.fault(
-            Some(name),
-            Problem::Unsupported,
-            format!(
-                "values of `{name}` in `{}` were skipped ({})",
-                frame.path,
-                reason.name()
-            ),
-        )),
-        None => Ok(declaration),
     }
 }
 
@@ -812,7 +783,7 @@ pub(super) fn period(frame: &Frame, input: Input<'_>, check: &Check) -> Outcome 
 
     // A one-bit signal of its own is read from its changes.
     if let (Input::Vcd(trace), None) = (input, with) {
-        let declaration = match vcd_declaration(frame, trace, signal) {
+        let declaration = match numeric_declaration(frame, trace, signal) {
             Ok(declaration) => declaration,
             Err(fault) => return Outcome::Errored(fault),
         };
