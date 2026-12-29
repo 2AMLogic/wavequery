@@ -66,6 +66,23 @@ fn peak_to_peak_and_population_rms_follow_the_injected_offsets() {
     assert!((e.jitter_rms.0 - 48.).abs() < 1e-13);
 }
 
+#[test]
+fn recovered_grid_keeps_jitter_unchanged_after_a_half_ui_shift() {
+    // The shifted crossings straddle the half-UI cut of a grid at tick zero.
+    let measure_shifted = |shift| {
+        let (times, values) = serial([-1, 1, -1, 1].map(|offset| offset + shift), 4);
+        measured(&times, &values, 100., None)
+    };
+    let aligned = measure_shifted(0);
+    let shifted = measure_shifted(50);
+    assert_eq!(aligned.jitter_peak_to_peak.0, 2.);
+    assert_eq!(shifted.jitter_peak_to_peak.0, aligned.jitter_peak_to_peak.0);
+    assert!((aligned.jitter_rms.0 - 1.).abs() < 1e-14);
+    assert_eq!(shifted.jitter_rms.0, aligned.jitter_rms.0);
+    assert_eq!(shifted.phase_origin.to_f64(), Some(49.));
+    assert_eq!(shifted.jitter_origin, shifted.phase_origin);
+}
+
 /// Each bit starts at the previous bit's final voltage. Long runs in both
 /// polarities precede isolated opposite bits, which set the vertical extremes.
 fn rc(tau: f64) -> (Vec<f64>, Vec<f64>) {

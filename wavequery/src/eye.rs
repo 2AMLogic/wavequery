@@ -70,7 +70,9 @@ pub struct Eye {
     /// First complete bit boundary. An integral VCD tick is serialized exactly.
     #[serde(serialize_with = "serialize_origin")]
     pub phase_origin: BigRational,
-    /// Origin of the fixed grid to which crossing offsets are referred.
+    /// Origin of the fixed grid used for crossing offsets. This is the clock
+    /// origin if supplied, the first sample for an explicit phase, or
+    /// `phase_origin` when the boundary phase is recovered from the data.
     #[serde(serialize_with = "serialize_origin")]
     pub jitter_origin: BigRational,
     /// Minimum observed over the complete bits.
@@ -219,9 +221,9 @@ fn widest_gap(mut excluded: Vec<Interval>, ui: &BigRational) -> Interval {
     (width, center)
 }
 
-/// Population RMS about the mean of signed offsets from the fixed clock grid.
-/// Subtract the first offset exactly to remove constant delay. Update the
-/// standard deviation with hypot so squaring a small spread cannot erase it.
+/// Measure the range and population standard deviation of signed offsets from
+/// the fixed grid. Center the wrapped offsets exactly before converting to
+/// floating point. Use hypot so squaring a small spread cannot erase it.
 fn jitter(
     hits: impl Iterator<Item = BigRational>,
     reference: &BigRational,
@@ -288,14 +290,16 @@ pub fn measure<S: Sample>(
     if &last - &earliest < &ui * 2.0.exact() {
         return Err(Reason::TooFewBits);
     }
-    let origin = if clock.is_some() || sample_phase.is_some() {
-        &earliest + phase(&(reference - &earliest), &ui)
+    let (origin, jitter_origin) = if clock.is_some() || sample_phase.is_some() {
+        let origin = &earliest + phase(&(reference - &earliest), &ui);
+        (origin, reference.clone())
     } else {
         let mid = midrange(wave).expect("at least two samples");
         let (crossing, _) = edges(wave, &mid, true)
             .next()
             .ok_or(Reason::NoTransitions)?;
-        &first + phase(&(crossing - &first), &ui)
+        let origin = &first + phase(&(crossing - &first), &ui);
+        (origin.clone(), origin)
     };
     let bits = ((&last - &origin) / &ui)
         .to_integer()
@@ -315,7 +319,7 @@ pub fn measure<S: Sample>(
         .map(|(t, _)| t)
         .filter(|t| t >= &origin && t <= &end);
     let (jitter_peak_to_peak, jitter_rms) =
-        jitter(hits, reference, &ui).ok_or(Reason::NoTransitions)?;
+        jitter(hits, &jitter_origin, &ui).ok_or(Reason::NoTransitions)?;
     let fifth = (&high - &low) / 5.0.exact();
     let (low_rail, high_rail) = (&low + &fifth, &high - &fifth);
     let bad_low = violations(wave, &low_rail, false);
@@ -357,7 +361,7 @@ pub fn measure<S: Sample>(
     Ok(Eye {
         bits_used: bits,
         phase_origin: origin.clone(),
-        jitter_origin: reference.clone(),
+        jitter_origin,
         low_level: number(&low),
         high_level: number(&high),
         crossing_threshold: number(&mid),

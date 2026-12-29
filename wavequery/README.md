@@ -421,8 +421,8 @@ written exactly. A fractional VCD origin at or beyond 2^52 ticks gives
 | `height` | Lowest sampled one minus highest sampled zero. The sign is retained when the rails overlap. |
 | `closed` | True when height is zero or negative at the sampling phase, or the 20/80 opening has zero width. |
 | `crossing_threshold` | Midpoint between the two observed levels. Rising and falling crossings of it in the complete record both count for jitter. |
-| `jitter_origin` | The first clock rise if supplied, otherwise the first data sample. This fixes the jitter reference even when data crossings supply the sampling phase. |
-| `jitter_peak_to_peak`, `jitter_rms` | Range and population standard deviation of signed crossing offsets from the nearest `jitter_origin + k*ui` boundary. Offsets occupy `[-ui/2, ui/2)`. Offsets at −0.48 and +0.48 UI contribute a 0.96 UI range. A constant offset has zero jitter. |
+| `jitter_origin` | The first clock rise with `--clock`, the first data sample with `--phase` alone, or the recovered `phase_origin` with neither option. |
+| `jitter_peak_to_peak`, `jitter_rms` | Range and population standard deviation of signed crossing offsets from the nearest `jitter_origin + k*ui` boundary. Offsets occupy `[-ui/2, ui/2)`. Offsets at −0.48 and +0.48 UI contribute a 0.96 UI range. Identical offsets give zero jitter. |
 
 Bit decisions use the waveform at ¼ and ¾ UI, independently of the height
 sample. Two probes in the same outer rail region identify that symbol.

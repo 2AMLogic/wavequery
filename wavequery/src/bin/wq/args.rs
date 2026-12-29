@@ -83,9 +83,11 @@ one minus the highest zero sampled there. Quarter- and three-quarter-UI
 probes on the same outer rail identify that symbol. Otherwise rising values
 identify a one, falling a zero, and a tie uses midrange. closed means height
 <= 0 or width = 0. At crossing_threshold (midrange), jitter_peak_to_peak
-is the range of signed offsets to the nearest boundary from jitter_origin
-(first clock rise or first data sample), in [-ui/2,ui/2). jitter_rms is
-their population RMS about their mean. An unavailable eye reports a reason.
+is the range of signed offsets to the nearest boundary from jitter_origin,
+in [-ui/2,ui/2). jitter_origin is the first clock rise with --clock, the
+first data sample with --phase alone, or the recovered phase_origin with
+neither. jitter_rms is the population RMS of those offsets about their mean.
+An unavailable eye reports a reason.
 
 `delay` measures, for each edge of `--trigger` in the window, the time to the
 next edge of `--response`. Each side takes its own `--trigger-edge` or
