@@ -174,7 +174,7 @@ pub fn summarize(
 
 /// The digit of `bit`, counting from the right; `None` for a bit the value
 /// does not have, which includes a signal not written yet.
-fn digit(value: Option<&Value>, bit: usize) -> Option<Logic> {
+pub(crate) fn digit(value: Option<&Value>, bit: usize) -> Option<Logic> {
     match value {
         None => None,
         Some(Value::Scalar(logic)) => (bit == 0).then_some(*logic),

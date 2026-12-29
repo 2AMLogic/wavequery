@@ -1082,15 +1082,18 @@ the least significant being 0. Records list the signal's bounds in the order
 of the table, then each bit's. The samples are writes of the signal, after the
 value held before them, including those replaced at their own tick: from the
 first change to the last for a maximum on changes or toggles, at the first
-zero-width change for `max_zero_width`, over the bit's first stretch in the
-state for a dwell bound, and over the window for a minimum.
+zero-width change for `max_zero_width`, over the stretch that takes the bit's
+cumulative dwell above its bound, and over the window for a minimum. For a
+dwell failure, `at` is the start of that stretch and `actual` counts all ticks
+in the state across the requested window.
 
 `max_zero_width` sees only glitches without duration: a pulse one tick or more
 wide is two ordinary changes. A signal without a value is `x`, so `max_x_dwell`
 counts the time before its first write; a window without duration has no dwell.
 A `real` variable, an `event`, a variable whose values the reader skipped and a
-rawfile plot are `unsupported`. A reversed window or one past the last
-timestamp is an `invalid_window` error of the check.
+rawfile plot are `unsupported`. The check supports up to 65,536 bits per
+signal. Wider declarations produce an `unsupported` record. A reversed window
+or one past the last timestamp is an `invalid_window` error of the check.
 
 - **Limits.** The manifest bounds the report with `max_records` (1000),
   `max_counterexamples` per failing check on a trace (16) and `max_events`

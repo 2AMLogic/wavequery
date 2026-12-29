@@ -4806,8 +4806,8 @@ fn activity_bounds_hold_at_the_numbers_of_summarize_and_fail_one_past_them() {
             let report = check(past);
             assert_eq!(report.failed, 1, "{name} {field} {past}: {report:?}");
             let failure = failures(&report)[0];
-            assert_eq!(failure.expected, Some(Sample::Count(past as usize)));
-            assert_eq!(failure.actual, Some(Sample::Count(limit as usize)));
+            assert_eq!(failure.expected, Some(Sample::Count(past)));
+            assert_eq!(failure.actual, Some(Sample::Count(limit)));
         }
     }
 }
@@ -4874,6 +4874,45 @@ fn activity_failures_name_the_bound_the_bit_and_the_stretch() {
     let json = report.to_json().unwrap();
     assert!(json.contains(r#""reason":"x_dwell_too_long""#), "{json}");
     assert!(json.contains(r#""bit":1,"#), "{json}");
+}
+
+#[test]
+fn activity_dwell_evidence_shows_the_stretch_that_exceeds_the_bound() {
+    let dir = TempDir::new();
+    // Both bits start unwritten. The high bit is x on [3,4) and [10,18);
+    // the low bit is z on [5,6) and [10,20) within the requested window.
+    let path = dir.write(
+        "dwell.vcd",
+        "$var wire 2 ! bus $end $enddefinitions $end #4 b00 ! #5 b0z ! #6 b00 ! \
+         #10 bxz ! #14 b00 ! bxz ! #18 b1z ! #25 b00 !",
+    );
+    let report = run(&json!({
+        "targets": files(&[&path]),
+        "assertions": [activity_check("dwell", "bus", json!({
+            "start": 3, "end": 20, "max_x_dwell": 1, "max_z_dwell": 5
+        }))]
+    }));
+    let found = failures(&report);
+    assert_eq!(found.len(), 2);
+    for (failure, bit, reason, total, end) in [
+        (found[0], 0, Violation::ZDwellTooLong, 11, 20),
+        (found[1], 1, Violation::XDwellTooLong, 9, 18),
+    ] {
+        assert_eq!((failure.bit, failure.reason), (Some(bit), reason));
+        assert_eq!(failure.actual, Some(Sample::Count(total)));
+        assert_eq!(failure.at, Some(Time::Tick(10)));
+        assert_eq!(
+            failure.window,
+            Some(Window {
+                start: Time::Tick(10),
+                end: Time::Tick(end)
+            })
+        );
+        assert!(failure.samples.iter().any(
+            |event| event.at == Time::Tick(10) && event.value == Sample::Logic("xz".to_owned())
+        ));
+        assert!(!failure.truncated);
+    }
 }
 
 #[test]

@@ -114,9 +114,10 @@
 //!   bound, and writes of the signal, those replaced at their own tick
 //!   included: for a maximum on changes or toggles from the first change to
 //!   the last, for `max_zero_width` at the first zero-width change, for a
-//!   dwell bound over the bit's first stretch in that state, and for a
-//!   minimum over the whole window. A window without duration has no dwell.
-//!   An `event`, a `real` or a skipped variable is an error.
+//!   dwell bound over the stretch that takes the bit's cumulative dwell
+//!   above its bound, and for a minimum over the whole window. A window
+//!   without duration has no dwell. An `event`, a `real`, a skipped variable
+//!   or a signal wider than 65,536 bits is an `unsupported` error.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -722,9 +723,9 @@ pub enum Check {
     /// scalar or vector, over the closed window `[start, end]`, as
     /// [`crate::activity::summarize`] and `wq activity` measure it. At least
     /// one bound is named, and a value equal to its bound holds. A `real`
-    /// variable, an `event` and a variable whose values the reader skipped
-    /// cannot be checked. A window that is reversed or ends past the last
-    /// timestamp is an error of the check, not of the manifest.
+    /// variable, an `event`, a skipped variable, or a signal wider than
+    /// 65,536 bits cannot be checked. A window that is reversed or ends past
+    /// the last timestamp is an error of the check, not of the manifest.
     ///
     /// Bounds of the signal are reported first, in the order below, then
     /// those of each bit from the least significant, as `bit` numbers it.
@@ -1633,8 +1634,8 @@ pub enum Sample {
     Real(f64),
     /// A complex sample.
     Complex(f64, f64),
-    /// A number of crossings, or a width.
-    Count(usize),
+    /// An integer count, width, or duration in ticks.
+    Count(u64),
 }
 
 impl Serialize for Sample {
@@ -1642,7 +1643,7 @@ impl Serialize for Sample {
         match self {
             Self::Logic(text) => serializer.serialize_str(text),
             Self::Real(value) => Number(*value).serialize(serializer),
-            Self::Count(count) => serializer.serialize_u64(*count as u64),
+            Self::Count(count) => serializer.serialize_u64(*count),
             Self::Complex(re, im) => {
                 let mut parts = serializer.serialize_struct("Complex", 2)?;
                 parts.serialize_field("re", &Number(*re))?;
@@ -3399,8 +3400,8 @@ impl<'a, 'f> Analog<'a, 'f> {
         let count = hits.len();
         let counted = |reason: Violation, bound: usize, at: Option<f64>| {
             let mut failure = self.failure(&real, reason);
-            failure.expected = Some(Sample::Count(bound));
-            failure.actual = Some(Sample::Count(count));
+            failure.expected = Some(Sample::Count(bound as u64));
+            failure.actual = Some(Sample::Count(count as u64));
             if let Some(at) = at {
                 self.point_evidence(&mut failure, &real, span, at);
             } else {
@@ -4064,8 +4065,8 @@ fn diff_vcd_traces(
         .map(|mismatch| {
             let mut failure = frame.failure(&mismatch.signal, Violation::ReferenceMismatch);
             if let VcdMismatchKind::Width { expected, actual } = mismatch.kind {
-                failure.expected = Some(Sample::Count(expected));
-                failure.actual = Some(Sample::Count(actual));
+                failure.expected = Some(Sample::Count(expected as u64));
+                failure.actual = Some(Sample::Count(actual as u64));
             }
             if let Some(interval) = mismatch.window {
                 failure.at = Some(coordinate(interval.start));

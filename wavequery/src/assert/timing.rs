@@ -545,11 +545,10 @@ impl<'a, T: Instant> PeriodRun<'a, T> {
             }
         };
         if statistics.periods < bounds.periods {
-            let count = |n: u64| Sample::Count(usize::try_from(n).unwrap_or(usize::MAX));
             whole.push(finding(
                 Violation::TooFewPeriods,
-                count(bounds.periods),
-                count(statistics.periods),
+                Sample::Count(bounds.periods),
+                Sample::Count(statistics.periods),
                 None,
             ));
         }
@@ -996,8 +995,8 @@ fn transitions<S: analog::Sample>(
         whole.push(Finding {
             reason: Violation::TooFewTransitions,
             at: None,
-            expected: Some(Sample::Count(query.min_count)),
-            actual: Some(Sample::Count(edges.len())),
+            expected: Some(Sample::Count(query.min_count as u64)),
+            actual: Some(Sample::Count(edges.len() as u64)),
             window: (coordinate(vcd, start), coordinate(vcd, end)),
         });
     }
@@ -1109,7 +1108,6 @@ pub(super) fn margin(frame: &Frame, trace: &model::Trace, check: &Check) -> Outc
         signal: data_id,
     };
     let (setup_bound, hold_bound) = (min_setup.unwrap_or(0), min_hold.unwrap_or(0));
-    let count = |ticks: u64| Sample::Count(usize::try_from(ticks).unwrap_or(usize::MAX));
     let mut findings = Findings::new(frame.limits.counterexamples);
     let mut edges = 0u64;
     for margin in edge_margins(trace, clock_id, data_id, direction, start, end) {
@@ -1138,8 +1136,8 @@ pub(super) fn margin(frame: &Frame, trace: &model::Trace, check: &Check) -> Outc
         if let Some(bound) = min_setup.filter(|&bound| setup < bound) {
             findings.push(finding(
                 Violation::SetupViolation,
-                Some(count(bound)),
-                Some(count(setup)),
+                Some(Sample::Count(bound)),
+                Some(Sample::Count(setup)),
             ));
         }
         let Some(bound) = *min_hold else {
@@ -1148,13 +1146,13 @@ pub(super) fn margin(frame: &Frame, trace: &model::Trace, check: &Check) -> Outc
         match margin.hold() {
             Some(hold) if hold < bound => findings.push(finding(
                 Violation::HoldViolation,
-                Some(count(bound)),
-                Some(count(hold)),
+                Some(Sample::Count(bound)),
+                Some(Sample::Count(hold)),
             )),
             None if trace.end_time - at < bound => findings.push(finding(
                 Violation::HoldUnobserved,
-                Some(count(bound)),
-                Some(count(trace.end_time - at)),
+                Some(Sample::Count(bound)),
+                Some(Sample::Count(trace.end_time - at)),
             )),
             _ => {}
         }

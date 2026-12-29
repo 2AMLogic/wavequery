@@ -2,8 +2,12 @@
 //! [`crate::activity::summarize`], which `wq activity` prints.
 
 use super::*;
-use crate::activity::{summarize, Summary};
+use crate::activity::{digit, summarize, Summary};
 use crate::model::{Transition, VarKind};
+
+// A compact VCD can declare a wide signal with a one-digit value. Bound the
+// per-bit counters before allocating them, independently of the report limits.
+const MAX_ACTIVITY_BITS: usize = 65_536;
 
 pub(super) fn validate(id: &str, check: &Check) -> Result<(), ManifestError> {
     let Check::Activity {
@@ -57,10 +61,6 @@ pub(super) fn validate(id: &str, check: &Check) -> Result<(), ManifestError> {
     Ok(())
 }
 
-fn count(value: u64) -> Sample {
-    Sample::Count(usize::try_from(value).unwrap_or(usize::MAX))
-}
-
 /// What a counterexample shows of the signal.
 #[derive(Clone, Copy)]
 enum Evidence {
@@ -70,8 +70,8 @@ enum Evidence {
     Changes,
     /// The first zero-width change.
     ZeroWidth,
-    /// The first stretch of time a bit spends in a state.
-    Stretch(usize, Logic),
+    /// The stretch that takes a bit past its dwell bound.
+    Dwell(usize, Logic),
 }
 
 /// One violated bound.
@@ -94,12 +94,12 @@ struct Measured<'a> {
 impl Measured<'_> {
     /// The window a counterexample shows, and the tick it is at. A change or
     /// a stretch the evidence names exists whenever its bound is violated.
-    fn locate(&self, evidence: Evidence, summary: &Summary) -> (Option<u64>, u64, u64) {
-        let found = match evidence {
+    fn locate(&self, finding: &Finding, summary: &Summary) -> (Option<u64>, u64, u64) {
+        let found = match finding.evidence {
             Evidence::Window => None,
             Evidence::Changes => summary.first_change.zip(summary.last_change),
             Evidence::ZeroWidth => summary.first_zero_width.map(|at| (at, at)),
-            Evidence::Stretch(bit, state) => self.stretch(bit, state),
+            Evidence::Dwell(bit, state) => self.dwell_stretch(bit, state, finding.expected),
         };
         match found {
             Some((from, to)) => (Some(from), from, to),
@@ -107,41 +107,33 @@ impl Measured<'_> {
         }
     }
 
-    /// The first stretch of the window, of some duration, that `bit` spends
-    /// in `state`. A bit without a value is `x`, as `summarize` counts it.
-    fn stretch(&self, bit: usize, state: Logic) -> Option<(u64, u64)> {
-        let holds = |value: Option<&Value>| {
-            let digit = match value {
-                Some(Value::Scalar(logic)) => Some(*logic),
-                Some(Value::Vector(bits)) => bits.bit(bit),
-                Some(Value::Real(_)) | None => None,
-            };
-            digit.unwrap_or(Logic::X) == state
-        };
+    /// The contiguous stretch that takes cumulative dwell strictly over the
+    /// bound. Only the final write of a tick can contribute elapsed time.
+    fn dwell_stretch(&self, bit: usize, state: Logic, bound: u64) -> Option<(u64, u64)> {
+        let holds = |value| digit(value, bit).unwrap_or(Logic::X) == state;
         let first = self
             .changes
             .partition_point(|change| change.time <= self.start);
         let last = self
             .changes
             .partition_point(|change| change.time <= self.end);
-        let mut value = first.checked_sub(1).map(|at| &self.changes[at].value);
-        let mut since = self.start;
-        let mut open = None;
-        for change in effective_changes(&self.changes[first..last]) {
-            if change.time > since {
-                if holds(value) {
-                    open.get_or_insert(since);
-                } else if let Some(from) = open {
-                    return Some((from, since));
+        let initial = first.checked_sub(1).map(|i| &self.changes[i].value);
+        let mut since = holds(initial).then_some(self.start);
+        let mut dwell = 0;
+        let states = effective_changes(&self.changes[first..last])
+            .map(|change| (change.time, holds(Some(&change.value))));
+        // Close a stretch still in progress at the end of the window.
+        for (at, in_state) in states.chain(std::iter::once((self.end, false))) {
+            if in_state {
+                since.get_or_insert(at);
+            } else if let Some(from) = since.take() {
+                dwell += at - from;
+                if dwell > bound {
+                    return Some((from, at));
                 }
             }
-            value = Some(&change.value);
-            since = change.time;
         }
-        if self.end > since && holds(value) {
-            return Some((open.unwrap_or(since), self.end));
-        }
-        open.map(|from| (from, since))
+        None
     }
 
     /// The value in force before `from`, then every write up to `to` that
@@ -272,13 +264,13 @@ fn findings(check: &Check, summary: &Summary, mut record: impl FnMut(Finding)) {
                 max_x_dwell,
                 x,
                 Violation::XDwellTooLong,
-                Evidence::Stretch(bit, Logic::X),
+                Evidence::Dwell(bit, Logic::X),
             ),
             (
                 max_z_dwell,
                 z,
                 Violation::ZDwellTooLong,
-                Evidence::Stretch(bit, Logic::Z),
+                Evidence::Dwell(bit, Logic::Z),
             ),
         ] {
             hold(bound, actual, reason, Some(bit), evidence);
@@ -306,6 +298,16 @@ pub(super) fn activity(frame: &Frame, trace: &model::Trace, check: &Check) -> Ou
             ));
         }
         let window = vcd_window(frame, trace, signal, *start, *end)?;
+        if declaration.width > MAX_ACTIVITY_BITS {
+            return Err(frame.fault(
+                Some(signal),
+                Problem::Unsupported,
+                format!(
+                    "`{signal}` is {} bits wide and exceeds the activity limit of {MAX_ACTIVITY_BITS} bits",
+                    declaration.width
+                ),
+            ));
+        }
         Ok((declaration, window))
     });
     let (declaration, (start, end)) = match resolved {
@@ -336,12 +338,12 @@ pub(super) fn activity(frame: &Frame, trace: &model::Trace, check: &Check) -> Ou
     let mut failures = frame.failures();
     findings(check, &summary, |finding| {
         failures.record(|| {
-            let (at, from, to) = measured.locate(finding.evidence, &summary);
+            let (at, from, to) = measured.locate(&finding, &summary);
             let mut failure = frame.failure(signal, finding.reason);
             failure.bit = finding.bit;
             failure.at = at.map(Time::Tick);
-            failure.expected = Some(count(finding.expected));
-            failure.actual = Some(count(finding.actual));
+            failure.expected = Some(Sample::Count(finding.expected));
+            failure.actual = Some(Sample::Count(finding.actual));
             failure.window = Some(Window {
                 start: Time::Tick(from),
                 end: Time::Tick(to),

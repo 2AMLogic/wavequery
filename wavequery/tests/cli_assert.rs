@@ -1433,3 +1433,53 @@ fn an_activity_check_decides_on_the_numbers_wq_activity_prints() {
         }
     }
 }
+
+#[test]
+fn activity_width_limit_errors_only_the_oversized_check() {
+    let dir = Dir::new();
+    dir.write(
+        "wide.vcd",
+        "$var wire 65536 ! fits $end $var wire 65537 @ wide $end \
+         $enddefinitions $end b0 ! b0 @ #1",
+    );
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["wide.vcd"]),
+            "assertions": [
+                { "id": "wide", "kind": "activity", "signal": "wide", "max_changes": 0 },
+                { "id": "fits", "kind": "activity", "signal": "fits", "max_changes": 0 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(report["errored"], 1);
+    assert_eq!(report["passed"], 1);
+    let fault = &report["records"][0];
+    assert_eq!(fault["signal"], "wide");
+    assert_eq!(fault["reason"], "unsupported");
+    let message = fault["message"].as_str().unwrap();
+    assert!(
+        message.contains("65537") && message.contains("65536"),
+        "{message}"
+    );
+}
+
+#[test]
+fn activity_dwell_counts_keep_all_64_bits_in_json() {
+    let dir = Dir::new();
+    dir.write(
+        "long.vcd",
+        "$var wire 1 ! s $end $enddefinitions $end x! #5000000000",
+    );
+    let report = checked(
+        &dir,
+        "long.vcd",
+        json!({ "id": "x", "kind": "activity", "signal": "s", "max_x_dwell": 4_500_000_000u64 }),
+        FAILED,
+    );
+    let failure = &report["records"][0];
+    assert_eq!(failure["expected"].as_u64(), Some(4_500_000_000));
+    assert_eq!(failure["actual"].as_u64(), Some(5_000_000_000));
+}
