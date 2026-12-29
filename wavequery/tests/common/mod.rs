@@ -353,6 +353,21 @@ pub fn dump_blocks_vcd() -> String {
         .to_owned()
 }
 
+/// A VCD whose value changes repeat, so that each signal's record in an FST
+/// file is worth compressing.
+pub fn repeating_vcd() -> String {
+    let mut out = String::from(
+        "$timescale 1ns $end $scope module top $end\n\
+         $var wire 1 ! clk $end $var wire 16 \" bus $end\n\
+         $upscope $end $enddefinitions $end\n",
+    );
+    for tick in 0..200u32 {
+        let bus = 0x1234u32.wrapping_mul(tick % 7) & 0xffff;
+        out += &format!("#{}\n{}!\nb{bus:016b} \"\n", tick * 5, tick % 2);
+    }
+    out
+}
+
 /// Splits JSON text into its numbers and everything else, each number
 /// replaced by `#` in the latter. Digits inside strings stay in the text.
 fn split_numbers(text: &str) -> (String, Vec<f64>) {

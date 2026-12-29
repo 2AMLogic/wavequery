@@ -37,7 +37,7 @@ accident. `wq --help` prints the synopsis.
   state and two strengths per bit, which have no four-state value: it is
   listed at its width with `"skipped":"port_strength"`, and its changes are
   not read. Not read, each an `invalid_fst` diagnostic that
-  names the construct: FastLZ, bzip2 and zstd blocks, a scope, variable or
+  names the construct: bzip2 and zstd blocks, a scope, variable or
   attribute type the reader does not know, and a declared length or count
   larger than its bytes can carry (no block may expand past 1 GiB).
 - A rawfile holds one or more plots. `--plot <n>` selects one by index and
@@ -1093,6 +1093,7 @@ manifest, the checks and the report are those of the library's
   record repeats `with` and `combine`, and its samples list both variables.
   **Frequency-response checks** (`gain`, `bandwidth`,
   `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
+  **Timing checks** (`period`, `slew`, `margin`) are described below.
   **`diff`** compares with a reference file, whose `reference` path
   resolves like a target path. An unknown key, an unknown check kind or a
   value that makes no sense makes the manifest invalid.
@@ -1155,6 +1156,52 @@ and a zero reference sample or a non-positive frequency `invalid_waveform`.
     { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 }
     { "id": "band", "kind": "bandwidth", "signal": "v(out)", "reference": "v(in)", "min": 9e4, "max": 1.1e5 }
     { "id": "stable", "kind": "phase_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 45 }
+
+**Timing checks** gate on the numbers of `wq period`, `wq slew` and
+`wq margin`, measured by the same code.
+
+    { "id": "clock", "kind": "period", "signal": "top.clk", "min_freq_hz": 9e7, "max_cycle_to_cycle_jitter": 1 }
+    { "id": "edges", "kind": "slew", "signal": "v(out)", "low": 0.0, "high": 1.0, "max": 2e-9 }
+    { "id": "captured", "kind": "margin", "signal": "top.d", "clock": "top.clk", "min_setup": 2, "min_hold": 1 }
+
+| Kind | Reads | Options | Bounds (at least one) |
+| ---- | ----- | ------- | --------------------- |
+| `period` | one-bit and real VCD/FST signals, transient `.raw` | `signal`, `with`, `combine`, `edge` (`rising` default, `falling`), `threshold` and `hysteresis` (real only), `start`, `end` | `min_period`, `max_period`, `min_freq_hz`, `max_freq_hz`, `min_duty_cycle`, `max_duty_cycle`, `max_jitter_stddev`, `max_cycle_to_cycle_jitter`, `min_periods` |
+| `slew` | real VCD/FST variables, `.raw` | `signal`, `with`, `combine`, `edge` (`either` default), `low` and `high` (together), `low_fraction` 0.1, `high_fraction` 0.9, `start`, `end` | `min`, `max`, `min_count` |
+| `margin` | VCD/FST | `signal` (data), one-bit `clock`, `edge` (`rising` default), `start`, `end` (ticks) | `min_setup`, `min_hold` (ticks) |
+
+A value equal to its bound passes.
+
+- `period`: `min_period` and `max_period` apply to every period, in ticks of a
+  VCD or FST trace and scale units of a rawfile. The frequency bounds apply to
+  1 / the mean period and need a time scale, the duty cycle bounds to the high
+  time over all paired periods, and `max_cycle_to_cycle_jitter` to each pair
+  of adjacent periods. No period spans an `x` or `z` stretch.
+- `slew`: every complete transition is checked. One pairs a crossing of the
+  far threshold with the latest crossing of the near one since the previous
+  far crossing in that direction, so ringing that does not return past the
+  near threshold starts no new transition. The first is the one `wq slew`
+  prints. Without `low` and `high` the levels are the values at the window
+  ends; if those give no step (a periodic signal that ends where it began),
+  the check errors with `unavailable`.
+- `margin`: every clean clock edge is checked (a change from `x` or `z` is not
+  one). Where `wq margin` prints `null`:
+
+  | `wq margin` | The check |
+  | ----------- | --------- |
+  | data `x`, `z` or not yet written at the edge | fails, `unknown_at_edge` |
+  | no data change after the edge, trace reaches `min_hold` past it | hold holds |
+  | no data change after the edge, trace ends sooner | fails, `hold_unobserved` |
+
+  A change to `x` or `z` is a data change, so one inside a required setup or
+  hold interval fails.
+
+None of the three passes vacuously. Fewer periods than `min_periods` or
+transitions than `min_count` (both one when absent) is a failure. A duty cycle
+bound without a paired period, a cycle-to-cycle bound without two adjacent
+periods (when nothing else failed) and a `margin` window without a clean clock
+edge are errors. `margin` on a rawfile, frequency bounds without a time scale
+and `threshold` on a one-bit signal are `unsupported`.
 
 - **Limits.** The manifest bounds the report with `max_records` (1000),
   `max_counterexamples` per failing check on a trace (16) and `max_events`

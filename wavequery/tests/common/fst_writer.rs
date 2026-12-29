@@ -166,6 +166,24 @@ pub fn section(
     frame: Option<&[u8]>,
     records: &[(usize, Vec<u8>)],
 ) -> Vec<u8> {
+    let stored: Vec<(usize, Vec<u8>)> = records
+        .iter()
+        .map(|(at, record)| (*at, [&[0u8][..], record].concat()))
+        .collect();
+    packed_section(b'Z', start, end, widths, times, frame, &stored)
+}
+
+/// As [`section`], with the pack type byte given and each record written as
+/// it stands: its declared length, then its bytes.
+pub fn packed_section(
+    pack: u8,
+    start: u64,
+    end: u64,
+    widths: &[u32],
+    times: &[u64],
+    frame: Option<&[u8]>,
+    records: &[(usize, Vec<u8>)],
+) -> Vec<u8> {
     let frame = frame.unwrap_or(&[]);
     let mut body = Vec::new();
     body.extend(start.to_be_bytes());
@@ -176,7 +194,7 @@ pub fn section(
     body.extend(uvar(widths.len() as u64));
     body.extend(frame);
     body.extend(uvar(widths.len() as u64));
-    body.push(b'Z');
+    body.push(pack);
     let mut chain = Vec::new();
     let mut data = Vec::new();
     let mut handle = 0;
@@ -187,7 +205,6 @@ pub fn section(
             chain.extend(uvar((run as u64) << 1));
         }
         let new_offset = 1 + data.len() as u64;
-        data.push(0);
         data.extend(record);
         chain.extend(uvar(((new_offset - offset) << 1) | 1));
         offset = new_offset;
@@ -247,4 +264,39 @@ pub fn blackout(times: &[u64]) -> Vec<u8> {
 pub fn finish(mut blocks: Vec<u8>) -> Vec<u8> {
     blocks.push(255);
     blocks
+}
+
+/// FastLZ instructions, encoded from the block format so that a test knows
+/// what a stream holds without asking the decoder.
+pub fn fastlz_literals(out: &mut Vec<u8>, bytes: &[u8]) {
+    for run in bytes.chunks(32) {
+        out.push(run.len() as u8 - 1);
+        out.extend(run);
+    }
+}
+
+/// A match of `length` bytes starting `distance` bytes back.
+pub fn fastlz_match(out: &mut Vec<u8>, level: u8, length: usize, distance: usize) {
+    let (length, back) = (length - 2, distance - 1);
+    let far = level == 2 && back >= 8191;
+    let (high, low) = if far {
+        (31, 255)
+    } else {
+        ((back >> 8) as u8, back as u8)
+    };
+    if length < 7 {
+        out.push((length as u8) << 5 | high);
+    } else {
+        out.push(7 << 5 | high);
+        let mut more = length - 7;
+        while level == 2 && more >= 255 {
+            out.push(255);
+            more -= 255;
+        }
+        out.push(u8::try_from(more).expect("a level 1 match is at most 264 bytes"));
+    }
+    out.push(low);
+    if far {
+        out.extend(((back - 8191) as u16).to_be_bytes());
+    }
 }

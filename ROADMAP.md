@@ -90,7 +90,7 @@ What follows from the CLI and the runner being on `main`.
 - Nothing approved is waiting. Overshoot and undershoot (#89) joined
   propagation delay and setup and hold margin (#81, closed by #85) on `main`.
   `wq measure --overshoot` and `wq delay` report a number beside the matching
-  assertion check; `wq margin` is a CLI measurement with no assertion check.
+  assertion check, as do `wq period`, `wq slew` and `wq margin` (#115).
 
 ## Later
 
@@ -101,7 +101,7 @@ Named in [`README.md`](README.md) but with no issue and no agreed order.
   permissively licensed route the README allows, with the sources and their
   licences recorded in [`docs/sources.md`](docs/sources.md), and is checked
   against `vcd2fst`, Verilator, Icarus Verilog and GHDL run as external
-  black-box programs. Not yet read: FastLZ, bzip2 and zstd blocks, each a
+  black-box programs. Not yet read: bzip2 and zstd blocks, each a
   typed `unsupported` error, and the values of a variable-length string,
   which is listed and skipped. Taking the spec route in
   [`CONTRIBUTING.md`](CONTRIBUTING.md) for a construct with no permissive

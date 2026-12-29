@@ -103,6 +103,124 @@ pub fn value_at_edge(
     }
 }
 
+/// Whether a logic value has no `x` or `z` bit.
+pub fn is_known(value: &Value) -> bool {
+    match value {
+        Value::Scalar(logic) => matches!(logic, Logic::Zero | Logic::One),
+        Value::Vector(bits) => {
+            (0..bits.width()).all(|index| matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
+        }
+        Value::Real(_) => false,
+    }
+}
+
+/// The data around one clean clock edge, the input of a setup and hold
+/// measurement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeMargin<'a> {
+    /// The tick of the edge.
+    pub time: u64,
+    /// The last change of the data at or before the edge: its tick and the
+    /// value held since. `None` before the data is first written.
+    pub since: Option<(u64, &'a Value)>,
+    /// The first change of the data after the edge.
+    pub next: Option<u64>,
+}
+
+impl EdgeMargin<'_> {
+    /// Whether the data holds a value without `x` or `z` at the edge.
+    pub fn is_known(&self) -> bool {
+        self.since.is_some_and(|(_, value)| is_known(value))
+    }
+
+    /// Ticks from the last data change to the edge; `None` when the data is
+    /// not known at the edge.
+    pub fn setup(&self) -> Option<u64> {
+        let (tick, _) = self.since.filter(|_| self.is_known())?;
+        Some(self.time - tick)
+    }
+
+    /// Ticks from the edge to the next data change, zero when the data
+    /// changes at the edge; `None` when the data is not known at the edge or
+    /// never changes again.
+    pub fn hold(&self) -> Option<u64> {
+        let (tick, _) = self.since.filter(|_| self.is_known())?;
+        // A change at the tick of the edge is also the next change.
+        if tick == self.time {
+            Some(0)
+        } else {
+            self.next.map(|next| next - self.time)
+        }
+    }
+}
+
+/// The data around each clean edge of a one-bit `clock` in the direction
+/// `edge` with a tick in `[start, end]`, in time order. A data change is its
+/// first write or a change of its final value at a tick. `wq margin` and the
+/// `margin` check of [`crate::assert`] both measure from these.
+pub fn edge_margins(
+    trace: &Trace,
+    clock: SignalId,
+    data: SignalId,
+    edge: Edge,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = EdgeMargin<'_>> {
+    let mut held = None;
+    let mut changes =
+        effective_changes(trace.transitions(data).unwrap_or_default()).filter_map(move |change| {
+            let changed = held.is_none_or(|value| value != &change.value);
+            held = Some(&change.value);
+            changed.then_some((change.time, &change.value))
+        });
+    let mut since = None;
+    let mut next = changes.next();
+    clock_edges(trace, clock, edge, start, end)
+        .filter(|edge| edge.clean)
+        .map(move |edge| {
+            while next.is_some_and(|(tick, _)| tick <= edge.time) {
+                since = next;
+                next = changes.next();
+            }
+            EdgeMargin {
+                time: edge.time,
+                since,
+                next: next.map(|(tick, _)| tick),
+            }
+        })
+}
+
+/// Why the changes of a real variable are not samples a measurement can use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealSampleError {
+    /// The tick of this change is not a whole number as `f64`.
+    Precision { index: usize, tick: u64 },
+    /// This change does not write a real number.
+    NotReal { index: usize },
+}
+
+/// The samples of a real variable from its `changes`: the ticks and values,
+/// which [`Waveform::new`](crate::analog::Waveform::new) then validates.
+pub fn real_samples(changes: &[Transition]) -> Result<(Vec<f64>, Vec<f64>), RealSampleError> {
+    let mut time = Vec::with_capacity(changes.len());
+    let mut value = Vec::with_capacity(changes.len());
+    for (index, change) in changes.iter().enumerate() {
+        let Value::Real(real) = change.value else {
+            return Err(RealSampleError::NotReal { index });
+        };
+        let tick = change.time as f64;
+        if tick as u128 != u128::from(change.time) {
+            return Err(RealSampleError::Precision {
+                index,
+                tick: change.time,
+            });
+        }
+        time.push(tick);
+        value.push(real);
+    }
+    Ok((time, value))
+}
+
 /// The values of `signals` at the first `max_rows` edges of `clock` that
 /// [`clock_edges`] finds.
 #[allow(clippy::too_many_arguments)]
@@ -134,7 +252,7 @@ pub fn sample<'a>(
     }
 }
 
-/// The most samples [`real_samples`] gathers, so a spectrum over them stays
+/// The most samples [`clocked_samples`] gathers, so a spectrum over them stays
 /// bounded however long the window is.
 pub const MAX_REAL_SAMPLES: usize = crate::spectrum::MAX_POINTS;
 
@@ -254,7 +372,7 @@ fn real_sample(
     }
 }
 
-/// The samples that [`real_samples`] would give at the last edge before
+/// The samples that [`clocked_samples`] would give at the last edge before
 /// `start` and at the first edge from the exclusive `end` on, if supplied.
 /// These let a resampler interpolate up to the ends of a window. An entry
 /// is `None` when there is no such edge, and the error when that edge has no
@@ -282,7 +400,7 @@ pub fn neighbouring_samples(
 /// Returns each edge tick and its value under [`real_value`], using the
 /// edge selection and reading rules of [`sample`].
 #[allow(clippy::too_many_arguments)]
-pub fn real_samples(
+pub fn clocked_samples(
     trace: &Trace,
     clock: SignalId,
     signal: SignalId,
@@ -381,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn real_samples_read_the_word_at_each_edge_up_to_the_end() {
+    fn clocked_samples_read_the_word_at_each_edge_up_to_the_end() {
         // The code is first written at 10, is `x` from 20 to 25, and `11` after.
         let input = "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end \
                      $enddefinitions $end #0 0! #5 1! #10 0! b01 \" #15 1! b10 \" #20 0! bx \" \
@@ -392,7 +510,7 @@ mod tests {
             trace.declarations()[1].signal,
         );
         let samples = |start, end| {
-            real_samples(
+            clocked_samples(
                 &trace,
                 clock,
                 code,
@@ -412,7 +530,7 @@ mod tests {
         // The end is excluded: it is the first edge of the next period.
         assert_eq!(samples(10, 15).unwrap(), (vec![], vec![]));
         // After the tick, the edge at 25 reads the `11` written there.
-        let after = real_samples(
+        let after = clocked_samples(
             &trace,
             clock,
             code,

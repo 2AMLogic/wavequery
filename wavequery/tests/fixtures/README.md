@@ -78,6 +78,10 @@ black-box program, for the VCD corpus the tests share
 entry as the converter read it, one directive and one change a line;
 `<name>.fst` is its conversion. `counter_zlib.fst`, `counter_gzip.fst` and
 `counter_fastlz.fst` are the counter trace under `-Z`, `-c` and `-F`.
+Every record of `counter_fastlz.fst` is too short to be compressed, so
+`repeating_fastlz.{vcd,fst}` (`repeating_vcd`, converted with `-F`) is the
+fixture that exercises the FastLZ decompressor. The two were written by
+`vcd2fst` 3.3.116 (Ubuntu package).
 
 `wavequery/tests/fst.rs` converts the corpus itself where `vcd2fst` is on
 `PATH` (or named by `VCD2FST`) and reads these files where it is not, so a

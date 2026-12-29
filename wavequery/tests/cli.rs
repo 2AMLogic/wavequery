@@ -1817,9 +1817,7 @@ fn fst_files_are_detected_and_read_like_vcd() {
     )
     .contains("expects auto, vcd, fst or raw"));
     let fastlz = fixture("fst/counter_fastlz.fst");
-    assert!(
-        err(&["info", &fastlz], 2, "invalid_fst").ends_with(": FastLZ-compressed value changes")
-    );
+    assert_eq!(ok(&["info", &fastlz]).1["format"], "fst");
     let bytes = std::fs::read(&fst).unwrap();
     err(
         &["info", &Scratch::write("cut.fst", &bytes[..0]).arg()],

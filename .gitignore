@@ -121,3 +121,6 @@ site/dist/
 
 # Repo Skills Codex-side machine-local install metadata (never committed)
 .agents/skills/repo/.install-local.json
+
+# Local Repo Skills handoff for the next interactive session
+/.claude/handoff.md
