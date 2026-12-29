@@ -58,7 +58,9 @@ accident. `wq --help` prints the synopsis.
   loses precision during conversion. For `measure`, this includes a fractional
   bound whose conversion changes the interpolated value; `spectrum` rounds a
   fractional bound like any number, since it moves one grid point at most,
-  and refuses a clock edge from 2^53 ticks up. Window statistics
+  and accepts a clock edge when its tick converts exactly to a floating-point
+  time. Above 2^53 ticks, some ticks still convert exactly, including every
+  even tick up to 2^54. Window statistics
   use the requested duration of each segment. Settling includes both decimal
   bounds and reports the requested start when the signal stays in band
   throughout the window.
@@ -707,8 +709,10 @@ is 0 and `snr_db` is `"Infinity"`.
   the record's median sample, so a DC offset does not round the signal away.
   VCD bounds keep their decimal
   precision, else `coordinate_precision`. A clocked
-  record also reports `coordinate_precision` if rounding its default end
-  would change the last interval beyond the precision of the record. The
+  record computes its grid relative to the start. It reports
+  `coordinate_precision` if the default end cannot be recovered from the
+  reported time to the nearest fraction of a tick (one tick divided by
+  the number of gaps between sampled edges). The
   window is divided into `N` equal intervals, where `N` counts samples from
   `t0` inclusive to `t1` exclusive. The record is the signal at `t0 + k (t1 − t0)/N` for
   `k < N`, `interval` that step in the units of `t0` and `t1`. A uniformly
@@ -737,7 +741,9 @@ is 0 and `snr_db` is `"Infinity"`.
   amplitudes fall by up to 4 dB. Widen the window or choose the fundamental
   so that the period is whole. A fundamental at or above `nyquist_hz`, given
   or detected at that bin, is refused, as is one below 1 cycle of the record
-  (3 under `hann`).
+  (3 under `hann`). On an even-length rectangular record a fundamental
+  that rounds to the Nyquist bin is also refused. Its positive and negative
+  frequencies overlap there, so its measured power depends on phase.
 - **Taper.** `--taper rectangular` (the default) leaves the record as it is:
   its kernel is one bin wide, so every harmonic is its own bin and DC is bin
   0. `--taper hann` multiplies the record, after its mean is removed, by
@@ -1060,7 +1066,7 @@ exits nonzero:
 | 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge, or `ac` reads a plot without samples |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows; or a `spectrum` word sampled on a clock is unknown at an edge |
 | 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a `spectrum` clock edge or window bound loses precision |
-| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper, or its fundamental is too close to Nyquist for the `hann` taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
+| 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper, or its fundamental is too close to Nyquist for the chosen taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
 Exit status 0 means the document on stdout answers the query. `diff` exits 3,

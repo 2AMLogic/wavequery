@@ -1313,9 +1313,64 @@ fn clocked_record_size_errors_report_the_sample_limits() {
     }
 }
 
+fn irregular_clock(edges: impl Iterator<Item = u64>, unknown: Option<u64>) -> Scratch {
+    let mut vcd = String::from(
+        "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end $enddefinitions $end\n",
+    );
+    for (k, tick) in edges.enumerate() {
+        let word = if Some(tick) == unknown {
+            "x"
+        } else {
+            ["01", "10", "11", "10"][k % 4]
+        };
+        writeln!(vcd, "#{} 0! b{word} \"\n#{tick} 1!", tick - 1).unwrap();
+    }
+    Scratch::write("irregular.vcd", vcd)
+}
+
+#[test]
+fn translating_a_jittered_clock_preserves_the_relative_grid() {
+    let [plain, shifted, far] = [0, 1000, 1 << 48].map(|offset| {
+        let edges = (1..=29).step_by(2).chain([32]).map(|tick| tick + offset);
+        let file = irregular_clock(edges, None);
+        let (_, doc) = ok(&[
+            "spectrum",
+            &file.arg(),
+            "--clock",
+            "clk",
+            "--signal",
+            "code",
+        ]);
+        assert_eq!(doc["end"], (offset + 34) as f64 + 1.0 / 15.0);
+        assert_eq!(doc["interval"].as_f64(), Some(31.0 / 15.0));
+        doc
+    });
+    for key in ["resample", "fundamental_hz", "harmonics", "signal_power"] {
+        assert_eq!(plain[key], shifted[key], "{key}");
+        assert_eq!(plain[key], far[key], "{key}");
+    }
+}
+
+#[test]
+fn a_readable_left_edge_does_not_hide_an_unknown_right_edge() {
+    for unknown in [None, Some(41)] {
+        let file = irregular_clock((1..=33).step_by(2).chain([41]), unknown);
+        let path = file.arg();
+        let args = [
+            "spectrum", &path, "--clock", "clk", "--signal", "code", "--start", "2", "--end", "39",
+        ];
+        if unknown.is_some() {
+            let message = err(&args, 1, "invalid_waveform");
+            assert!(message.contains("tick 41"), "{message}");
+        } else {
+            assert_eq!(ok(&args).1["points"], 16);
+        }
+    }
+}
+
 #[test]
 fn the_implicit_clocked_window_preserves_its_last_interval() {
-    for offset in [0, (1u64 << 53) - 33, (1u64 << 53) - 32] {
+    for offset in [0, (1u64 << 53) - 33, (1u64 << 53) - 32, (1u64 << 53) - 1] {
         let mut vcd = String::from(
             "$timescale 1 ns $end $var wire 1 ! clk $end $var reg 2 \" code $end $enddefinitions $end\n",
         );

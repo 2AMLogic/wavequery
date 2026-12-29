@@ -386,6 +386,13 @@ pub fn analyze(
         Taper::Hann => (2, 1, 3),
     };
     let highest_bin = half - 2 * width;
+    // At even lengths the Nyquist coefficient is purely real. It can
+    // measure an exact harmonic there, but a nearby fundamental's two
+    // images can cancel in that bin depending on phase.
+    let highest_fundamental = match spec.taper {
+        Taper::Rectangular => (points - 1) / 2,
+        Taper::Hann => highest_bin,
+    };
     let bins = |bin: usize| bin - width..=(bin + width).min(half);
     let zone = |bin| bins(bin).map(|k| power[k]).sum::<f64>();
     let nyquist = 1.0 / (2.0 * interval);
@@ -403,7 +410,7 @@ pub fn analyze(
     };
     let too_high = |fundamental| Error::FundamentalTooHigh {
         fundamental,
-        highest: highest_bin as f64 / duration,
+        highest: highest_fundamental as f64 / duration,
         taper: spec.taper,
     };
     let mut unresolved_fundamental = false;
@@ -424,7 +431,7 @@ pub fn analyze(
             if 2 * peak == points {
                 return Err(above(peak as f64 / duration));
             }
-            if peak > highest_bin {
+            if peak > highest_fundamental {
                 return Err(too_high(peak as f64 / duration));
             }
             let fit = Fit::new(&transform, peak, spec.taper);
@@ -446,7 +453,7 @@ pub fn analyze(
         return Err(too_low(fundamental));
     }
     let fundamental_bin = cycles.round() as usize;
-    if fundamental_bin > highest_bin {
+    if fundamental_bin > highest_fundamental {
         return Err(too_high(fundamental));
     }
     let fractional_cycles = (cycles - cycles.round()).abs() > WHOLE_CYCLE;
@@ -1325,6 +1332,22 @@ mod tests {
                     assert_close(found.signal_power / 5e305, 1.0, 1e-12, "signal power");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_rectangular_fundamental_cannot_use_the_one_sided_nyquist_bin() {
+        let frequency = 63.75 / 128.0;
+        for phase in [TAU / 8.0, 3.0 * TAU / 8.0] {
+            let signal = |t: f64| (TAU * 63.75 * t + phase).cos();
+            assert_eq!(
+                second(signal, &spec(Taper::Rectangular, Some(frequency))).unwrap_err(),
+                Error::FundamentalTooHigh {
+                    fundamental: frequency,
+                    highest: 63.0 / 128.0,
+                    taper: Taper::Rectangular,
+                }
+            );
         }
     }
 

@@ -3026,27 +3026,23 @@ fn hertz_per_unit(source: &Source) -> Result<f64, Diagnostic> {
 }
 
 /// One mean edge interval past the last sampled tick. Keep the integer and
-/// fractional ticks separate until the check against the analysis coordinate.
-fn clocked_spectrum_end(first: u64, last: u64, count: usize) -> Result<f64, Diagnostic> {
+/// fractional ticks separate for the reported end. Return the mean as well
+/// so the grid never depends on rounding that absolute coordinate.
+fn clocked_spectrum_end(first: u64, last: u64, count: usize) -> Result<(f64, f64), Diagnostic> {
     let gaps = (count - 1) as u64;
     let span = last - first;
     let whole = u128::from(last) + u128::from(span / gaps);
     let fraction = (span % gaps) as f64 / gaps as f64;
     let end = whole as f64 + fraction;
-    // Rounding a fractional mean is unavoidable for some irregular clocks.
-    // Allow roundoff at the scale of the record, while requiring the end
-    // to round-trip to its original precision of 1/gaps of a tick.
+    // The fractional part must still identify the same remainder of
+    // span / gaps when the reported end is rounded to 1/gaps of a tick.
     let error = (end.fract() - fraction).abs();
-    if whole > u128::from(u64::MAX)
-        || end as u128 != whole
-        || error > f64::EPSILON * span as f64
-        || error * gaps as f64 >= 0.5
-    {
+    if whole > u128::from(u64::MAX) || end as u128 != whole || error * gaps as f64 >= 0.5 {
         return Err(Code::CoordinatePrecision.with(format!(
             "the default spectrum end one mean clock interval past tick {last} loses precision"
         )));
     }
-    Ok(end)
+    Ok((end, span as f64 / gaps as f64))
 }
 
 fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<'a>, Diagnostic> {
@@ -3131,9 +3127,13 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                     min: spectrum::MIN_POINTS,
                 }));
             }
-            let end = match end {
-                Some(end) => end,
-                None => clocked_spectrum_end(first_edge as u64, last_edge as u64, points)?,
+            let (end, duration) = match end {
+                Some(end) => (end, end - start),
+                None => {
+                    let (end, mean) =
+                        clocked_spectrum_end(first_edge as u64, last_edge as u64, points)?;
+                    (end, (last_edge - start) + mean)
+                }
             };
             // The edges either side of the window are not counted in it, but
             // the grid interpolates towards them.
@@ -3147,43 +3147,31 @@ fn spectrum<'a>(source: &'a Source, query: &SpectrumQuery<'_>) -> Result<Report<
                 end_tick,
                 query.signed,
             );
-            // An unreadable neighbour matters only if the grid reaches it.
-            let needs_before = start < first_edge;
-            let needs_after =
-                start + (end - start) / points as f64 * (points - 1) as f64 > last_edge;
-            let mut unread_before = None;
-            match before {
-                Some(Ok((tick, number))) => {
-                    time.insert(0, tick);
-                    value.insert(0, number);
-                }
-                Some(Err(error)) => unread_before = Some(error),
-                None => {}
+            // A window error identifies the missing side by whether the
+            // first grid point is covered after adding readable neighbours.
+            let left = before.transpose();
+            let right = after.transpose();
+            if let Ok(Some((tick, number))) = left {
+                time.insert(0, tick);
+                value.insert(0, number);
             }
-            let mut unread_after = None;
-            match after {
-                Some(Ok((tick, number))) => {
-                    time.push(tick);
-                    value.push(number);
-                }
-                Some(Err(error)) => unread_after = Some(error),
-                None => {}
+            if let Ok(Some((tick, number))) = right {
+                time.push(tick);
+                value.push(number);
+            }
+            let missing = if time[0] > start { left } else { right }.err();
+            for tick in &mut time {
+                *tick -= start;
             }
             let found = Wave::Owned(time, value)
                 .validated(&selection.name, &source.file)?
-                .spectrum(start, end, &spec)
-                .map_err(|error| {
-                    let unread = if needs_before {
-                        unread_before
-                    } else {
-                        unread_after.filter(|_| needs_after)
-                    };
-                    match (&error, unread) {
-                        (spectrum::Error::Window { .. }, Some(unread)) => {
-                            sample_failure(&selection.name, &source.file, unread)
-                        }
-                        _ => failure(error),
-                    }
+                .spectrum(0.0, duration, &spec)
+                .map_err(|error| match error {
+                    spectrum::Error::Window { .. } => missing.map_or_else(
+                        || failure(spectrum::Error::Window { start, end }),
+                        |unread| sample_failure(&selection.name, &source.file, unread),
+                    ),
+                    other => failure(other),
                 })?;
             let coordinate = |at: f64| {
                 if at >= 0.0 && at.fract() == 0.0 {
@@ -3735,7 +3723,10 @@ mod tests {
     #[test]
     fn default_clocked_end_keeps_fractional_intervals_and_checks_the_tick_range() {
         // Fifteen gaps spanning 31 ticks. The mean has a repeating fraction.
-        assert_eq!(clocked_spectrum_end(1, 32, 16).unwrap(), 32.0 + 31.0 / 15.0);
+        assert_eq!(
+            clocked_spectrum_end(1, 32, 16).unwrap(),
+            (32.0 + 31.0 / 15.0, 31.0 / 15.0)
+        );
         let offset = 1 << 50;
         assert_eq!(
             clocked_spectrum_end(offset + 1, offset + 32, 16)
