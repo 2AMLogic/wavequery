@@ -1,11 +1,11 @@
 //! Period, pulse width, duty cycle and period jitter of a sequence of timed
 //! edges.
 //!
-//! The module knows nothing about a waveform: the caller turns its signal
-//! into [`Mark`]s in time order, from the changes of a digital signal or from
-//! [`CrossingsIter::next_edge`](crate::analog::CrossingsIter::next_edge), and
-//! feeds them to an [`Accumulator`], which holds a fixed amount of state
-//! however long the sequence is.
+//! A signal is turned into [`Mark`]s in time order, from the changes of a
+//! digital signal by [`digital_marks`] or from the crossings of a real one by
+//! [`crossing_marks`], which `wq period` and the `period` check of
+//! [`crate::assert`] share. The marks feed an [`Accumulator`], which holds a
+//! fixed amount of state however long the sequence is.
 //!
 //! One direction, rising or falling, *delimits* periods. A **period** is the
 //! time from one delimiting edge to the next, so whatever precedes the first
@@ -15,8 +15,10 @@
 //! crossings with a hysteresis band can produce) counts as a period but has
 //! no high or low time.
 
-use crate::analog::{Edge, EventTime, Sample};
+use crate::analog::{CrossingsIter, Edge, EventTime, Sample};
+use crate::model::{Logic, Transition, Value};
 use num_traits::ToPrimitive;
+use std::cmp::Ordering;
 use std::fmt;
 
 /// A time coordinate of an edge.
@@ -103,6 +105,105 @@ pub struct Statistics<T> {
     pub longest_period_start: Option<T>,
 }
 
+/// One complete period, as [`Accumulator::step`] closes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cycle<T> {
+    /// The delimiting edge that opens the period.
+    pub start: T,
+    /// The delimiting edge that closes it.
+    pub end: T,
+    /// The time from `start` to `end`.
+    pub length: f64,
+    /// The high time of a paired period; `None` for an unpaired one.
+    pub high_time: Option<f64>,
+    /// The start and length of the adjacent period before this one.
+    pub previous: Option<(T, f64)>,
+}
+
+/// Gives the marks of a one-bit signal in `[start, end]` to `push`, from its
+/// `changes`: the changes between the final values of successive ticks. An
+/// `x` or `z` stretch is a [`Mark::Break`]. Returns the number of such
+/// stretches that meet the window, or the tick of a value that is not one bit.
+pub fn digital_marks(
+    changes: &[Transition],
+    start: u64,
+    end: u64,
+    mut push: impl FnMut(Mark<u64>),
+) -> Result<u64, u64> {
+    let mut unknown_intervals = 0;
+    // The final value of the last tick that wrote, and where the current
+    // unknown stretch began.
+    let mut level = None;
+    let mut unknown_since = None;
+    for tick in changes.chunk_by(|a, b| a.time == b.time) {
+        let last = &tick[tick.len() - 1];
+        let at = last.time;
+        let Value::Scalar(value) = last.value else {
+            return Err(at);
+        };
+        let next = match value {
+            Logic::Zero => Some(false),
+            Logic::One => Some(true),
+            Logic::X | Logic::Z => None,
+        };
+        match next {
+            None => {
+                push(Mark::Break);
+                unknown_since.get_or_insert(at);
+            }
+            Some(high) => {
+                // The stretch is half-open: it ends where this value begins.
+                if let Some(since) = unknown_since.take() {
+                    unknown_intervals += u64::from(since <= end && at > start);
+                }
+                if level == Some(!high) && (start..=end).contains(&at) {
+                    push(if high {
+                        Mark::Rising(at)
+                    } else {
+                        Mark::Falling(at)
+                    });
+                }
+            }
+        }
+        level = next;
+    }
+    unknown_intervals += u64::from(unknown_since.is_some_and(|since| since <= end));
+    Ok(unknown_intervals)
+}
+
+/// Gives the crossings of `search` that lie in a window to `push`, as marks.
+/// The search runs from the first sample; `place` says where an event lies
+/// against the window, [`Ordering::Equal`] meaning inside it. The first error
+/// of `push` ends the search.
+pub fn crossing_marks<S: Sample, E>(
+    mut search: CrossingsIter<'_, S>,
+    place: impl Fn(EventTime<S>) -> Ordering,
+    mut push: impl FnMut(EventTime<S>, Mark<EventTime<S>>) -> Result<(), E>,
+) -> Result<(), E> {
+    while let Some((direction, event)) = search.next_edge() {
+        match place(event) {
+            Ordering::Greater => break,
+            Ordering::Less => continue,
+            Ordering::Equal => {}
+        }
+        let mark = match direction {
+            Edge::Falling => Mark::Falling(event),
+            _ => Mark::Rising(event),
+        };
+        push(event, mark)?;
+    }
+    Ok(())
+}
+
+/// The frequency of a mean period in hertz: `tick_fs` is the length of a
+/// tick in femtoseconds, or `None` when the period is already in seconds.
+pub fn frequency_hz(mean_period: f64, tick_fs: Option<f64>) -> f64 {
+    match tick_fs {
+        Some(tick_fs) => 1e15 / (mean_period * tick_fs),
+        None => 1.0 / mean_period,
+    }
+}
+
 /// [`Edge::Either`] was asked to delimit periods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EitherEdge;
@@ -156,8 +257,9 @@ pub struct Accumulator<T> {
     /// The delimiting edge that opened the current period, and the last edge
     /// of the other direction since.
     open: Option<(T, Option<T>)>,
-    /// The length of the period that ended where the current one opened.
-    previous: Option<f64>,
+    /// The start and length of the period that ended where the current one
+    /// opened.
+    previous: Option<(T, f64)>,
     period: Total,
     high: Total,
     low: Total,
@@ -198,28 +300,32 @@ impl<T: Instant> Accumulator<T> {
 
     /// Adds the next mark. Times must not decrease.
     pub fn push(&mut self, mark: Mark<T>) {
+        self.step(mark);
+    }
+
+    /// [`Self::push`], returning the period the mark completes, if any.
+    pub fn step(&mut self, mark: Mark<T>) -> Option<Cycle<T>> {
         let (at, falling) = match mark {
             Mark::Rising(at) => (at, false),
             Mark::Falling(at) => (at, true),
             Mark::Break => {
                 self.open = None;
                 self.previous = None;
-                return;
+                return None;
             }
         };
         if falling != self.falling_delimits {
             if let Some((_, other)) = &mut self.open {
                 *other = Some(at);
             }
-            return;
+            return None;
         }
-        if let Some((start, other)) = self.open {
-            self.close(start, other, at);
-        }
+        let cycle = self.open.map(|(start, other)| self.close(start, other, at));
         self.open = Some((at, None));
+        cycle
     }
 
-    fn close(&mut self, start: T, other: Option<T>, end: T) {
+    fn close(&mut self, start: T, other: Option<T>, end: T) -> Cycle<T> {
         let length = end.since(start);
         if self.period.count == 0 || length < self.period.min {
             self.shortest = Some(start);
@@ -231,10 +337,12 @@ impl<T: Instant> Accumulator<T> {
         let delta = length - self.running_mean;
         self.running_mean += delta / self.period.count as f64;
         self.squares += delta * (length - self.running_mean);
-        if let Some(previous) = self.previous.replace(length) {
+        let adjacent = self.previous.replace((start, length));
+        if let Some((_, previous)) = adjacent {
             let change = (length - previous).abs();
             self.largest_change = Some(self.largest_change.map_or(change, |c| c.max(change)));
         }
+        let mut high_time = None;
         if let Some(other) = other {
             let (first, second) = (other.since(start), end.since(other));
             let (high, low) = if self.falling_delimits {
@@ -245,6 +353,14 @@ impl<T: Instant> Accumulator<T> {
             self.high.add(high);
             self.low.add(low);
             self.paired += length;
+            high_time = Some(high);
+        }
+        Cycle {
+            start,
+            end,
+            length,
+            high_time,
+            previous: adjacent,
         }
     }
 

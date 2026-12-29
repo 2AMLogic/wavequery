@@ -553,6 +553,49 @@ impl<'a, S: Sample> Waveform<'a, S> {
         end: TimeBound<'_>,
         spec: &TransitionSpec,
     ) -> Result<Transition<S>, Error> {
+        let found = self.measure_transitions(start, end, spec, None)?;
+        Ok(Transition {
+            low_level: found.low_level,
+            high_level: found.high_level,
+            // Without `every`, a usable window holds exactly one edge or a reason.
+            edge: found.edges.map(|edges| edges[0]),
+        })
+    }
+
+    /// Every complete transition in the window in the direction `edge`, in
+    /// the order they complete.
+    ///
+    /// Levels, thresholds and what completes an edge are those of
+    /// [`Self::transition`]. A rising transition is a rising crossing of the
+    /// high threshold paired with the latest rising crossing of the low one
+    /// since the rising high crossing before it, so ringing that does not
+    /// return past the low threshold starts no new transition. A falling
+    /// transition mirrors this. [`Edge::Either`] merges the two directions,
+    /// rising first at one instant. With levels taken from the window ends,
+    /// its first transition is the one [`Self::transition`] measures.
+    ///
+    /// [`Transitions::edges`] is an error only when the window ends give no
+    /// levels ([`NoTransition::NoStep`], [`NoTransition::StepTooSmall`]); a
+    /// window with no complete transition holds an empty list.
+    pub fn transitions_in(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        spec: &TransitionSpec,
+        edge: Edge,
+    ) -> Result<Transitions<S>, Error> {
+        self.measure_transitions(start, end, spec, Some(edge))
+    }
+
+    /// The transition [`Self::transition_in`] reports, or with `every` all
+    /// those of one [`Self::transitions_in`] query.
+    fn measure_transitions(
+        &self,
+        start: TimeBound<'_>,
+        end: TimeBound<'_>,
+        spec: &TransitionSpec,
+        every: Option<Edge>,
+    ) -> Result<Transitions<S>, Error> {
         let (low_fraction, high_fraction) = spec.fractions;
         if !(0.0 < low_fraction && low_fraction < high_fraction && high_fraction < 1.0) {
             return Err(Error::Fractions {
@@ -573,7 +616,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
         self.check_window(start, end)?;
 
         if S::EXACT {
-            return self.exact_transition(start, end, spec);
+            return self.exact_transition(start, end, spec, every);
         }
         let ((low, high), directions, unusable) = match spec.levels {
             Some(levels) => (levels, &[Edge::Rising, Edge::Falling][..], None),
@@ -590,19 +633,24 @@ impl<'a, S: Sample> Waveform<'a, S> {
                 ((first.min(last), first.max(last)), direction, unusable)
             }
         };
-        let edge = match unusable {
+        let edges = match unusable {
             Some(reason) => Err(reason),
             None => {
                 let at = |fraction| linear_at(fraction, 0.0, 1.0, low, high);
                 let (low, high) = (at(low_fraction), at(high_fraction));
-                self.first_edge((self, low), (self, high), start, end, directions)?
-                    .map(|found| found.edge(low, high, (high - low).abs(), |event| event))
+                self.complete_edges((self, low), (self, high), start, end, directions, every)?
+                    .map(|found| {
+                        found
+                            .into_iter()
+                            .map(|found| found.edge(low, high, (high - low).abs(), |event| event))
+                            .collect()
+                    })
             }
         };
-        Ok(Transition {
+        Ok(Transitions {
             low_level: low,
             high_level: high,
-            edge,
+            edges,
         })
     }
 
@@ -613,7 +661,8 @@ impl<'a, S: Sample> Waveform<'a, S> {
         start: TimeBound<'_>,
         end: TimeBound<'_>,
         spec: &TransitionSpec,
-    ) -> Result<Transition<S>, Error> {
+        every: Option<Edge>,
+    ) -> Result<Transitions<S>, Error> {
         let (low_fraction, high_fraction) = spec.fractions;
         let ((low, high), directions, unusable): (_, &[Edge], _) = match spec.levels {
             Some((low, high)) => (
@@ -633,7 +682,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
             }
         };
         let nearest = |value: &BigRational| value.to_f64().expect("rational converts");
-        let edge = match unusable {
+        let edges = match unusable {
             Some(reason) => Err(reason),
             None => {
                 let at = |fraction| &low + rational(fraction) * (&high - &low);
@@ -646,17 +695,22 @@ impl<'a, S: Sample> Waveform<'a, S> {
                     value,
                 };
                 let (below, above) = (moved(&from_samples), moved(&to_samples));
-                self.first_edge((&below, 0.0), (&above, 0.0), start, end, directions)?
+                self.complete_edges((&below, 0.0), (&above, 0.0), start, end, directions, every)?
                     .map(|found| {
                         let height = nearest(&(&to - &from));
-                        found.edge(nearest(&from), nearest(&to), height, EventTime::detach)
+                        found
+                            .into_iter()
+                            .map(|found| {
+                                found.edge(nearest(&from), nearest(&to), height, EventTime::detach)
+                            })
+                            .collect()
                     })
             }
         };
-        Ok(Transition {
+        Ok(Transitions {
             low_level: nearest(&low),
             high_level: nearest(&high),
-            edge,
+            edges,
         })
     }
 
@@ -768,18 +822,28 @@ impl<'a, S: Sample> Waveform<'a, S> {
         })
     }
 
-    /// The edge in one of `directions` that completes first in the window.
-    /// The low and high threshold each come with the waveform to search for
-    /// it.
-    fn first_edge<T: Sample>(
+    /// The edges in `directions` that complete in the window. The low and
+    /// high threshold each come with the waveform to search for it.
+    ///
+    /// Without `every`, the one edge that completes first, or why there is
+    /// none. With it, all the edges in that direction, replacing
+    /// `directions`, in completion order, possibly none.
+    fn complete_edges<T: Sample>(
         &self,
         low: (&Waveform<'_, T>, f64),
         high: (&Waveform<'_, T>, f64),
         start: TimeBound<'_>,
         end: TimeBound<'_>,
         directions: &[Edge],
-    ) -> Result<Result<FoundEdge<T>, NoTransition>, Error> {
-        let mut best: Option<(BigRational, FoundEdge<T>)> = None;
+        every: Option<Edge>,
+    ) -> Result<Result<Vec<FoundEdge<T>>, NoTransition>, Error> {
+        let directions = match every {
+            None => directions,
+            Some(Edge::Rising) => &[Edge::Rising],
+            Some(Edge::Falling) => &[Edge::Falling],
+            Some(Edge::Either) => &[Edge::Rising, Edge::Falling],
+        };
+        let mut found: Vec<(BigRational, FoundEdge<T>)> = Vec::new();
         let (mut low_crossed, mut high_crossed) = (false, false);
         for &direction in directions {
             let falling = direction == Edge::Falling;
@@ -793,37 +857,45 @@ impl<'a, S: Sample> Waveform<'a, S> {
                 while let Some(event) = departures.next_if(|d| d.exact_time() <= arrival_time) {
                     departure = Some(event);
                 }
-                let Some(departure) = departure else {
+                // Each departure completes one edge at most.
+                let Some(departure) = departure.take() else {
                     continue;
                 };
-                if best.as_ref().is_none_or(|(time, _)| arrival_time < *time) {
-                    let transition_time = (&arrival_time - departure.exact_time())
-                        .to_f64()
-                        .expect("duration converts to floating point");
-                    let found = FoundEdge {
-                        direction,
-                        from: departure,
-                        to: arrival,
-                        transition_time,
-                    };
-                    best = Some((arrival_time, found));
+                let transition_time = (&arrival_time - departure.exact_time())
+                    .to_f64()
+                    .expect("duration converts to floating point");
+                let edge = FoundEdge {
+                    direction,
+                    from: departure,
+                    to: arrival,
+                    transition_time,
+                };
+                found.push((arrival_time, edge));
+                if every.is_none() {
+                    break;
                 }
-                break;
             }
             let departed = departure.is_some() || departures.next().is_some();
             low_crossed |= if falling { arrived } else { departed };
             high_crossed |= if falling { departed } else { arrived };
         }
-        Ok(match best {
-            Some((_, edge)) => Ok(edge),
-            None => Err(match (low_crossed, high_crossed) {
-                (false, false) => NoTransition::NeitherThresholdCrossed,
-                (false, true) => NoTransition::LowThresholdNotCrossed,
-                // A signal that crosses both thresholds travels between them,
-                // which is a complete edge, so the low one alone was crossed.
-                (true, _) => NoTransition::HighThresholdNotCrossed,
-            }),
-        })
+        // Stable: of two edges completing at one instant, the direction
+        // searched first stays first.
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        if every.is_none() {
+            found.truncate(1);
+            if found.is_empty() {
+                return Ok(Err(match (low_crossed, high_crossed) {
+                    (false, false) => NoTransition::NeitherThresholdCrossed,
+                    (false, true) => NoTransition::LowThresholdNotCrossed,
+                    // A signal that crosses both thresholds travels between
+                    // them, which is a complete edge, so the low one alone
+                    // was crossed.
+                    (true, _) => NoTransition::HighThresholdNotCrossed,
+                }));
+            }
+        }
+        Ok(Ok(found.into_iter().map(|(_, edge)| edge).collect()))
     }
 
     /// Whether the signal is within `[low, high]` at `corner`, bounds
@@ -942,7 +1014,7 @@ fn edges_in<'a, 'w: 'a, T: Sample + 'a>(
         .take_while(move |event| !event.compare_bound(end).is_gt()))
 }
 
-/// An edge as [`Waveform::first_edge`] found it, on the waveforms it searched.
+/// An edge as [`Waveform::complete_edges`] found it, on the waveforms it searched.
 struct FoundEdge<T: Sample> {
     direction: Edge,
     from: EventTime<T>,
@@ -1047,6 +1119,18 @@ pub struct Transition<S: Sample = f64> {
     pub high_level: f64,
     /// The measured edge, or why there is none.
     pub edge: Result<TransitionEdge<S>, NoTransition>,
+}
+
+/// The answer of [`Waveform::transitions_in`].
+#[derive(Clone, Debug)]
+pub struct Transitions<S: Sample = f64> {
+    /// The low level that was used.
+    pub low_level: f64,
+    /// The high level that was used.
+    pub high_level: f64,
+    /// The complete edges in completion order, or why the window ends give no
+    /// levels to measure between.
+    pub edges: Result<Vec<TransitionEdge<S>>, NoTransition>,
 }
 
 /// One complete edge, from one threshold to the other.

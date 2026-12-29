@@ -16,9 +16,13 @@ use wavequery::analog::{
     self, Combine, CrossingsIter, Edge, EventTime, NoTransition, SettlingEntry, TimeBound,
     TransitionSpec, Waveform,
 };
-use wavequery::model::{BitRange, Logic, SignalId, SkipReason, Trace, Transition, Value, VarKind};
-use wavequery::period::{self as analysis, Accumulator, Mark, Spread, Statistics};
-use wavequery::sample::{clock_edges, sample as sample_edges, Reading};
+use wavequery::model::{BitRange, SignalId, SkipReason, Trace, Transition, VarKind};
+use wavequery::period::{
+    self as analysis, crossing_marks, digital_marks, frequency_hz, Accumulator, Spread, Statistics,
+};
+use wavequery::sample::{
+    clock_edges, edge_margins, real_samples, sample as sample_edges, Reading, RealSampleError,
+};
 use wavequery::spice_raw::{Complex, Plot, Signal};
 
 pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, Diagnostic> {
@@ -1934,10 +1938,11 @@ fn period<'a>(source: &'a Source, query: &PeriodQuery<'_>) -> Result<Report<'a>,
     let frequency_hz = statistics.period.and_then(|period| {
         // A scale that is not time was refused, so a rawfile period is in
         // seconds. A VCD period is in ticks of the timescale, if it has one.
-        let hertz = match &source.data {
-            Data::Vcd(vcd) => 1e15 / (period.mean * vcd.trace.timescale?.tick_fs() as f64),
-            Data::Raw(_) => 1.0 / period.mean,
+        let tick_fs = match &source.data {
+            Data::Vcd(vcd) => Some(vcd.trace.timescale?.tick_fs() as f64),
+            Data::Raw(_) => None,
         };
+        let hertz = frequency_hz(period.mean, tick_fs);
         Some(Number(hertz))
     });
     Ok(Report::Period(Box::new(Period {
@@ -1998,48 +2003,14 @@ fn digital_period(
     let (start, end) = window(start, end)?;
 
     let mut periods = accumulator::<u64>(query.edge)?;
-    let mut unknown_intervals = 0;
-    // The final value of the last tick that wrote, and where the current
-    // unknown stretch began.
-    let mut level = None;
-    let mut unknown_since = None;
     let changes = vcd.trace.transitions(selection.signal).unwrap_or(&[]);
-    for tick in changes.chunk_by(|a, b| a.time == b.time) {
-        let last = &tick[tick.len() - 1];
-        let at = last.time;
-        let Value::Scalar(value) = last.value else {
-            return Err(Code::InvalidWaveform.with(format!(
+    let unknown_intervals =
+        digital_marks(changes, start, end, |mark| periods.push(mark)).map_err(|at| {
+            Code::InvalidWaveform.with(format!(
                 "`{}` of `{}`: the value at tick {at} is not one bit",
                 selection.name, source.file
-            )));
-        };
-        let next = match value {
-            Logic::Zero => Some(false),
-            Logic::One => Some(true),
-            Logic::X | Logic::Z => None,
-        };
-        match next {
-            None => {
-                periods.push(Mark::Break);
-                unknown_since.get_or_insert(at);
-            }
-            Some(high) => {
-                // The stretch is half-open: it ends where this value begins.
-                if let Some(since) = unknown_since.take() {
-                    unknown_intervals += u64::from(since <= end && at > start);
-                }
-                if level == Some(!high) && (start..=end).contains(&at) {
-                    periods.push(if high {
-                        Mark::Rising(at)
-                    } else {
-                        Mark::Falling(at)
-                    });
-                }
-            }
-        }
-        level = next;
-    }
-    unknown_intervals += u64::from(unknown_since.is_some_and(|since| since <= end));
+            ))
+        })?;
 
     let found = periods.finish();
     let starts = (
@@ -2123,7 +2094,7 @@ fn analog_period_on<S: analog::Sample>(
     if subject.with.is_some() {
         pair_window(source, &subject, time, (start, end), (&lower, &upper))?;
     }
-    let mut search = waveform
+    let search = waveform
         .crossings(threshold)
         .hysteresis(hysteresis)
         .iter()
@@ -2132,26 +2103,27 @@ fn analog_period_on<S: analog::Sample>(
     let vcd = matches!(source.data, Data::Vcd(_));
     let bounds = [lower.as_ref(), upper.as_ref()];
     let mut periods = accumulator::<EventTime<S>>(query.edge)?;
-    while let Some((direction, event)) = search.next_edge() {
+    let place = |event| {
         if upper
             .as_ref()
             .is_some_and(|b| b.compare_event(event).is_gt())
         {
-            break;
-        }
-        if lower
+            Ordering::Greater
+        } else if lower
             .as_ref()
             .is_some_and(|b| b.compare_event(event).is_lt())
         {
-            continue;
+            Ordering::Less
+        } else {
+            Ordering::Equal
         }
+    };
+    crossing_marks(search, place, |event, mark| {
         // Refuses a time that a VCD tick count cannot hold exactly.
         event_coordinate(vcd, event, "crossing", bounds)?;
-        periods.push(match direction {
-            Edge::Falling => Mark::Falling(event),
-            _ => Mark::Rising(event),
-        });
-    }
+        periods.push(mark);
+        Ok::<(), Diagnostic>(())
+    })?;
     let found = periods.finish();
     // A period start is written as `crossings` writes that crossing.
     let coordinate = |event: Option<EventTime<S>>| {
@@ -2833,17 +2805,6 @@ fn trigger_moments<S: analog::Sample>(
     ))
 }
 
-/// Whether a logic value has no `x` or `z` bit.
-fn known(value: &Value) -> bool {
-    match value {
-        Value::Scalar(logic) => matches!(logic, Logic::Zero | Logic::One),
-        Value::Vector(bits) => {
-            (0..bits.width()).all(|index| matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
-        }
-        Value::Real(_) => false,
-    }
-}
-
 fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnostic> {
     let vcd = source.vcd("margin")?;
     let clock = vcd.select_readable(&source.file, &query.clock)?;
@@ -2877,44 +2838,21 @@ fn margin<'a>(source: &'a Source, query: &Margin) -> Result<Report<'a>, Diagnost
         query.start.unwrap_or(0),
         query.end.unwrap_or(vcd.trace.end_time),
     )?;
-    // The ticks at which the data took the value it holds until its next
-    // one: its first write, then every change of its final value.
-    let mut held = None;
-    let mut changes = vcd
-        .trace
-        .transitions(data.signal)
-        .unwrap_or(&[])
-        .chunk_by(|a, b| a.time == b.time)
-        .filter_map(|writes| writes.last())
-        .filter_map(move |change| {
-            let changed = held.is_none_or(|value| value != &change.value);
-            held = Some(&change.value);
-            changed.then_some((change.time, &change.value))
-        });
     let mut setup = Tally::new();
     let mut hold = Tally::new();
     let mut rows = Vec::new();
     let mut edges = 0;
     let mut truncated = false;
-    // The change whose value the data holds at the edge, and the first one after it.
-    let mut last = None;
-    let mut next = changes.next();
-    for edge in
-        clock_edges(&vcd.trace, clock.signal, query.edge, start, end).filter(|edge| edge.clean)
-    {
-        while next.is_some_and(|(tick, _)| tick <= edge.time) {
-            last = next;
-            next = changes.next();
-        }
+    for edge in edge_margins(
+        &vcd.trace,
+        clock.signal,
+        data.signal,
+        query.edge,
+        start,
+        end,
+    ) {
         edges += 1;
-        let value = last.filter(|(_, value)| known(value));
-        let setup_time = value.map(|(tick, _)| edge.time - tick);
-        let hold_time = match value {
-            // A change at the tick of the edge is also the next change.
-            Some((tick, _)) if tick == edge.time => Some(0),
-            Some(_) => next.map(|(tick, _)| tick - edge.time),
-            None => None,
-        };
+        let (setup_time, hold_time) = (edge.setup(), edge.hold());
         let at = Coordinate::Tick(edge.time);
         if let Some(setup_time) = setup_time {
             setup.push(setup_time, at);
@@ -3253,35 +3191,19 @@ fn waveform<'a>(
                     selection.kind.name()
                 )));
             }
-            let mut time = Vec::new();
-            let mut value = Vec::new();
-            for (index, change) in vcd
-                .trace
-                .transitions(selection.signal)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                match change.value {
-                    Value::Real(real) => {
-                        let tick = change.time as f64;
-                        if tick as u128 != u128::from(change.time) {
-                            return Err(Code::CoordinatePrecision.with(format!(
-                                "`{}` of `{}`: sample {index} at tick {} cannot be represented exactly for `{verb}`",
-                                selection.name, source.file, change.time
-                            )));
-                        }
-                        time.push(tick);
-                        value.push(real);
-                    }
-                    _ => {
-                        return Err(Code::InvalidWaveform.with(format!(
-                            "`{}` of `{}`: sample {index} is not a real number",
-                            selection.name, source.file
-                        )));
-                    }
+            let changes = vcd.trace.transitions(selection.signal).unwrap_or(&[]);
+            let (time, value) = real_samples(changes).map_err(|error| match error {
+                RealSampleError::Precision { index, tick } => {
+                    Code::CoordinatePrecision.with(format!(
+                        "`{}` of `{}`: sample {index} at tick {tick} cannot be represented exactly for `{verb}`",
+                        selection.name, source.file
+                    ))
                 }
-            }
+                RealSampleError::NotReal { index } => Code::InvalidWaveform.with(format!(
+                    "`{}` of `{}`: sample {index} is not a real number",
+                    selection.name, source.file
+                )),
+            })?;
             Ok((selection.name, Wave::Owned(time, value)))
         }
         Data::Raw(raw) => {

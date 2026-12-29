@@ -30,6 +30,9 @@
 //!     { "id": "clk_to_ack", "kind": "delay", "from": "v(in)", "from_threshold": 0.5, "to": "v(out)", "to_threshold": 0.5, "max": 1e-6 },
 //!     { "id": "quiet", "kind": "rms", "signal": "v(out)", "max": 0.6 },
 //!     { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 },
+//!     { "id": "clock", "kind": "period", "signal": "top.clk", "min_freq_hz": 9e7, "max_cycle_to_cycle_jitter": 1 },
+//!     { "id": "edges", "kind": "slew", "signal": "v(out)", "low": 0.0, "high": 1.0, "max": 2e-9 },
+//!     { "id": "captured", "kind": "margin", "signal": "top.d", "clock": "top.clk", "min_setup": 2, "min_hold": 1 },
 //!     { "id": "golden", "kind": "diff", "reference": "golden/tran.raw", "signals": ["v(out)"], "abs_tol": 1e-3 }
 //!   ]
 //! }
@@ -63,6 +66,36 @@
 //!   repeats `with` and `combine`, and its samples list both variables. A
 //!   `delay` record with a pair on either side also names the response in
 //!   `to_signal`, `to_with` and `to_combine`.
+//! - **Timing checks** (`period`, `slew`, `margin`) share their measurement
+//!   with the `wq` verbs of the same name, so a check decides on the numbers
+//!   the verb prints. `period` and `slew` read real rawfile plots and real
+//!   VCD or FST variables, with `with` and `combine` pairs; `period` also
+//!   reads one-bit signals, and needs a time scale on a rawfile. `margin`
+//!   reads VCD and FST traces only. None passes vacuously: no period (or
+//!   fewer than `min_periods`), no complete transition (or fewer than
+//!   `min_count`) and no clean clock edge are failures or errors, and so is a
+//!   bound on a quantity the trace does not define.
+//! - `period` bounds `min_period` and `max_period` hold every period, in
+//!   scale units (ticks of a VCD trace). `min_freq_hz`/`max_freq_hz` hold
+//!   1 / the mean period, `min_duty_cycle`/`max_duty_cycle` the high time
+//!   over all paired periods, `max_jitter_stddev` the population standard
+//!   deviation and `max_cycle_to_cycle_jitter` the change between each two
+//!   adjacent periods. A period never spans an `x` or `z` stretch.
+//! - `slew` checks every complete transition as
+//!   [`Waveform::transitions_in`](crate::analog::Waveform::transitions_in)
+//!   enumerates them: a high-threshold crossing paired with the latest
+//!   low-threshold crossing since the previous one (mirrored when falling).
+//!   The first is the one `wq slew` prints. Without `low` and `high` the
+//!   levels are the window ends, so a periodic signal that ends where it
+//!   began needs both levels; otherwise it is `unavailable`.
+//! - `margin` checks each clean edge of `clock` (a change from `x` or `z` is
+//!   not one). Data that is `x`, `z` or not yet written at the edge fails
+//!   (`unknown_at_edge`), whichever bound is named. Setup is the time since
+//!   the last data change and hold the time to the next, zero for both when
+//!   the data changes on the edge's tick; a change to `x` or `z` is a change,
+//!   so one inside a required interval fails. With no later change, hold
+//!   holds when the trace extends at least `min_hold` past the edge and is
+//!   `hold_unobserved` otherwise.
 //! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`) need
 //!   a rawfile plot with a frequency scale, an AC sweep, and measure the
 //!   signal divided by `reference` with [`crate::ac`]: `gain` is in dB at `at`
@@ -139,6 +172,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+mod timing;
 
 /// The default [`Manifest::max_events`].
 pub const DEFAULT_MAX_EVENTS: usize = 16;
@@ -227,8 +262,9 @@ pub enum PlotSelector {
     Name(String),
 }
 
-/// What one assertion checks. Digital checks need a VCD trace, analog checks
-/// a real rawfile plot, and `diff` reads both.
+/// What one assertion checks. Digital checks and `margin` need a VCD or FST
+/// trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
+/// read both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Check {
@@ -542,6 +578,133 @@ pub enum Check {
         #[serde(default)]
         end: Option<f64>,
     },
+    /// The periods of a one-bit or real signal of a VCD or an FST trace, or
+    /// of a real variable of a transient plot, measured as `wq period`
+    /// measures them. At least one bound, or `min_periods`, is named.
+    Period {
+        /// The signal or variable.
+        signal: String,
+        /// The second real signal of a pair; see `combine`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
+        /// The level whose crossings are the edges of a real signal. Not for
+        /// a one-bit signal.
+        #[serde(default)]
+        threshold: Option<f64>,
+        /// The deadband around `threshold`. Not for a one-bit signal.
+        #[serde(default)]
+        hysteresis: Option<f64>,
+        /// The edge that delimits periods, `rising` (the default) or
+        /// `falling`.
+        #[serde(default)]
+        edge: Option<Edge>,
+        /// The first coordinate of the window: a whole tick for a one-bit
+        /// signal. The first sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+        /// The least allowed length of every period.
+        #[serde(default)]
+        min_period: Option<f64>,
+        /// The greatest allowed length of every period.
+        #[serde(default)]
+        max_period: Option<f64>,
+        /// The least allowed frequency in Hz, of the mean period.
+        #[serde(default)]
+        min_freq_hz: Option<f64>,
+        /// The greatest allowed frequency in Hz, of the mean period.
+        #[serde(default)]
+        max_freq_hz: Option<f64>,
+        /// The least allowed duty cycle, high time over all paired periods.
+        #[serde(default)]
+        min_duty_cycle: Option<f64>,
+        /// The greatest allowed duty cycle.
+        #[serde(default)]
+        max_duty_cycle: Option<f64>,
+        /// The greatest allowed population standard deviation of the period.
+        #[serde(default)]
+        max_jitter_stddev: Option<f64>,
+        /// The greatest allowed change between two adjacent periods.
+        #[serde(default)]
+        max_cycle_to_cycle_jitter: Option<f64>,
+        /// The least allowed number of periods; one when absent.
+        #[serde(default)]
+        min_periods: Option<u64>,
+    },
+    /// Every complete transition of a real signal inside the window takes a
+    /// time between `min` and `max`. At least one of `min`, `max` and
+    /// `min_count` is named.
+    Slew {
+        /// The signal or variable.
+        signal: String,
+        /// The second real signal of a pair; see `combine`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        /// How `with` is combined with `signal`: `difference` (the default)
+        /// or `mean`. Needs `with`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
+        /// The transitions to check; `either` when absent.
+        #[serde(default)]
+        edge: Option<Edge>,
+        /// The low level, with `high`; the window ends when both are absent.
+        #[serde(default)]
+        low: Option<f64>,
+        /// The high level, with `low`.
+        #[serde(default)]
+        high: Option<f64>,
+        /// Where the low threshold lies between the levels; 0.1 when absent.
+        #[serde(default)]
+        low_fraction: Option<f64>,
+        /// Where the high threshold lies between the levels; 0.9 when absent.
+        #[serde(default)]
+        high_fraction: Option<f64>,
+        /// The first coordinate of the window. The first sample when absent.
+        #[serde(default)]
+        start: Option<f64>,
+        /// The last coordinate of the window. The last sample when absent.
+        #[serde(default)]
+        end: Option<f64>,
+        /// The least allowed transition time.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed transition time.
+        #[serde(default)]
+        max: Option<f64>,
+        /// The least allowed number of transitions; one when absent.
+        #[serde(default)]
+        min_count: Option<usize>,
+    },
+    /// The data of a VCD or an FST trace keeps its setup and hold time at
+    /// every clean clock edge, measured as `wq margin` measures them. At
+    /// least one of `min_setup` and `min_hold` is named.
+    Margin {
+        /// The data signal.
+        signal: String,
+        /// The one-bit clock.
+        clock: String,
+        /// The clock edges to check; `rising` when absent.
+        #[serde(default)]
+        edge: Option<Edge>,
+        /// The first tick of the window. Zero when absent.
+        #[serde(default)]
+        start: Option<u64>,
+        /// The last tick of the window. The last timestamp when absent.
+        #[serde(default)]
+        end: Option<u64>,
+        /// The least allowed setup time in ticks.
+        #[serde(default)]
+        min_setup: Option<u64>,
+        /// The least allowed hold time in ticks.
+        #[serde(default)]
+        min_hold: Option<u64>,
+    },
     /// A trace agrees with a reference file within the tolerances.
     Diff {
         /// The reference trace. A relative path resolves as a [`Target::Files`]
@@ -581,6 +744,9 @@ impl Check {
             Self::Bandwidth { .. } => "bandwidth",
             Self::PhaseMargin { .. } => "phase_margin",
             Self::Diff { .. } => "diff",
+            Self::Period { .. } => "period",
+            Self::Slew { .. } => "slew",
+            Self::Margin { .. } => "margin",
         }
     }
 
@@ -656,6 +822,9 @@ impl Check {
             | Self::Gain { .. }
             | Self::Bandwidth { .. }
             | Self::PhaseMargin { .. }
+            | Self::Period { .. }
+            | Self::Slew { .. }
+            | Self::Margin { .. }
             | Self::Diff { .. } => return None,
         };
         Some((subject, *start, *end))
@@ -688,7 +857,10 @@ impl Check {
             | Self::Rms { signal, .. }
             | Self::Gain { signal, .. }
             | Self::Bandwidth { signal, .. }
-            | Self::PhaseMargin { signal, .. } => Some(signal),
+            | Self::PhaseMargin { signal, .. }
+            | Self::Period { signal, .. }
+            | Self::Slew { signal, .. }
+            | Self::Margin { signal, .. } => Some(signal),
             Self::Delay { from, .. } => Some(from),
             Self::Diff { .. } => None,
         }
@@ -999,6 +1171,9 @@ impl Manifest {
             Check::Bandwidth { min, max, .. } | Check::PhaseMargin { min, max, .. } => {
                 value_bounds(id, *min, *max)
             }
+            Check::Period { .. } | Check::Slew { .. } | Check::Margin { .. } => {
+                timing::validate(id, check)
+            }
             Check::Diff {
                 signals,
                 abs_tol,
@@ -1025,7 +1200,9 @@ impl Manifest {
             | Check::Settling { with, combine, .. }
             | Check::Crossings { with, combine, .. }
             | Check::Mean { with, combine, .. }
-            | Check::Rms { with, combine, .. } => [("with", with, combine), ("", &None, &None)],
+            | Check::Rms { with, combine, .. }
+            | Check::Period { with, combine, .. }
+            | Check::Slew { with, combine, .. } => [("with", with, combine), ("", &None, &None)],
             Check::Delay {
                 from_with,
                 from_combine,
@@ -1237,6 +1414,35 @@ pub enum Violation {
     NoResponse,
     /// A trace departs from its reference.
     ReferenceMismatch,
+    /// Fewer periods than required.
+    TooFewPeriods,
+    /// A period is shorter than allowed.
+    PeriodTooShort,
+    /// A period is longer than allowed.
+    PeriodTooLong,
+    /// The frequency is below its least allowed value.
+    FrequencyTooLow,
+    /// The frequency is above its greatest allowed value.
+    FrequencyTooHigh,
+    /// The duty cycle is below its least allowed value.
+    DutyCycleTooLow,
+    /// The duty cycle is above its greatest allowed value.
+    DutyCycleTooHigh,
+    /// The standard deviation of the period is above its bound.
+    JitterTooHigh,
+    /// Two adjacent periods differ by more than allowed.
+    CycleToCycleJitterTooHigh,
+    /// Fewer complete transitions than required.
+    TooFewTransitions,
+    /// The data is not known at a clock edge.
+    UnknownAtEdge,
+    /// The data changed too close before a clock edge.
+    SetupViolation,
+    /// The data changed too close after a clock edge.
+    HoldViolation,
+    /// The trace ends before the required hold time of a clock edge is over,
+    /// with no data change seen.
+    HoldUnobserved,
 }
 
 /// What went wrong.
@@ -1984,6 +2190,9 @@ fn evaluate(
             match check {
                 Check::Diff { .. } => reference_diff(&frame, check, unit, references),
                 Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
+                Check::Period { .. } => timing::period(&frame, timing::Input::Vcd(trace), check),
+                Check::Slew { .. } => timing::slew(&frame, timing::Input::Vcd(trace), check),
+                Check::Margin { .. } => timing::margin(&frame, trace, check),
                 _ if check.is_frequency() => Outcome::Errored(frame.fault(
                     check.signal(),
                     Problem::Unsupported,
@@ -2007,6 +2216,16 @@ fn evaluate(
         Unit::Raw { plot, .. } => match check {
             Check::Diff { .. } => reference_diff(&frame, check, unit, references),
             _ if check.is_frequency() => frequency(&frame, plot, check),
+            Check::Period { .. } => timing::period(&frame, timing::Input::Raw(plot), check),
+            Check::Slew { .. } => timing::slew(&frame, timing::Input::Raw(plot), check),
+            Check::Margin { .. } => Outcome::Errored(frame.fault(
+                check.signal(),
+                Problem::Unsupported,
+                format!(
+                    "`margin` needs a VCD or an FST trace; {} is a rawfile plot",
+                    frame.place()
+                ),
+            )),
             _ if four_state => Outcome::Errored(frame.fault(
                 check.signal(),
                 Problem::Unsupported,
