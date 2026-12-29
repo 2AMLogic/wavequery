@@ -1888,6 +1888,33 @@ mod tests {
         }
     }
 
+    /// The README's figures for how low a tone between bins can read.
+    #[test]
+    fn a_fractional_tone_of_few_cycles_reads_as_low_as_documented() {
+        let worst = |cycles: f64, taper| {
+            (0..64)
+                .map(|p| {
+                    let phase = TAU * f64::from(p) / 64.0;
+                    let signal = |n: f64| (TAU * cycles * n / 128.0 + phase).cos();
+                    let spec = spec(taper, Some(cycles / 128.0));
+                    let found = window_of(129, signal, 0.0, 128.0, &spec).unwrap();
+                    20.0 * found.harmonics[0].amplitude.log10()
+                })
+                .fold(0.0_f64, f64::min)
+        };
+        for (cycles, expected) in [
+            (1.4999, -5.85),
+            (1.5, -5.26),
+            (2.5, -4.75),
+            (8.5, -4.18),
+            (16.5, -4.07),
+            (32.5, -3.92),
+        ] {
+            assert_close(worst(cycles, Taper::Rectangular), expected, 0.005, "loss");
+        }
+        assert_close(worst(62.49, Taper::Hann), -0.164, 0.001, "hann loss");
+    }
+
     /// The spectrum of `points` samples of a unit tone of `cycles` plus
     /// `rest` of its angle, the fundamental supplied.
     fn periodic(

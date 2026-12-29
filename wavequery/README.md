@@ -738,9 +738,16 @@ is 0 and `snr_db` is `"Infinity"`.
   given or estimated, and `cycles` is that frequency times the window
   duration. For a supplied frequency or a resolved fit, `warning` is
   `fractional_cycles` when that is not within 10⁻⁶ of a whole number: the
-  tones then do not lie on bins, each spreads into its neighbours, and the
-  amplitudes fall by up to 4 dB. Widen the window or choose the fundamental
-  so that the period is whole. A fundamental at or above `nyquist_hz`, given
+  tones then do not lie on bins and each spreads into its neighbours. Widen
+  the window or choose the fundamental so that the period is whole. Under
+  `hann` a lone tone's amplitude then reads up to 0.17 dB low. Under
+  `rectangular`, half a bin of scalloping reads it up to 3.92 dB low, and a
+  tone of few cycles reads lower still, depending on phase, because its
+  negative-frequency image across DC is not removed. Over 64 phases of a unit
+  tone in 128 samples, the worst reading is −5.85 dB at 1.4999 cycles,
+  −5.26 dB at 1.5, −4.75 dB at 2.5, −4.18 dB at 8.5 and −4.07 dB at 16.5
+  (`cargo test -p wavequery --lib a_fractional_tone_of_few_cycles`).
+  A fundamental at or above `nyquist_hz`, given
   or detected at that bin, is refused, as is one below 1 cycle of the record
   (3 under `hann`). On an even-length rectangular record a fundamental
   that rounds to the Nyquist bin is also refused. Its positive and negative
