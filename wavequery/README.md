@@ -763,9 +763,11 @@ is 0 and `snr_db` is `"Infinity"`.
   at the strongest nonzero-frequency bin, taking the lowest bin in a tie,
   and `fundamental_source` says `detected`. A sinusoid fitted to that bin and
   its neighbours estimates the offset within half a bin, rounded to zero
-  within 0.01 bin; an estimate at the half-bin edge is compared with the fit
-  at the next bin, and the better one stands. If the fit leaves more than 10⁻⁴ of their power unexplained,
-  as with a neighbouring tone, detection uses the peak bin and sets
+  within 0.01 bin only if rounding preserves the bin of every harmonic,
+  including those beyond `--limit`. An estimate at the half-bin edge is
+  compared with the fit at the next bin, and the better one stands. If the fit
+  leaves more than 10⁻⁴ of their power unexplained, as with a neighbouring
+  tone, detection uses the peak bin and sets
   `warning` to `unresolved_fundamental`. `fundamental_hz` is the frequency
   given or estimated, and `cycles` is that frequency times the window
   duration. For a supplied frequency or a resolved fit, `warning` is
@@ -830,7 +832,9 @@ is 0 and `snr_db` is `"Infinity"`.
   overlap with their negative-frequency image. On an odd-length record a
   tone in the final bin can tie its neighbour. A fit that explains the bins
   can identify the tone even in this case. The fitted power determines the
-  spur's rank, amplitude and SFDR.
+  spur's rank, amplitude and SFDR. Where the images overlap, `noise_power`
+  counts the fitted tone once plus the residual power in its bins. This
+  keeps the SNR and SINAD of an isolated on-bin spur independent of phase.
 
 | Field | Definition |
 | ----- | ---------- |
