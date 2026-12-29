@@ -33,6 +33,7 @@
 //!     { "id": "clock", "kind": "period", "signal": "top.clk", "min_freq_hz": 9e7, "max_cycle_to_cycle_jitter": 1 },
 //!     { "id": "edges", "kind": "slew", "signal": "v(out)", "low": 0.0, "high": 1.0, "max": 2e-9 },
 //!     { "id": "captured", "kind": "margin", "signal": "top.d", "clock": "top.clk", "min_setup": 2, "min_hold": 1 },
+//!     { "id": "gated", "kind": "activity", "signal": "top.gated_clk", "max_changes": 0, "max_x_dwell": 0 },
 //!     { "id": "golden", "kind": "diff", "reference": "golden/tran.raw", "signals": ["v(out)"], "abs_tol": 1e-3 }
 //!   ]
 //! }
@@ -45,7 +46,8 @@
 //!   plot. A relative target path, like a relative `diff` `reference`, is
 //!   taken from the working directory, or from the directory
 //!   [`Manifest::run_in`] names.
-//! - **Digital checks** (`equals`, `no_x_z`) need a VCD or an FST trace. A
+//! - **Digital checks** (`equals`, `no_x_z`, `activity`) need a VCD or an FST
+//!   trace. A
 //!   signal of either is
 //!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
 //!   a four-state literal; a short literal is extended on the left as in VCD.
@@ -105,6 +107,16 @@
 //!   `loop_gain` convention. A measurement the sweep does not hold is an
 //!   error, `unavailable`: a frequency outside the sweep, an edge outside it,
 //!   or no crossing.
+//! - `activity` bounds the switching activity of a logic signal as
+//!   [`crate::activity::summarize`] measures it, over `[start, end]` ticks:
+//!   see [`Check::Activity`] for the bounds and the failure reasons. A
+//!   failure carries the count or ticks as `actual`, the `bit` of a per-bit
+//!   bound, and writes of the signal, those replaced at their own tick
+//!   included: for a maximum on changes or toggles from the first change to
+//!   the last, for `max_zero_width` at the first zero-width change, for a
+//!   dwell bound over the bit's first stretch in that state, and for a
+//!   minimum over the whole window. A window without duration has no dwell.
+//!   An `event`, a `real` or a skipped variable is an error.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -173,6 +185,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+mod activity;
 mod timing;
 
 /// The default [`Manifest::max_events`].
@@ -262,8 +275,8 @@ pub enum PlotSelector {
     Name(String),
 }
 
-/// What one assertion checks. Digital checks and `margin` need a VCD or FST
-/// trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
+/// What one assertion checks. Digital checks, `margin` and `activity` need a
+/// VCD or FST trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
 /// read both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -705,6 +718,63 @@ pub enum Check {
         #[serde(default)]
         min_hold: Option<u64>,
     },
+    /// The switching activity of a logic signal of a VCD or an FST trace,
+    /// scalar or vector, over the closed window `[start, end]`, as
+    /// [`crate::activity::summarize`] and `wq activity` measure it. At least
+    /// one bound is named, and a value equal to its bound holds. A `real`
+    /// variable, an `event` and a variable whose values the reader skipped
+    /// cannot be checked. A window that is reversed or ends past the last
+    /// timestamp is an error of the check, not of the manifest.
+    ///
+    /// Bounds of the signal are reported first, in the order below, then
+    /// those of each bit from the least significant, as `bit` numbers it.
+    /// The reasons are `too_few_changes`, `too_many_changes`,
+    /// `too_many_zero_width`, `too_few_toggles`, `too_many_toggles`,
+    /// `too_few_distinct_values`, `too_few_bit_rises`, `too_few_bit_falls`,
+    /// `x_dwell_too_long` and `z_dwell_too_long`.
+    Activity {
+        /// The signal, by its VCD path.
+        signal: String,
+        /// The first tick of the window. Zero when absent.
+        #[serde(default)]
+        start: Option<u64>,
+        /// The last tick of the window. The last timestamp when absent.
+        #[serde(default)]
+        end: Option<u64>,
+        /// The least allowed number of value changes.
+        #[serde(default)]
+        min_changes: Option<u64>,
+        /// The greatest allowed number of value changes.
+        #[serde(default)]
+        max_changes: Option<u64>,
+        /// The greatest allowed number of zero-width changes: values another
+        /// change at the same tick replaced. A pulse one tick or more wide
+        /// is not one.
+        #[serde(default)]
+        max_zero_width: Option<u64>,
+        /// The least allowed rising plus falling edges over every bit.
+        #[serde(default)]
+        min_known_toggles: Option<u64>,
+        /// The greatest allowed rising plus falling edges over every bit.
+        #[serde(default)]
+        max_known_toggles: Option<u64>,
+        /// The least allowed number of distinct values observed.
+        #[serde(default)]
+        min_distinct_values: Option<u64>,
+        /// The least allowed changes from `0` to `1` of every bit.
+        #[serde(default)]
+        min_bit_rising: Option<u64>,
+        /// The least allowed changes from `1` to `0` of every bit.
+        #[serde(default)]
+        min_bit_falling: Option<u64>,
+        /// The most ticks any bit may spend at `x`, the time before its
+        /// first value included.
+        #[serde(default)]
+        max_x_dwell: Option<u64>,
+        /// The most ticks any bit may spend at `z`.
+        #[serde(default)]
+        max_z_dwell: Option<u64>,
+    },
     /// A trace agrees with a reference file within the tolerances.
     Diff {
         /// The reference trace. A relative path resolves as a [`Target::Files`]
@@ -747,6 +817,7 @@ impl Check {
             Self::Period { .. } => "period",
             Self::Slew { .. } => "slew",
             Self::Margin { .. } => "margin",
+            Self::Activity { .. } => "activity",
         }
     }
 
@@ -825,6 +896,7 @@ impl Check {
             | Self::Period { .. }
             | Self::Slew { .. }
             | Self::Margin { .. }
+            | Self::Activity { .. }
             | Self::Diff { .. } => return None,
         };
         Some((subject, *start, *end))
@@ -860,7 +932,8 @@ impl Check {
             | Self::PhaseMargin { signal, .. }
             | Self::Period { signal, .. }
             | Self::Slew { signal, .. }
-            | Self::Margin { signal, .. } => Some(signal),
+            | Self::Margin { signal, .. }
+            | Self::Activity { signal, .. } => Some(signal),
             Self::Delay { from, .. } => Some(from),
             Self::Diff { .. } => None,
         }
@@ -1174,6 +1247,7 @@ impl Manifest {
             Check::Period { .. } | Check::Slew { .. } | Check::Margin { .. } => {
                 timing::validate(id, check)
             }
+            Check::Activity { .. } => activity::validate(id, check),
             Check::Diff {
                 signals,
                 abs_tol,
@@ -1340,6 +1414,10 @@ pub struct Failure {
     pub assertion: String,
     /// The signal that did not hold.
     pub signal: Option<String>,
+    /// The bit whose bound an `activity` check missed, the least significant
+    /// being 0; absent for every other failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit: Option<usize>,
     /// The second signal of the pair `signal` was combined with; absent
     /// for one signal.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1443,6 +1521,26 @@ pub enum Violation {
     /// The trace ends before the required hold time of a clock edge is over,
     /// with no data change seen.
     HoldUnobserved,
+    /// Fewer value changes than required.
+    TooFewChanges,
+    /// More value changes than allowed.
+    TooManyChanges,
+    /// More zero-width changes than allowed.
+    TooManyZeroWidth,
+    /// Fewer rising and falling edges than required.
+    TooFewToggles,
+    /// More rising and falling edges than allowed.
+    TooManyToggles,
+    /// Fewer distinct values than required.
+    TooFewDistinctValues,
+    /// A bit rose fewer times than required.
+    TooFewBitRises,
+    /// A bit fell fewer times than required.
+    TooFewBitFalls,
+    /// A bit was `x` for longer than allowed.
+    XDwellTooLong,
+    /// A bit was `z` for longer than allowed.
+    ZDwellTooLong,
 }
 
 /// What went wrong.
@@ -2096,6 +2194,7 @@ impl Frame<'_> {
             plot_index: self.plot,
             assertion: self.assertion.to_owned(),
             signal: Some(signal.to_owned()),
+            bit: None,
             with: None,
             combine: None,
             response: None,
@@ -2193,6 +2292,7 @@ fn evaluate(
                 Check::Period { .. } => timing::period(&frame, timing::Input::Vcd(trace), check),
                 Check::Slew { .. } => timing::slew(&frame, timing::Input::Vcd(trace), check),
                 Check::Margin { .. } => timing::margin(&frame, trace, check),
+                Check::Activity { .. } => activity::activity(&frame, trace, check),
                 _ if check.is_frequency() => Outcome::Errored(frame.fault(
                     check.signal(),
                     Problem::Unsupported,
@@ -2223,6 +2323,14 @@ fn evaluate(
                 Problem::Unsupported,
                 format!(
                     "`margin` needs a VCD or an FST trace; {} is a rawfile plot",
+                    frame.place()
+                ),
+            )),
+            Check::Activity { .. } => Outcome::Errored(frame.fault(
+                check.signal(),
+                Problem::Unsupported,
+                format!(
+                    "`activity` needs a VCD or an FST trace; {} is a rawfile plot",
                     frame.place()
                 ),
             )),

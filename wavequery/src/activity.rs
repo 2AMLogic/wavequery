@@ -61,6 +61,8 @@ pub struct Summary {
     pub changes: u64,
     /// The changes whose value another change at the same tick replaced.
     pub zero_width: u64,
+    /// The tick of the first zero-width change; `None` without any.
+    pub first_zero_width: Option<u64>,
     /// The ticks of the first and the last change; `None` without any.
     pub first_change: Option<u64>,
     pub last_change: Option<u64>,
@@ -114,6 +116,7 @@ pub fn summarize(
         exceeded: false,
     };
     let (mut count, mut zero_width) = (0, 0);
+    let mut first_zero_width = None;
     let (mut first_change, mut last_change) = (None, None);
     // The value in force and the tick it has held from, which the start of
     // the window clamps. A change put it there, rather than the window or
@@ -141,7 +144,10 @@ pub fn summarize(
         // later one is a change, and every value written inside is observed.
         if let Some(value) = current {
             count += 1;
-            zero_width += u64::from(by_change && since == at);
+            if by_change && since == at {
+                zero_width += 1;
+                first_zero_width.get_or_insert(at);
+            }
             first_change.get_or_insert(at);
             last_change = Some(at);
             edges(&mut bits, value, &change.value);
@@ -156,6 +162,7 @@ pub fn summarize(
     Ok(Summary {
         changes: count,
         zero_width,
+        first_zero_width,
         first_change,
         last_change,
         known_toggles: bits.iter().map(|bit| bit.rising + bit.falling).sum(),
@@ -350,6 +357,7 @@ mod tests {
             (5, 2, Some(5), Some(10))
         );
         assert_eq!((summary.known_toggles, summary.distinct_values), (3, 5));
+        assert_eq!(summary.first_zero_width, Some(5));
         assert!(!summary.distinct_values_lower_bound);
         let [low, high] = [&summary.bits[0], &summary.bits[1]];
         assert_eq!(

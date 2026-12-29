@@ -1392,3 +1392,44 @@ fn timing_checks_on_a_pair_match_the_verbs_and_report_a_missing_edge() {
     assert_eq!(report["records"][0]["reason"], "too_few_periods");
     assert_eq!(report["records"][0]["with"], "v(n)");
 }
+
+#[test]
+fn an_activity_check_decides_on_the_numbers_wq_activity_prints() {
+    let dir = Dir::new();
+    dir.write("t.vcd", TIMING);
+    let fst = format!(
+        "{}/tests/fixtures/fst/counter.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    for (trace, signal) in [("t.vcd", "top.clk"), (fst.as_str(), "top.count[7:0]")] {
+        let path = if trace == fst {
+            trace.to_owned()
+        } else {
+            dir.path(trace)
+        };
+        let printed = measured(&["activity", &path, "--signals", signal]);
+        let changes = printed["signals"][0]["changes"].as_u64().unwrap();
+        assert!(changes > 0, "{signal}");
+        let check = |bound: u64| {
+            json!({ "id": "a", "kind": "activity", "signal": signal,
+                    "min_changes": bound, "max_changes": bound })
+        };
+        checked(&dir, trace, check(changes), PASSED);
+        let report = checked(&dir, trace, check(changes - 1), FAILED);
+        assert_eq!(report["records"][0]["reason"], "too_many_changes");
+        assert_eq!(report["records"][0]["actual"], changes);
+        assert_eq!(
+            report["records"][0]["at"],
+            printed["signals"][0]["first_change"]
+        );
+        // A window the trace does not hold, and a reversed one, are errors
+        // of the check rather than of the manifest.
+        for (start, end) in [(2, 1), (0, u64::from(u32::MAX))] {
+            let mut windowed = check(changes);
+            windowed["start"] = json!(start);
+            windowed["end"] = json!(end);
+            let report = checked(&dir, trace, windowed, UNCHECKED);
+            assert_eq!(report["records"][0]["reason"], "invalid_window");
+        }
+    }
+}
