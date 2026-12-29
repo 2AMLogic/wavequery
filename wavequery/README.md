@@ -944,7 +944,8 @@ manifest, the checks and the report are those of the library's
   or `to_combine`; a `combine` without its `with` is invalid. A failure
   record repeats `with` and `combine`, and its samples list both variables.
   **Frequency-response checks** (`gain`, `bandwidth`,
-  `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
+  `phase_margin`, `gain_margin`, `unity_frequency`) measure an AC plot with
+  `wq ac`'s arithmetic, below.
   **Timing checks** (`period`, `slew`, `margin`) and the **`activity`** check
   are described below.
   **`diff`** compares with a reference file, whose `reference` path
@@ -999,16 +1000,26 @@ taken at and the complex samples either side of it:
   0 dB, under `loop_gain`: `inverted` (the default) for a response
   measured around a loop break, `direct` for one with the inversion
   removed, as [`wq ac` names them](#gain-bandwidth-and-stability-margins).
+- `gain_margin` is the gain margin in dB at the first phase crossover,
+  where the phase reaches the critical axis, under `loop_gain` as
+  `phase_margin` takes it: `gain_margin.db` as `wq ac` reports it.
+- `unity_frequency` is the frequency in Hz of the first crossing of 0 dB,
+  `phase_margin.unity_hz` as `wq ac` reports it. It takes `loop_gain` for
+  parity with `phase_margin`; the crossing does not depend on it.
 
 A measurement the sweep does not hold is an **error** with reason
-`unavailable` and exit status 1: a `gain` frequency outside the sweep, a
-`bandwidth` without both edges, or a `phase_margin` without a unity-gain
-crossing. A plot whose scale is not a frequency makes them `unsupported`,
-and a zero reference sample or a non-positive frequency `invalid_waveform`.
+`unavailable` and exit status 1, never a pass: a `gain` frequency outside
+the sweep, a `bandwidth` without both edges, a `phase_margin` or a
+`unity_frequency` without a unity-gain crossing, or a `gain_margin` without
+a phase crossover. A plot whose scale is not a frequency makes them
+`unsupported`, and a zero reference sample or a non-positive frequency
+`invalid_waveform`.
 
     { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 }
     { "id": "band", "kind": "bandwidth", "signal": "v(out)", "reference": "v(in)", "min": 9e4, "max": 1.1e5 }
     { "id": "stable", "kind": "phase_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 45 }
+    { "id": "damped", "kind": "gain_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 10 }
+    { "id": "fast", "kind": "unity_frequency", "signal": "v(fb)", "reference": "v(inj)", "min": 1e6 }
 
 **Timing checks** gate on the numbers of `wq period`, `wq slew` and
 `wq margin`, measured by the same code.

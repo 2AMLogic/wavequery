@@ -98,13 +98,15 @@
 //!   so one inside a required interval fails. With no later change, hold
 //!   holds when the trace extends at least `min_hold` past the edge and is
 //!   `hold_unobserved` otherwise.
-//! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`) need
-//!   a rawfile plot with a frequency scale, an AC sweep, and measure the
-//!   signal divided by `reference` with [`crate::ac`]: `gain` is in dB at `at`
-//!   Hz, the lowest sampled frequency by default; `bandwidth` is the width in
-//!   Hz between the half-power edges around the peak of the sweep;
-//!   `phase_margin` is in degrees at the first unity-gain crossing, under the
-//!   `loop_gain` convention. A measurement the sweep does not hold is an
+//! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`,
+//!   `gain_margin`, `unity_frequency`) need a rawfile plot with a frequency
+//!   scale, an AC sweep, and measure the signal divided by `reference` with
+//!   [`crate::ac`]: `gain` is in dB at `at` Hz, the lowest sampled frequency
+//!   by default; `bandwidth` is the width in Hz between the half-power edges
+//!   around the peak of the sweep; `phase_margin` is in degrees at the first
+//!   unity-gain crossing, `gain_margin` in dB at the first phase crossover
+//!   and `unity_frequency` in Hz at the first unity-gain crossing, each under
+//!   the `loop_gain` convention. A measurement the sweep does not hold is an
 //!   error, `unavailable`: a frequency outside the sweep, an edge outside it,
 //!   or no crossing.
 //! - `activity` bounds the switching activity of a logic signal as
@@ -565,6 +567,47 @@ pub enum Check {
         #[serde(default)]
         max: Option<f64>,
     },
+    /// The gain margin of a loop gain in dB, at its first phase crossover
+    /// where the phase reaches the critical axis, lies between `min` and
+    /// `max`. At least one bound is named.
+    GainMargin {
+        /// The rawfile variable, the response of the loop.
+        signal: String,
+        /// The rawfile variable the signal is divided by, the stimulus of
+        /// the loop; the signal is taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The sign convention of the loop gain. `inverted` when absent.
+        #[serde(default)]
+        loop_gain: Option<LoopGain>,
+        /// The least allowed gain margin in dB.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed gain margin in dB.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// The unity-gain frequency of a loop gain in Hz, at its first crossing
+    /// of 0 dB, lies between `min` and `max`. At least one bound is named.
+    UnityFrequency {
+        /// The rawfile variable, the response of the loop.
+        signal: String,
+        /// The rawfile variable the signal is divided by, the stimulus of
+        /// the loop; the signal is taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The sign convention of the loop gain, accepted as `phase_margin`
+        /// takes it: the crossing does not depend on it. `inverted` when
+        /// absent.
+        #[serde(default)]
+        loop_gain: Option<LoopGain>,
+        /// The least allowed unity-gain frequency in Hz.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed unity-gain frequency in Hz.
+        #[serde(default)]
+        max: Option<f64>,
+    },
     /// The time-weighted root mean square of a signal over the window lies
     /// between `min` and `max`. At least one bound is named.
     Rms {
@@ -814,6 +857,8 @@ impl Check {
             Self::Gain { .. } => "gain",
             Self::Bandwidth { .. } => "bandwidth",
             Self::PhaseMargin { .. } => "phase_margin",
+            Self::GainMargin { .. } => "gain_margin",
+            Self::UnityFrequency { .. } => "unity_frequency",
             Self::Diff { .. } => "diff",
             Self::Period { .. } => "period",
             Self::Slew { .. } => "slew",
@@ -826,7 +871,11 @@ impl Check {
     fn is_frequency(&self) -> bool {
         matches!(
             self,
-            Self::Gain { .. } | Self::Bandwidth { .. } | Self::PhaseMargin { .. }
+            Self::Gain { .. }
+                | Self::Bandwidth { .. }
+                | Self::PhaseMargin { .. }
+                | Self::GainMargin { .. }
+                | Self::UnityFrequency { .. }
         )
     }
 
@@ -894,6 +943,8 @@ impl Check {
             | Self::Gain { .. }
             | Self::Bandwidth { .. }
             | Self::PhaseMargin { .. }
+            | Self::GainMargin { .. }
+            | Self::UnityFrequency { .. }
             | Self::Period { .. }
             | Self::Slew { .. }
             | Self::Margin { .. }
@@ -931,6 +982,8 @@ impl Check {
             | Self::Gain { signal, .. }
             | Self::Bandwidth { signal, .. }
             | Self::PhaseMargin { signal, .. }
+            | Self::GainMargin { signal, .. }
+            | Self::UnityFrequency { signal, .. }
             | Self::Period { signal, .. }
             | Self::Slew { signal, .. }
             | Self::Margin { signal, .. }
@@ -1242,9 +1295,10 @@ impl Manifest {
                 }
                 value_bounds(id, *min, *max)
             }
-            Check::Bandwidth { min, max, .. } | Check::PhaseMargin { min, max, .. } => {
-                value_bounds(id, *min, *max)
-            }
+            Check::Bandwidth { min, max, .. }
+            | Check::PhaseMargin { min, max, .. }
+            | Check::GainMargin { min, max, .. }
+            | Check::UnityFrequency { min, max, .. } => value_bounds(id, *min, *max),
             Check::Period { .. } | Check::Slew { .. } | Check::Margin { .. } => {
                 timing::validate(id, check)
             }
@@ -3821,6 +3875,8 @@ fn unavailable(
         ("bandwidth", Reason::BelowSweep) => format!("`bandwidth` needs a half-power edge below the peak of `{signal}`, but {sweep} starts above the level"),
         ("bandwidth", Reason::AboveSweep) => format!("`bandwidth` needs a half-power edge above the peak of `{signal}`, but {sweep} ends above the level"),
         ("phase_margin", Reason::NoUnityCrossing) => format!("`phase_margin` needs a crossing of 0 dB, but `{signal}` has none in {sweep}"),
+        ("gain_margin", Reason::NoPhaseCrossover) => format!("`gain_margin` needs a crossing of the critical phase, but `{signal}` has none in {sweep}"),
+        ("unity_frequency", Reason::NoUnityCrossing) => format!("`unity_frequency` needs a crossing of 0 dB, but `{signal}` has none in {sweep}"),
         (_, reason) => format!("`{name}` cannot measure `{signal}`: {}", reason.name()),
     }
 }
@@ -3844,6 +3900,20 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
             ..
         }
         | Check::PhaseMargin {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        }
+        | Check::GainMargin {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        }
+        | Check::UnityFrequency {
             signal,
             reference,
             min,
@@ -3898,6 +3968,14 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
             .unity_crossings(loop_gain.unwrap_or_default())
             .next()
             .map(|crossing| (crossing.phase_margin_deg, crossing.at, crossing.segment))
+            .ok_or(Reason::NoUnityCrossing),
+        Check::GainMargin { loop_gain, .. } => response
+            .phase_crossover(loop_gain.unwrap_or_default())
+            .map(|crossover| (crossover.gain_margin_db, crossover.at, crossover.segment)),
+        Check::UnityFrequency { loop_gain, .. } => response
+            .unity_crossings(loop_gain.unwrap_or_default())
+            .next()
+            .map(|crossing| (crossing.at, crossing.at, crossing.segment))
             .ok_or(Reason::NoUnityCrossing),
         _ => unreachable!("a frequency check"),
     };
