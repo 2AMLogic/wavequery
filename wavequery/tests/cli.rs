@@ -6190,7 +6190,7 @@ fn the_readme_transient_examples_are_those_of_the_fixture() {
         assert!(printed.trim_end().ends_with(tail), "{command}: {printed}");
         examples += 1;
     }
-    assert_eq!(examples, 5);
+    assert_eq!(examples, 6);
 }
 
 #[test]
