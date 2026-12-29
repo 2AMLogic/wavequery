@@ -3,6 +3,8 @@
 //! permissive reference recorded in `docs/sources.md` and was checked
 //! black-box against files `vcd2fst` writes.
 //!
+//! Value change records are read under zlib, LZ4 and FastLZ.
+//!
 //! A file is a chain of sized blocks: a header, any number of value change
 //! blocks, then a geometry block with one width per signal and a hierarchy
 //! block, so a file cut short lacks one of them. Every count and length a
@@ -29,6 +31,7 @@
 //! is skipped. A kind or block this reader does not know, and a value with
 //! no four-state form, are [`ErrorKind::Unsupported`].
 
+use crate::fastlz;
 use crate::model::{
     BitRange, Declaration, EnumLabel, EnumTable, Logic, PackedVector, Scope, ScopeKind, SignalId,
     SkipReason, TimeUnit, Timescale, Trace, Value, VarKind,
@@ -39,7 +42,7 @@ use std::fmt;
 /// The most any one block may hold after decompression: 1 GiB.
 pub const MAX_BLOCK_BYTES: u64 = 1 << 30;
 /// The most a deflate stream can expand: 258 bytes of output per two bits
-/// of a dynamic Huffman code. LZ4 expands less.
+/// of a dynamic Huffman code. LZ4 and FastLZ expand at most 255 times.
 const MAX_EXPANSION: u64 = 1032;
 /// The header block's length field, and its body once that field is counted.
 const HEADER_LENGTH: u64 = 329;
@@ -350,6 +353,7 @@ enum Stream {
     Zlib,
     Raw,
     Lz4,
+    FastLz,
 }
 
 /// Decompress `src` into exactly `declared` bytes, refusing a declared size
@@ -400,6 +404,9 @@ fn inflate(src: &[u8], declared: u64, stream: Stream) -> Result<Vec<u8>> {
                 ));
             }
             out
+        }
+        Stream::FastLz => {
+            fastlz::decompress(src, size).map_err(|what| at(0, ErrorKind::Decompress(what)))?
         }
     };
     if plain.len() != size {
@@ -886,6 +893,7 @@ enum Location {
 enum Pack {
     Lz4,
     Zlib,
+    FastLz,
 }
 
 /// Decodes every value change block in order and returns the last time any
@@ -1066,11 +1074,7 @@ fn read_section<'a>(
     let pack = match cursor.u8()? {
         b'4' => Pack::Lz4,
         b'Z' => Pack::Zlib,
-        b'F' => {
-            return Err(cursor.error(ErrorKind::Unsupported(
-                "FastLZ-compressed value changes".into(),
-            )))
-        }
+        b'F' => Pack::FastLz,
         other => {
             return Err(cursor.error(ErrorKind::Unsupported(format!(
                 "value changes compressed with method `{}`",
@@ -1359,6 +1363,7 @@ fn decode_record(
         let stream = match pack {
             Pack::Lz4 => Stream::Lz4,
             Pack::Zlib => Stream::Zlib,
+            Pack::FastLz => Stream::FastLz,
         };
         plain = inflate(&record[cursor.pos..], declared, stream)?;
         plain.as_slice()
