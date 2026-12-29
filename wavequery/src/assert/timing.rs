@@ -1,15 +1,16 @@
-//! The `period`, `slew` and `margin` checks. The measurements are those of
-//! [`crate::period`], [`crate::analog`] and [`crate::sample`], which the `wq`
+//! The `period`, `eye`, `slew` and `margin` checks. The measurements are those of
+//! [`crate::period`], [`crate::eye`], [`crate::analog`] and [`crate::sample`], which the `wq`
 //! verbs of the same names use.
 
 use super::*;
 use crate::analog::{Error, EventTime, NoTransition, TransitionSpec};
+use crate::eye;
 use crate::model::VarKind;
 use crate::period::{crossing_marks, digital_marks, frequency_hz, Accumulator, Cycle, Instant};
 use crate::sample::{edge_margins, real_samples, RealSampleError};
 use std::convert::Infallible;
 
-/// The trace a `period` or `slew` check reads.
+/// The trace a timing check reads.
 #[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Vcd(&'a model::Trace),
@@ -30,6 +31,30 @@ pub(super) fn validate(id: &str, check: &Check) -> Result<(), ManifestError> {
         }
     };
     match check {
+        Check::Eye {
+            ui,
+            phase,
+            min_height,
+            min_width,
+            ..
+        } => {
+            if !ui.is_finite() || *ui <= 0. {
+                return fail("`ui` must be finite and positive".to_owned());
+            }
+            if phase.is_some_and(|p| !(0.0..*ui).contains(&p)) {
+                return fail("`phase` must be in [0, ui)".to_owned());
+            }
+            if min_height.is_none() && min_width.is_none() {
+                return fail("`eye` requires `min_height` or `min_width`".to_owned());
+            }
+            if let Some(h) = min_height {
+                nonnegative(id, "min_height", *h)?;
+            }
+            if let Some(w) = min_width {
+                nonnegative(id, "min_width", *w)?;
+            }
+            Ok(())
+        }
         Check::Period {
             threshold,
             hysteresis,
@@ -1064,6 +1089,132 @@ pub(super) fn slew(frame: &Frame, input: Input<'_>, check: &Check) -> Outcome {
     on_waveform(frame, &measured, |wave| match wave {
         Wave::One(wave) => transitions(frame, &measured, wave, &query),
         Wave::Pair(wave) => transitions(frame, &measured, wave, &query),
+    })
+}
+
+fn eye_clock(frame: &Frame, input: Input<'_>, clock: &str) -> Result<BigRational, Fault> {
+    let unavailable =
+        |why: eye::Reason| frame.fault(Some(clock), Problem::Unavailable, why.as_str());
+    if let Input::Vcd(trace) = input {
+        let declaration = vcd_declaration(frame, trace, clock)?;
+        if !declaration.kind.is_real() {
+            if declaration.width != 1 || declaration.kind == VarKind::Event {
+                return Err(frame.fault(
+                    Some(clock),
+                    Problem::Unsupported,
+                    "an eye clock must be one bit or real",
+                ));
+            }
+            return eye::digital_clock_origin(trace, declaration.signal).map_err(unavailable);
+        }
+    }
+    let operand = Operand::load(frame, input, clock)?;
+    eye::real_clock_origin(&operand.waveform(frame)?).map_err(unavailable)
+}
+
+pub(super) fn eye(frame: &Frame, input: Input<'_>, check: &Check) -> Outcome {
+    let Check::Eye {
+        signal,
+        with,
+        combine,
+        ui,
+        phase,
+        clock,
+        min_height,
+        min_width,
+    } = check
+    else {
+        return misrouted(frame);
+    };
+    if let Input::Raw(plot) = input {
+        if !plot
+            .variables()
+            .first()
+            .is_some_and(|s| s.kind().eq_ignore_ascii_case("time"))
+        {
+            return Outcome::Errored(frame.fault(
+                Some(signal),
+                Problem::Unsupported,
+                "`eye` needs a time scale",
+            ));
+        }
+    }
+    let measured = match Measured::real(frame, input, signal, with.as_deref(), *combine) {
+        Ok(m) => m,
+        Err(e) => return Outcome::Errored(e),
+    };
+    let origin = match clock
+        .as_ref()
+        .map(|name| eye_clock(frame, input, name))
+        .transpose()
+    {
+        Ok(origin) => origin,
+        Err(e) => return Outcome::Errored(e),
+    };
+    on_waveform(frame, &measured, |wave| {
+        let result = match wave {
+            Wave::One(w) => eye::measure(w, *ui, *phase, origin.as_ref()),
+            Wave::Pair(w) => eye::measure(w, *ui, *phase, origin.as_ref()),
+        };
+        let eye = match result {
+            Ok(eye) if matches!(input, Input::Vcd(_)) && !eye.has_reportable_tick_origins() => {
+                return Outcome::Errored(frame.fault(
+                    Some(signal),
+                    Problem::InvalidWaveform,
+                    "interpolated eye origin cannot be represented at this VCD tick",
+                ));
+            }
+            Ok(eye) => eye,
+            Err(why) => {
+                return Outcome::Errored(frame.fault(
+                    Some(signal),
+                    Problem::Unavailable,
+                    why.as_str(),
+                ))
+            }
+        };
+        let mut failures = frame.failures();
+        let vcd = matches!(input, Input::Vcd(_));
+        let mut record = |reason, expected: Option<f64>, actual, (start, end)| {
+            failures.record(|| {
+                let mut failure = measured.failure(frame, reason);
+                failure.expected = expected.map(Sample::Real);
+                failure.actual = Some(Sample::Real(actual));
+                measured.evidence(
+                    frame,
+                    &mut failure,
+                    coordinate(vcd, start),
+                    coordinate(vcd, end),
+                );
+                failure
+            });
+        };
+        if eye.closed {
+            let (value, window) = if eye.height <= exact(0.) {
+                (&eye.height, eye.height_window)
+            } else {
+                (&eye.width, eye.span)
+            };
+            record(Violation::EyeClosed, None, nearest(value), window);
+        } else {
+            if let Some(h) = min_height.filter(|h| eye.height < exact(*h)) {
+                record(
+                    Violation::EyeTooLow,
+                    Some(h),
+                    nearest(&eye.height),
+                    eye.height_window,
+                );
+            }
+            if let Some(w) = min_width.filter(|w| eye.width < exact(*w)) {
+                record(
+                    Violation::EyeTooNarrow,
+                    Some(w),
+                    nearest(&eye.width),
+                    eye.span,
+                );
+            }
+        }
+        failures.finish()
     })
 }
 

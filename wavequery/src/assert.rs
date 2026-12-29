@@ -68,7 +68,7 @@
 //!   repeats `with` and `combine`, and its samples list both variables. A
 //!   `delay` record with a pair on either side also names the response in
 //!   `to_signal`, `to_with` and `to_combine`.
-//! - **Timing checks** (`period`, `slew`, `margin`) share their measurement
+//! - **Timing checks** (`period`, `eye`, `slew`, `margin`) share their measurement
 //!   with the `wq` verbs of the same name, so a check decides on the numbers
 //!   the verb prints. `period` and `slew` read real rawfile plots and real
 //!   VCD or FST variables, with `with` and `combine` pairs; `period` also
@@ -83,6 +83,9 @@
 //!   over all paired periods, `max_jitter_stddev` the population standard
 //!   deviation and `max_cycle_to_cycle_jitter` the change between each two
 //!   adjacent periods. A period never spans an `x` or `z` stretch.
+//! - `eye` checks the signed height and 20/80 width from [`crate::eye`] on real
+//!   time-domain data. A closed eye fails even at zero minima. An unmeasurable
+//!   eye errors with `unavailable`.
 //! - `slew` checks every complete transition as
 //!   [`Waveform::transitions_in`](crate::analog::Waveform::transitions_in)
 //!   enumerates them: a high-threshold crossing paired with the latest
@@ -279,7 +282,7 @@ pub enum PlotSelector {
 }
 
 /// What one assertion checks. Digital checks, `margin` and `activity` need a
-/// VCD or FST trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
+/// VCD or FST trace, analog checks a real rawfile plot, and `period`, `eye`, `slew` and `diff`
 /// read both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -635,6 +638,21 @@ pub enum Check {
         #[serde(default)]
         end: Option<f64>,
     },
+    /// The folded serial eye of real data on an exact unit interval.
+    Eye {
+        signal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        combine: Option<Combine>,
+        ui: f64,
+        /// Sampling phase after the bit boundary. Defaults to the best phase.
+        phase: Option<f64>,
+        /// Optional clock whose first rising edge anchors the boundary grid.
+        clock: Option<String>,
+        min_height: Option<f64>,
+        min_width: Option<f64>,
+    },
     /// The periods of a one-bit or real signal of a VCD or an FST trace, or
     /// of a real variable of a transient plot, measured as `wq period`
     /// measures them. At least one bound, or `min_periods`, is named.
@@ -861,6 +879,7 @@ impl Check {
             Self::UnityFrequency { .. } => "unity_frequency",
             Self::Diff { .. } => "diff",
             Self::Period { .. } => "period",
+            Self::Eye { .. } => "eye",
             Self::Slew { .. } => "slew",
             Self::Margin { .. } => "margin",
             Self::Activity { .. } => "activity",
@@ -946,6 +965,7 @@ impl Check {
             | Self::GainMargin { .. }
             | Self::UnityFrequency { .. }
             | Self::Period { .. }
+            | Self::Eye { .. }
             | Self::Slew { .. }
             | Self::Margin { .. }
             | Self::Activity { .. }
@@ -985,6 +1005,7 @@ impl Check {
             | Self::GainMargin { signal, .. }
             | Self::UnityFrequency { signal, .. }
             | Self::Period { signal, .. }
+            | Self::Eye { signal, .. }
             | Self::Slew { signal, .. }
             | Self::Margin { signal, .. }
             | Self::Activity { signal, .. } => Some(signal),
@@ -1299,9 +1320,10 @@ impl Manifest {
             | Check::PhaseMargin { min, max, .. }
             | Check::GainMargin { min, max, .. }
             | Check::UnityFrequency { min, max, .. } => value_bounds(id, *min, *max),
-            Check::Period { .. } | Check::Slew { .. } | Check::Margin { .. } => {
-                timing::validate(id, check)
-            }
+            Check::Eye { .. }
+            | Check::Period { .. }
+            | Check::Slew { .. }
+            | Check::Margin { .. } => timing::validate(id, check),
             Check::Activity { .. } => activity::validate(id, check),
             Check::Diff {
                 signals,
@@ -1331,6 +1353,7 @@ impl Manifest {
             | Check::Mean { with, combine, .. }
             | Check::Rms { with, combine, .. }
             | Check::Period { with, combine, .. }
+            | Check::Eye { with, combine, .. }
             | Check::Slew { with, combine, .. } => [("with", with, combine), ("", &None, &None)],
             Check::Delay {
                 from_with,
@@ -1547,6 +1570,12 @@ pub enum Violation {
     NoResponse,
     /// A trace departs from its reference.
     ReferenceMismatch,
+    /// There is no positive vertical opening or no horizontal opening.
+    EyeClosed,
+    /// The sampled eye height is below its required minimum.
+    EyeTooLow,
+    /// The common horizontal opening is shorter than required.
+    EyeTooNarrow,
     /// Fewer periods than required.
     TooFewPeriods,
     /// A period is shorter than allowed.
@@ -2345,6 +2374,7 @@ fn evaluate(
                 Check::Diff { .. } => reference_diff(&frame, check, unit, references),
                 Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
                 Check::Period { .. } => timing::period(&frame, timing::Input::Vcd(trace), check),
+                Check::Eye { .. } => timing::eye(&frame, timing::Input::Vcd(trace), check),
                 Check::Slew { .. } => timing::slew(&frame, timing::Input::Vcd(trace), check),
                 Check::Margin { .. } => timing::margin(&frame, trace, check),
                 Check::Activity { .. } => activity::activity(&frame, trace, check),
@@ -2372,6 +2402,7 @@ fn evaluate(
             Check::Diff { .. } => reference_diff(&frame, check, unit, references),
             _ if check.is_frequency() => frequency(&frame, plot, check),
             Check::Period { .. } => timing::period(&frame, timing::Input::Raw(plot), check),
+            Check::Eye { .. } => timing::eye(&frame, timing::Input::Raw(plot), check),
             Check::Slew { .. } => timing::slew(&frame, timing::Input::Raw(plot), check),
             Check::Margin { .. } => Outcome::Errored(frame.fault(
                 check.signal(),

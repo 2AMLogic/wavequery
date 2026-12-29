@@ -186,7 +186,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
         self.exact_at(TimeBound::Exact(at))?.to_f64()
     }
 
-    fn exact_at(&self, at: TimeBound<'_>) -> Option<BigRational> {
+    pub(crate) fn exact_at(&self, at: TimeBound<'_>) -> Option<BigRational> {
         let next = self.time.partition_point(|&t| TimeBound::Binary(t) < at);
         if TimeBound::Binary(*self.time.get(next)?) == at {
             return Some(self.value[next].exact());
@@ -963,7 +963,7 @@ impl<'a, S: Sample> Waveform<'a, S> {
     }
 
     /// Endpoints of the segment ending at sample `next` (which has a predecessor).
-    fn segment(&self, next: usize) -> (f64, f64, S, S) {
+    pub(crate) fn segment(&self, next: usize) -> (f64, f64, S, S) {
         (
             self.time[next - 1],
             self.time[next],
@@ -1382,7 +1382,7 @@ fn interpolated<S: Sample>(t: f64, segment: (f64, f64, S, S)) -> f64 {
 
 /// Invert a segment exactly: the coordinate at which it reaches `level`,
 /// on either axis.
-fn exact_inverse<S: Sample, T: Sample>(
+pub(crate) fn exact_inverse<S: Sample, T: Sample>(
     level: &BigRational,
     (x0, x1, y0, y1): (S, S, T, T),
 ) -> BigRational {

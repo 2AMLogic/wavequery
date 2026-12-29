@@ -123,6 +123,7 @@ Options may come before or after the verb, written `--flag value` or
 | `crossings --signal s --threshold v [--minus s \| --mean s] [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
 | `slew --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
+| `eye --signal s --ui time [--phase time] [--clock s] [--minus s \| --mean s]` | how far and how long is a serial eye open? | real data, one-bit or real clock | real transient plots |
 | `period --signal s [--minus s \| --mean s] [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--trigger-minus s \| --trigger-mean s] [--response-minus s \| --response-mean s] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
 | `margin --clock c --data d [--edge e] [--start t0] [--end t1] [--limit n]` | how long is data stable around each clock edge? | yes | no (`unsupported`) |
@@ -349,6 +350,73 @@ falling. When the window holds no complete transition, `direction` through
 No limit is on the amplitude itself: a step of 1 nA is measured like a step of
 1 V. The answer is a fixed set of fields, so it takes no `--limit`.
 
+### Serial eye
+
+    wq eye serial.raw --signal 'v(p)' --minus 'v(n)' --ui 1e-9 --phase 4e-10
+
+This samples differential NRZ data 400 ps into each 1 ns bit. The result
+describes the observed record in one JSON line. Time quantities use seconds
+on a transient rawfile and ticks on a VCD or FST trace. Linear interpolation
+applies between real samples, including the exact samples of a pair.
+
+**Timing reference.** `--ui` is required, finite and positive. Its parsed
+binary64 value is the fixed bit duration throughout. With `--clock`, the first clean
+0-to-1 edge of a one-bit clock, or the first rising crossing halfway between
+a real clock's minimum and maximum, starts the grid. Each subsequent bit
+boundary is exactly one UI later. Later clock edges do not adjust it. Without
+a clock, giving `--phase` sets phase zero at the first data sample. With
+neither option, the first crossing of the full data record's midrange sets
+the boundary phase, projected back in whole UIs toward the first sample.
+
+`phase_origin` is the first boundary in the sampled data on or after the
+chosen start. `bits_used` counts the complete UIs from there. Partial bits
+at either end are discarded. At least two complete bits are required. The
+UI must be at least the mean adjacent sample gap over the input, computed as
+`(last_time - first_time) / (sample_count - 1)`. This uses the stored time
+axis, including nonuniform transient steps or gaps between real VCD writes.
+A pair uses the merged axis over its overlap. Integral tick origins are
+written exactly. A fractional VCD origin at or beyond 2^52 ticks gives
+`coordinate_precision`.
+
+| Figure | Definition |
+| --- | --- |
+| `low_level`, `high_level` | Minimum and maximum of the data over the complete bits, including interpolated endpoints. Spikes affect these estimates. |
+| `width_low_threshold`, `width_high_threshold` | The 20% and 80% levels between those extrema. |
+| `width` | Longest contiguous phase interval within one UI where every inferred zero is at or below the low threshold and every inferred one is at or above the high threshold. |
+| `best_phase` | Midpoint of that interval. The earliest interval wins a tie. Zero width gives `null`. |
+| `sample_phase` | Time from each boundary for the height measurement. This is `--phase` in `[0, ui)` when given, otherwise `best_phase`, falling back to half a UI for zero width. |
+| `height` | Lowest sampled one minus highest sampled zero. The sign is retained when the rails overlap. |
+| `closed` | True when height is zero or negative at the sampling phase, or the 20/80 opening has zero width. |
+| `crossing_threshold` | Midpoint between the two observed levels. Rising and falling crossings of it in the complete record both count for jitter. |
+| `jitter_origin` | The first clock rise if supplied, otherwise the first data sample. This fixes the jitter reference even when data crossings supply the sampling phase. |
+| `jitter_peak_to_peak`, `jitter_rms` | Range and population standard deviation of signed crossing offsets from the nearest `jitter_origin + k*ui` boundary. Offsets occupy `[-ui/2, ui/2)`. Offsets at −0.48 and +0.48 UI contribute a 0.96 UI range. A constant offset has zero jitter. |
+
+Bit decisions use the waveform at ¼ and ¾ UI, independently of the height
+sample. Two probes in the same outer rail region identify that symbol.
+Otherwise an increase identifies a one and a decrease a zero. Equal probes
+use the crossing threshold, with equality high. This estimates the received
+symbols from the trace. An early sample on a slow rising edge can thus
+belong to a one even while it is below the sampled zeros.
+
+For example, take a 100-tick UI with 20-tick linear ramps centered on its
+boundaries, a low of 0 and a high of 1. Each ramp spends 12 ticks between
+0.2 and 0.8. With both symbols and transitions present, the width is 88
+ticks, the best phase is 50 ticks, the height is 1 and both jitter figures
+are zero.
+
+`reason` is null for a measured eye. An unavailable eye reports one of
+`too_few_bits`, `ui_below_sample_step`, `no_transitions` (no data midrange
+crossing), `one_symbol` (the complete bits give only one symbol class), or
+`no_clock_edge`. Measurement fields are omitted in that case. The library
+entry point is [`wavequery::eye::measure`](src/eye.rs).
+
+In the transient fixture the input rises during the first UI and then stays
+high. Every complete bit is classed as a one, so the trace supplies no
+zero for the height measurement.
+
+    wq eye tran.raw --signal 'v(in)' --ui 1e-6 --phase 5e-7
+    {"format":"raw",...,"signal":"v(in)","clock":null,"ui":1e-6,"reason":"one_symbol"}
+
 ### Period, duty cycle and jitter
 
 `period` reports the frequency, pulse widths and period jitter of one signal:
@@ -495,7 +563,7 @@ whole trace, and `truncated` is `true` when either list was cut.
 
 ### Pairs: the difference or the mean of two signals
 
-`crossings`, `measure`, `slew` and `period` measure a pair when `--minus <s>`
+`crossings`, `measure`, `slew`, `period` and `eye` measure a pair when `--minus <s>`
 or `--mean <s>` names a second real signal next to `--signal`: the first
 signal minus the second, or the mean of the two, `(a + b) / 2`. `delay` takes
 a pair on either side with `--trigger-minus`, `--trigger-mean`,
@@ -946,7 +1014,7 @@ manifest, the checks and the report are those of the library's
   **Frequency-response checks** (`gain`, `bandwidth`,
   `phase_margin`, `gain_margin`, `unity_frequency`) measure an AC plot with
   `wq ac`'s arithmetic, below.
-  **Timing checks** (`period`, `slew`, `margin`) and the **`activity`** check
+  **Timing checks** (`period`, `eye`, `slew`, `margin`) and the **`activity`** check
   are described below.
   **`diff`** compares with a reference file, whose `reference` path
   resolves like a target path. An unknown key, an unknown check kind or a
@@ -1021,21 +1089,29 @@ a phase crossover. A plot whose scale is not a frequency makes them
     { "id": "damped", "kind": "gain_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 10 }
     { "id": "fast", "kind": "unity_frequency", "signal": "v(fb)", "reference": "v(inj)", "min": 1e6 }
 
-**Timing checks** gate on the numbers of `wq period`, `wq slew` and
+**Timing checks** gate on the numbers of `wq period`, `wq eye`, `wq slew` and
 `wq margin`, measured by the same code.
 
     { "id": "clock", "kind": "period", "signal": "top.clk", "min_freq_hz": 9e7, "max_cycle_to_cycle_jitter": 1 }
     { "id": "edges", "kind": "slew", "signal": "v(out)", "low": 0.0, "high": 1.0, "max": 2e-9 }
+    { "id": "receiver", "kind": "eye", "signal": "v(p)", "with": "v(n)", "ui": 1e-9, "min_height": 0.3, "min_width": 5e-10 }
     { "id": "captured", "kind": "margin", "signal": "top.d", "clock": "top.clk", "min_setup": 2, "min_hold": 1 }
 
 | Kind | Reads | Options | Bounds (at least one) |
 | ---- | ----- | ------- | --------------------- |
 | `period` | one-bit and real VCD/FST signals, transient `.raw` | `signal`, `with`, `combine`, `edge` (`rising` default, `falling`), `threshold` and `hysteresis` (real only), `start`, `end` | `min_period`, `max_period`, `min_freq_hz`, `max_freq_hz`, `min_duty_cycle`, `max_duty_cycle`, `max_jitter_stddev`, `max_cycle_to_cycle_jitter`, `min_periods` |
+| `eye` | real VCD/FST data, transient `.raw` | `signal`, `ui`, `phase`, `clock`, `with`, `combine` | `min_height`, `min_width` |
 | `slew` | real VCD/FST variables, `.raw` | `signal`, `with`, `combine`, `edge` (`either` default), `low` and `high` (together), `low_fraction` 0.1, `high_fraction` 0.9, `start`, `end` | `min`, `max`, `min_count` |
 | `margin` | VCD/FST | `signal` (data), one-bit `clock`, `edge` (`rising` default), `start`, `end` (ticks) | `min_setup`, `min_hold` (ticks) |
 
 A value equal to its bound passes.
 
+- `eye` uses the [serial eye measurement](#serial-eye). A closed eye fails
+  with `eye_closed` even for zero minima. An open eye below a bound fails
+  with `eye_too_low` or `eye_too_narrow`. The height evidence spans the two
+  limiting samples and the width evidence spans the complete bits. Bounds
+  are compared before rounding the reported openings. An unmeasurable eye
+  errors with `unavailable` and the measurement reason.
 - `period`: `min_period` and `max_period` apply to every period, in ticks of a
   VCD or FST trace and scale units of a rawfile. The frequency bounds apply to
   1 / the mean period and need a time scale, the duty cycle bounds to the high
@@ -1060,7 +1136,7 @@ A value equal to its bound passes.
   A change to `x` or `z` is a data change, so one inside a required setup or
   hold interval fails.
 
-None of the three passes vacuously. Fewer periods than `min_periods` or
+Timing checks require observations. Fewer periods than `min_periods` or
 transitions than `min_count` (both one when absent) is a failure. A duty cycle
 bound without a paired period, a cycle-to-cycle bound without two adjacent
 periods (when nothing else failed) and a `margin` window without a clean clock
