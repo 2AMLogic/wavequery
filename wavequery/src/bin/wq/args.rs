@@ -30,6 +30,7 @@ usage: wq [options] info <file> [--limit <n>]
                     [--edge rising|falling|either] [--hysteresis <band>] [--start <t0>] [--end <t1>] [--limit <n>]
        wq [options] measure <file> --signal <s> [--minus <s> | --mean <s>] [--start <t0>] [--end <t1>]
                     [--settling-target <v> --settling-tol <tol>] [--overshoot [--initial <v> --final <v>]]
+       wq [options] integrate <file> --signal <s> [--times <s>] [--negate] [--start <t0>] [--end <t1>]
        wq [options] slew <file> --signal <s> [--minus <s> | --mean <s>] [--start <t0>] [--end <t1>]
                     [--low <v> --high <v>] [--low-fraction <f>] [--high-fraction <f>]
        wq [options] period <file> --signal <s> [--minus <s> | --mean <s>] [--threshold <v>] [--hysteresis <band>]
@@ -78,6 +79,9 @@ minus the second, or the mean of the two. `delay` takes a pair on either side
 with `--trigger-minus`, `--trigger-mean`, `--response-minus` or
 `--response-mean`. A pair is defined where both signals have samples and
 changes wherever either does; every decision is made on the exact value.
+
+`integrate` reports the integral and time average. `--times` multiplies
+two real signals and `--negate` changes the sign of the first signal.
 
 `measure --overshoot` also reports how far the signal rings past the two
 levels of its step: `--initial` and `--final`, or else the values at the
@@ -144,7 +148,7 @@ stderr:
 /// Every list result stops here unless the user says otherwise.
 pub const DEFAULT_LIMIT: usize = 1000;
 
-const FLAGS: [&str; 49] = [
+const FLAGS: [&str; 51] = [
     "format",
     "plot",
     "limit",
@@ -168,6 +172,8 @@ const FLAGS: [&str; 49] = [
     "settling-target",
     "settling-tol",
     "overshoot",
+    "times",
+    "negate",
     "initial",
     "final",
     "time-tol",
@@ -197,9 +203,9 @@ const FLAGS: [&str; 49] = [
 ];
 
 /// The flags that stand alone and take no value.
-const SWITCHES: [&str; 1] = ["overshoot"];
+const SWITCHES: [&str; 2] = ["overshoot", "negate"];
 
-const VERBS: [&str; 15] = [
+const VERBS: [&str; 16] = [
     "info",
     "signals",
     "slice",
@@ -207,6 +213,7 @@ const VERBS: [&str; 15] = [
     "sample",
     "crossings",
     "measure",
+    "integrate",
     "period",
     "slew",
     "delay",
@@ -266,6 +273,13 @@ pub enum Verb {
         start: Option<Bound>,
         end: Option<Bound>,
         limit: usize,
+    },
+    Integrate {
+        signal: String,
+        times: Option<String>,
+        negate: bool,
+        start: Option<Bound>,
+        end: Option<Bound>,
     },
     Measure {
         signal: String,
@@ -455,6 +469,7 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Option<Cli
         "crossings" => crossings(&own),
         "period" => period(&own),
         "slew" => slew(&own),
+        "integrate" => integrate(&own),
         "delay" => delay(&own),
         "margin" => margin(&own),
         "activity" => activity(&own),
@@ -794,6 +809,29 @@ fn crossings(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
         start,
         end,
         limit,
+    })
+}
+
+fn integrate(own: &[Flag<'_>]) -> Result<Verb, Diagnostic> {
+    let (mut signal, mut times) = (None, None);
+    let (mut start, mut end) = (None, None);
+    let mut negate = false;
+    for &(flag, value) in own {
+        match flag {
+            "signal" => signal = Some(name(flag, value)?),
+            "times" => times = Some(name(flag, value)?),
+            "negate" => negate = true,
+            "start" => start = Some(Bound::parse(flag, value)?),
+            "end" => end = Some(Bound::parse(flag, value)?),
+            _ => return Err(unexpected("integrate", flag)),
+        }
+    }
+    Ok(Verb::Integrate {
+        signal: required("integrate", "signal", signal)?,
+        times,
+        negate,
+        start,
+        end,
     })
 }
 

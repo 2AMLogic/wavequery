@@ -819,6 +819,56 @@ fn strings_cannot_supply_clocks_or_numeric_measurements() {
 }
 
 #[test]
+fn integral_rejects_a_string_in_either_operand() {
+    let widths = [0, u32::MAX];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 3, "v", 8, 0);
+    w::var(&mut hier, 21, "text", 0, 0);
+    w::upscope(&mut hier);
+    let records = [(0, w::real(0, 2.0)), (1, w::string(0, b"ready"))];
+    let mut file = w::header(10, -9, "writer", "");
+    file.extend(w::section(0, 10, &widths, &[10], Some(&[0; 8]), &records));
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    let fst = Scratch::write("integral.fst", w::finish(file));
+
+    for (signal, times) in [("top.text", "top.v"), ("top.v", "top.text")] {
+        let (status, page) = wq(&[
+            "integrate",
+            &fst.arg(),
+            "--signal",
+            signal,
+            "--times",
+            times,
+        ]);
+        assert_eq!(status, 1, "{page}");
+        assert_eq!(page["error"]["code"], "unsupported");
+
+        let manifest = Scratch::write(
+            "assert.json",
+            json!({
+                "targets": [{"source": "files", "paths": [fst.arg()]}],
+                "assertions": [
+                    {"id": "ramp", "kind": "integral", "signal": "top.v", "min": 10, "max": 10},
+                    {"id": "product", "kind": "integral", "signal": signal, "times": times, "min": 0}
+                ]
+            })
+            .to_string(),
+        );
+        let (status, report) = wq(&["assert", &manifest.arg()]);
+        assert_eq!(status, 1, "{report}");
+        assert_eq!(report["passed"], 1);
+        let record = &report["records"][0];
+        assert_eq!(record["assertion"], "product");
+        assert_eq!(record["reason"], "unsupported");
+        assert_eq!(record["signal"], "top.text");
+        let message = record["message"].as_str().unwrap();
+        assert!(message.contains("variable-length string"), "{message}");
+    }
+}
+
+#[test]
 fn margin_rejects_string_data_and_clocks() {
     let fst = fixture("strings.fst");
     for (clock, data) in [("top.clk", "top.text"), ("top.text", "top.clk")] {
@@ -1053,7 +1103,7 @@ fn every_scope_and_variable_kind_is_read_under_its_own_name() {
 }
 
 #[test]
-fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
+fn every_cut_is_rejected_and_corruption_of_fst_fixtures_does_not_panic() {
     for name in [
         "sv/verilator_sv.fst",
         "sv/icarus_sv.fst",
@@ -1061,6 +1111,7 @@ fn every_cut_and_corruption_of_the_simulator_files_is_an_error_not_a_panic() {
         "vhdl/ext.fst",
         "vhdl/latin.fst",
         "port/port.fst",
+        "strings.fst",
     ] {
         let bytes = read(name);
         assert!(parse_fst(&bytes).is_ok(), "{name}");

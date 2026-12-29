@@ -29,6 +29,15 @@ ngspice-47 build than the other fixtures'.
 and `i(v1)` is `-v(in) / 1 kΩ`. `tran.cir` drives the same RC with a 1 µs rise-time
 pulse.
 
+For a simulator reference on charge, run `ngspice -b tran.cir` in this
+directory. Its `.meas tran supply_charge INTEG i(V1) from=0 to=5u` prints
+`supply_charge = -4.48985e-09` C with ngspice-47. The batch measurement
+runs separately from the rawfile-generating runs with `-r`. The test
+`integrate_reports_supply_charge_against_ngspice_integ` in `tests/cli.rs`
+checks both committed encodings against that value within 5e-15 C, half
+a unit in the last printed digit. It also checks the delivered charge and
+average current when the source current is explicitly negated.
+
 `assert.json` is not simulator output: it is an assertion manifest over `tran_ascii.raw`,
 the example `wavequery/README.md` §Checking traces against assertions shows.
 `tests/cli_assert.rs` runs it and compares the report with the README byte for byte.

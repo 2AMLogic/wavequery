@@ -1642,3 +1642,94 @@ fn activity_dwell_counts_keep_all_64_bits_in_json() {
     assert_eq!(failure["expected"].as_u64(), Some(4_500_000_000));
     assert_eq!(failure["actual"].as_u64(), Some(5_000_000_000));
 }
+
+#[test]
+fn integral_assertions_share_the_exact_product_and_limit_failure_evidence() {
+    let dir = Dir::new();
+    // Distinct grids. The product is -t² on [0,1] and -t on [1,2].
+    dir.write(
+        "p.vcd",
+        "$var real 64 ! v $end $var real 64 % i $end \
+        $enddefinitions $end #0 r0 ! r0 % #1 r-1 % #2 r2 ! r-1 %",
+    );
+    let check = json!({"id":"energy", "kind":"integral", "signal":"i", "times":"v", "negate":true, "min":1.8, "max":2});
+    checked(&dir, "p.vcd", check.clone(), PASSED);
+    let mut average = check;
+    average["quantity"] = json!("average");
+    let report = checked(&dir, "p.vcd", average, FAILED);
+    let record = &report["records"][0];
+    assert_eq!(record["reason"], "below_min");
+    assert_eq!(record["expected"], 1.8);
+    assert_eq!(record["actual"], 11.0 / 12.0);
+    assert_eq!(
+        record["integration"],
+        json!({"times":"v","negate":true,"quantity":"average"})
+    );
+    assert_eq!(record["window"], json!({"start":0,"end":2}));
+
+    // The reported nearest float equals this max, but 1/3 exceeds it.
+    let third =
+        json!({"id":"third", "kind":"integral", "signal":"v", "times":"v", "end":1, "max":1.0/3.0});
+    dir.write(
+        "third.json",
+        json!({"targets":files(&["p.vcd"]), "assertions":[third]}).to_string(),
+    );
+    let report = verdict(&dir.0, &["third.json", "--max-events", "1"], FAILED);
+    let record = &report["records"][0];
+    assert_eq!(record["reason"], "above_max");
+    assert_eq!(record["expected"], record["actual"]);
+    assert_eq!(record["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(record["truncated"], true);
+}
+
+#[test]
+fn integral_assertions_accept_a_point_and_report_unusable_inputs() {
+    let dir = Dir::new();
+    dir.write("a.raw", tran(&[2.0, 4.0, 6.0]));
+    checked(
+        &dir,
+        "a.raw",
+        json!({"id":"area", "kind":"integral", "signal":"v(out)", "start":1e-6, "end":1e-6, "min":0, "max":0}),
+        PASSED,
+    );
+    checked(
+        &dir,
+        "a.raw",
+        json!({"id":"point", "kind":"integral", "quantity":"average", "signal":"v(out)", "start":1e-6, "end":1e-6, "min":4, "max":4}),
+        PASSED,
+    );
+    let base = json!({"id":"area", "kind":"integral", "signal":"v(out)", "min":0});
+    for (field, value, reason) in [
+        ("end", json!(1.0), "invalid_window"),
+        ("times", json!("missing"), "unknown_signal"),
+    ] {
+        let mut check = base.clone();
+        check[field] = value;
+        assert_eq!(
+            checked(&dir, "a.raw", check, UNCHECKED)["records"][0]["reason"],
+            reason
+        );
+    }
+    dir.write("ac.raw", include_bytes!("fixtures/ac_binary.raw"));
+    assert_eq!(
+        checked(&dir, "ac.raw", base, UNCHECKED)["records"][0]["reason"],
+        "complex_signal"
+    );
+    for fields in [
+        json!({}),
+        json!({"min": 2, "max": 1}),
+        json!({"quantity":"peak","min":1}),
+        json!({"times":"","min":0}),
+    ] {
+        let mut check = json!({"id":"bad","kind":"integral","signal":"v(out)"});
+        check
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        dir.write(
+            "bad.json",
+            json!({"targets":files(&["a.raw"]),"assertions":[check]}).to_string(),
+        );
+        err(&dir.0, &["bad.json"], INVALID, "invalid_manifest");
+    }
+}
