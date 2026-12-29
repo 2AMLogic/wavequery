@@ -4681,3 +4681,363 @@ fn timing_manifests_without_a_usable_bound_are_refused() {
     *max_period = Some(f64::NAN);
     assert!(matches!(value.validate(), Err(ManifestError::Invalid(_))));
 }
+
+/// `clk` changes at 5 and 12, `en` at 10. `data` is `00`, takes `01`, `00`
+/// and `10` at 5, is `xz` from 7 and `11` from 10. `never` is not written.
+const ACTIVITY_VCD: &str = "$timescale 1ns $end $scope module top $end \
+     $var wire 1 ! clk $end $var reg 2 \" data [1:0] $end $var wire 1 # en $end \
+     $upscope $end $enddefinitions $end $dumpvars 0! b00 \" 1# $end \
+     #5 1! b01 \" b00 \" b10 \" #7 bxz \" #10 b11 \" 0# #12 0! #20";
+
+/// [`ACTIVITY_VCD`] as an FST file.
+fn activity_fst() -> Vec<u8> {
+    let widths = [1u32, 2, 1];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 16, "clk", 1, 0);
+    w::var(&mut hier, 5, "data [1:0]", 2, 0);
+    w::var(&mut hier, 16, "en", 1, 0);
+    w::upscope(&mut hier);
+    let records: Vec<(usize, Vec<u8>)> = vec![
+        (0, [w::one_bit(0, b'1'), w::one_bit(3, b'0')].concat()),
+        (
+            1,
+            [
+                w::vector(0, b"01"),
+                w::vector(0, b"00"),
+                w::vector(0, b"10"),
+                w::vector(1, b"xz"),
+                w::vector(1, b"11"),
+            ]
+            .concat(),
+        ),
+        (2, w::one_bit(2, b'0')),
+    ];
+    let data = w::section(0, 12, &widths, &[5, 7, 10, 12], Some(b"0001"), &records);
+    let mut file = w::header(20, -9, "writer", "");
+    file.extend(data);
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    w::finish(file)
+}
+
+fn activity_check(id: &str, signal: &str, fields: Value) -> Value {
+    let mut check = json!({ "id": id, "kind": "activity", "signal": signal });
+    check
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    check
+}
+
+/// The report of `assertions` on [`ACTIVITY_VCD`], which its FST repeats.
+fn switching(limits: (usize, usize), assertions: &[Value]) -> Report {
+    let dir = TempDir::new();
+    let report = |path: String| {
+        run(&json!({
+            "targets": files(&[&path]), "assertions": assertions,
+            "max_counterexamples": limits.0, "max_events": limits.1
+        }))
+    };
+    let vcd_path = dir.write("t.vcd", ACTIVITY_VCD);
+    let fst_path = dir.write("t.fst", activity_fst());
+    let vcd = report(vcd_path.clone());
+    let fst = report(fst_path.clone());
+    assert_eq!(
+        fst.to_json().unwrap().replace(&fst_path, &vcd_path),
+        vcd.to_json().unwrap()
+    );
+    vcd
+}
+
+#[test]
+fn activity_bounds_hold_at_the_numbers_of_summarize_and_fail_one_past_them() {
+    let trace = wavequery::parse_vcd(ACTIVITY_VCD.as_bytes()).unwrap();
+    for (name, window) in [
+        ("top.clk", (0, 20)),
+        ("top.data[1:0]", (0, 20)),
+        ("top.data[1:0]", (6, 9)),
+        ("top.en", (10, 10)),
+    ] {
+        let declaration = trace
+            .declarations()
+            .iter()
+            .find(|d| trace.diff_path(d) == name)
+            .unwrap();
+        let summary = wavequery::activity::summarize(
+            trace.transitions(declaration.signal).unwrap(),
+            declaration.width,
+            window.0,
+            window.1,
+            1024,
+        )
+        .unwrap();
+        let least = |field: fn(&wavequery::activity::BitActivity) -> u64| {
+            summary.bits.iter().map(field).min().unwrap()
+        };
+        let most = |state: usize| summary.bits.iter().map(|b| b.dwell[state]).max().unwrap();
+        // Each bound at its own limit, and whether it is a minimum.
+        let bounds = [
+            ("min_changes", summary.changes, true),
+            ("max_changes", summary.changes, false),
+            ("max_zero_width", summary.zero_width, false),
+            ("min_known_toggles", summary.known_toggles, true),
+            ("max_known_toggles", summary.known_toggles, false),
+            ("min_distinct_values", summary.distinct_values as u64, true),
+            ("min_bit_rising", least(|b| b.rising), true),
+            ("min_bit_falling", least(|b| b.falling), true),
+            ("max_x_dwell", most(2), false),
+            ("max_z_dwell", most(3), false),
+        ];
+        for (field, limit, minimum) in bounds {
+            let check = |bound: u64| {
+                let mut check =
+                    activity_check("a", name, json!({ "start": window.0, "end": window.1 }));
+                check[field] = json!(bound);
+                switching((16, 16), &[check])
+            };
+            let report = check(limit);
+            assert!(report.pass, "{name} {field} {limit}: {report:?}");
+            let past = match (minimum, limit) {
+                (true, _) => limit + 1,
+                (false, 0) => continue,
+                (false, _) => limit - 1,
+            };
+            let report = check(past);
+            assert_eq!(report.failed, 1, "{name} {field} {past}: {report:?}");
+            let failure = failures(&report)[0];
+            assert_eq!(failure.expected, Some(Sample::Count(past)));
+            assert_eq!(failure.actual, Some(Sample::Count(limit)));
+        }
+    }
+}
+
+#[test]
+fn activity_failures_name_the_bound_the_bit_and_the_stretch() {
+    let report = switching(
+        (16, 16),
+        &[activity_check(
+            "bus",
+            "top.data[1:0]",
+            json!({
+                "max_changes": 4, "max_zero_width": 0, "min_bit_rising": 2,
+                "max_x_dwell": 0, "max_z_dwell": 2
+            }),
+        )],
+    );
+    assert_eq!((report.failed, report.total_records), (1, 6));
+    let found = failures(&report);
+    let named: Vec<_> = found
+        .iter()
+        .map(|f| (f.reason, f.bit, f.at, f.window.unwrap()))
+        .collect();
+    let span = |start, end| Window {
+        start: Time::Tick(start),
+        end: Time::Tick(end),
+    };
+    let tick = |at| Some(Time::Tick(at));
+    assert_eq!(
+        named,
+        [
+            (Violation::TooManyChanges, None, tick(5), span(5, 10)),
+            (Violation::TooManyZeroWidth, None, tick(5), span(5, 5)),
+            (Violation::TooFewBitRises, Some(0), None, span(0, 20)),
+            (Violation::ZDwellTooLong, Some(0), tick(7), span(7, 10)),
+            (Violation::TooFewBitRises, Some(1), None, span(0, 20)),
+            (Violation::XDwellTooLong, Some(1), tick(7), span(7, 10)),
+        ]
+    );
+    let values = |failure: &Failure| -> Vec<(Time, Sample)> {
+        slice(failure)
+            .into_iter()
+            .map(|(at, signal, value)| {
+                assert_eq!(signal, "top.data[1:0]");
+                (at, value)
+            })
+            .collect()
+    };
+    let write = |at, value: &str| (Time::Tick(at), Sample::Logic(value.to_owned()));
+    // The value held before the glitch, then every write of its tick.
+    assert_eq!(
+        values(found[1]),
+        [
+            write(5, "00"),
+            write(5, "01"),
+            write(5, "00"),
+            write(5, "10")
+        ]
+    );
+    assert_eq!(
+        values(found[5]),
+        [write(7, "10"), write(7, "xz"), write(10, "11")]
+    );
+    let json = report.to_json().unwrap();
+    assert!(json.contains(r#""reason":"x_dwell_too_long""#), "{json}");
+    assert!(json.contains(r#""bit":1,"#), "{json}");
+}
+
+#[test]
+fn activity_dwell_evidence_shows_the_stretch_that_exceeds_the_bound() {
+    let dir = TempDir::new();
+    // Both bits start unwritten. The high bit is x on [3,4) and [10,18);
+    // the low bit is z on [5,6) and [10,20) within the requested window.
+    let path = dir.write(
+        "dwell.vcd",
+        "$var wire 2 ! bus $end $enddefinitions $end #4 b00 ! #5 b0z ! #6 b00 ! \
+         #10 bxz ! #14 b00 ! bxz ! #18 b1z ! #25 b00 !",
+    );
+    let report = run(&json!({
+        "targets": files(&[&path]),
+        "assertions": [activity_check("dwell", "bus", json!({
+            "start": 3, "end": 20, "max_x_dwell": 1, "max_z_dwell": 5
+        }))]
+    }));
+    let found = failures(&report);
+    assert_eq!(found.len(), 2);
+    for (failure, bit, reason, total, end) in [
+        (found[0], 0, Violation::ZDwellTooLong, 11, 20),
+        (found[1], 1, Violation::XDwellTooLong, 9, 18),
+    ] {
+        assert_eq!((failure.bit, failure.reason), (Some(bit), reason));
+        assert_eq!(failure.actual, Some(Sample::Count(total)));
+        assert_eq!(failure.at, Some(Time::Tick(10)));
+        assert_eq!(
+            failure.window,
+            Some(Window {
+                start: Time::Tick(10),
+                end: Time::Tick(end)
+            })
+        );
+        assert!(failure.samples.iter().any(
+            |event| event.at == Time::Tick(10) && event.value == Sample::Logic("xz".to_owned())
+        ));
+        assert!(!failure.truncated);
+    }
+}
+
+#[test]
+fn activity_output_is_bounded_and_counts_stay_exact() {
+    let checks = [activity_check(
+        "bits",
+        "top.data[1:0]",
+        json!({ "max_changes": 0, "min_bit_rising": 9, "min_bit_falling": 9 }),
+    )];
+    let report = switching((2, 1), &checks);
+    assert_eq!((report.total_records, report.records.len()), (5, 2));
+    assert!(report.truncated);
+    let found = failures(&report);
+    assert_eq!(found[0].reason, Violation::TooManyChanges);
+    assert_eq!(
+        (found[1].reason, found[1].bit),
+        (Violation::TooFewBitRises, Some(0))
+    );
+    assert!(found.iter().all(|f| f.samples.len() == 1 && f.truncated));
+}
+
+#[test]
+fn activity_counts_distinct_values_beyond_the_default_cap() {
+    let dir = TempDir::new();
+    let mut vcd = String::from("$var reg 11 ! v [10:0] $end $enddefinitions $end");
+    for value in 0..1500u32 {
+        vcd.push_str(&format!("\n#{value} b{value:011b} !"));
+    }
+    let path = dir.write("wide.vcd", vcd);
+    let check = |bound: u64| {
+        run(&json!({ "targets": files(&[&path]), "assertions": [
+            activity_check("v", "v[10:0]", json!({ "min_distinct_values": bound }))
+        ] }))
+    };
+    assert!(check(1500).pass);
+    let report = check(1501);
+    assert_eq!(failures(&report)[0].actual, Some(Sample::Count(1500)));
+    assert_eq!(report.failed, 1);
+}
+
+#[test]
+fn activity_checks_nothing_vacuously() {
+    let dir = TempDir::new();
+    let vcd = dir.write(
+        "kinds.vcd",
+        "$scope module top $end $var real 64 % v $end $var event 1 & e $end \
+         $var wire 1 ! a $end $var wire 1 \" a $end $var wire 1 # s $end \
+         $upscope $end $enddefinitions $end #0 r1.5 % 1& 0! 1\" 0# #10",
+    );
+    let string_fst = {
+        let widths = [1u32, u32::MAX];
+        let mut hier = Vec::new();
+        w::scope(&mut hier, 0, "top");
+        w::var(&mut hier, 16, "s", 1, 0);
+        w::var(&mut hier, 21, "text", 0, 0);
+        w::upscope(&mut hier);
+        let data = w::section(0, 10, &widths, &[5], Some(b"0"), &[]);
+        let mut file = w::header(10, -9, "writer", "");
+        file.extend(data);
+        file.extend(w::geometry(&widths));
+        file.extend(w::hierarchy(&hier));
+        dir.write("string.fst", w::finish(file))
+    };
+    let port = format!(
+        "{}/tests/fixtures/fst/port/port.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = dir.write("step.raw", text(&STEP));
+    let refused = |path: &str, mut assertion: Value, problem: Problem| {
+        assertion["max_changes"] = json!(100);
+        let report = run(&json!({ "targets": files(&[path]), "assertions": [assertion] }));
+        assert!(!report.pass);
+        assert_eq!((report.errored, report.failed), (1, 0), "{report:?}");
+        assert_eq!(faults(&report)[0].reason, problem, "{report:?}");
+    };
+    let on = |signal: &str| activity_check("a", signal, json!({}));
+    refused(&vcd, on("top.v"), Problem::Unsupported);
+    refused(&vcd, on("top.e"), Problem::Unsupported);
+    refused(&vcd, on("top.a"), Problem::AmbiguousSignal);
+    refused(&vcd, on("top.missing"), Problem::UnknownSignal);
+    refused(&string_fst, on("top.text"), Problem::Unsupported);
+    refused(&port, on("top.clk"), Problem::Unsupported);
+    refused(&raw, on("v(out)"), Problem::Unsupported);
+    for window in [
+        json!({ "start": 6, "end": 5 }),
+        json!({ "start": 11 }),
+        json!({ "end": 11 }),
+    ] {
+        refused(
+            &vcd,
+            activity_check("a", "top.s", window),
+            Problem::InvalidWindow,
+        );
+    }
+    let mut plotted = on("top.s");
+    plotted["plot"] = json!(0);
+    refused(&vcd, plotted, Problem::Unsupported);
+}
+
+#[test]
+fn activity_manifests_name_consistent_known_bounds() {
+    let parse = |fields: Value| {
+        Manifest::from_json(
+            &json!({ "targets": files(&["t.vcd"]),
+                     "assertions": [activity_check("a", "s", fields)] })
+            .to_string(),
+        )
+    };
+    for fields in [
+        json!({}),
+        json!({ "start": 1, "end": 2 }),
+        json!({ "min_changes": 2, "max_changes": 1 }),
+        json!({ "min_known_toggles": 2, "max_known_toggles": 1 }),
+        json!({ "max_changes": 1, "max_glitches": 0 }),
+        json!({ "max_changes": -1 }),
+    ] {
+        assert!(parse(fields.clone()).is_err(), "{fields}");
+    }
+    let manifest = parse(json!({ "min_changes": 1, "max_changes": 1 })).unwrap();
+    assert!(matches!(
+        manifest.assertions[0].check,
+        Check::Activity {
+            min_changes: Some(1),
+            max_changes: Some(1),
+            ..
+        }
+    ));
+}

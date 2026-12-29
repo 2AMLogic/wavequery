@@ -934,8 +934,8 @@ manifest, the checks and the report are those of the library's
   whichever directory `wq` runs from; an absolute path is taken as it is.
   `trace_path` spells each path as it was resolved, so it carries the
   directory prefix of the manifest's own path on the command line.
-- **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
-  signals as `wq signals` spells them. **Analog checks** (`bounds`,
+- **Digital checks** (`equals`, `no_x_z`, `activity`) read a VCD or an FST
+  trace and name signals as `wq signals` spells them. **Analog checks** (`bounds`,
   `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
   real rawfile plot, and a pair when `with` names a second variable of the
   plot: `signal` minus `with`, or their mean with `"combine": "mean"`, as
@@ -945,7 +945,8 @@ manifest, the checks and the report are those of the library's
   record repeats `with` and `combine`, and its samples list both variables.
   **Frequency-response checks** (`gain`, `bandwidth`,
   `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
-  **Timing checks** (`period`, `slew`, `margin`) are described below.
+  **Timing checks** (`period`, `slew`, `margin`) and the **`activity`** check
+  are described below.
   **`diff`** compares with a reference file, whose `reference` path
   resolves like a target path. An unknown key, an unknown check kind or a
   value that makes no sense makes the manifest invalid.
@@ -954,7 +955,7 @@ manifest, the checks and the report are those of the library's
   the counterexample: `at`, `expected`, `actual` and the `window` it was
   found in, with up to `max_events` samples around it. An error carries a
   `reason` and a `message`. If the reader skipped a selected signal's values,
-  `diff`, `no_x_z` and `equals` record an `unsupported` error. This also
+  `diff`, `no_x_z`, `equals` and `activity` record an `unsupported` error. This also
   applies to the clock of an `equals` check. `pass` is `true` only when
   nothing failed, no check went unevaluated and at least one trace was found.
   The report includes `"nine_value":true` when any target or diff reference
@@ -1054,6 +1055,45 @@ bound without a paired period, a cycle-to-cycle bound without two adjacent
 periods (when nothing else failed) and a `margin` window without a clean clock
 edge are errors. `margin` on a rawfile, frequency bounds without a time scale
 and `threshold` on a one-bit signal are `unsupported`.
+
+**The `activity` check** gates on the numbers of
+[`wq activity`](#switching-activity), measured by the same code, on a scalar or
+vector logic signal of a VCD or an FST trace. `start` and `end` are ticks,
+defaulting to the whole trace.
+
+    { "id": "gated", "kind": "activity", "signal": "top.gated_clk", "start": 100, "max_changes": 0 }
+    { "id": "exercised", "kind": "activity", "signal": "top.bus[7:0]", "min_bit_rising": 1, "min_bit_falling": 1, "max_x_dwell": 0 }
+
+It names at least one bound, and a value equal to its bound passes. A
+`min_changes` above `max_changes`, or `min_known_toggles` above
+`max_known_toggles`, makes the manifest invalid.
+
+| Bound | Holds | Reason when it does not |
+| ----- | ----- | ----------------------- |
+| `min_changes`, `max_changes` | value changes, zero-width ones included | `too_few_changes`, `too_many_changes` |
+| `max_zero_width` | changes replaced at their own tick | `too_many_zero_width` |
+| `min_known_toggles`, `max_known_toggles` | rising plus falling edges over every bit | `too_few_toggles`, `too_many_toggles` |
+| `min_distinct_values` | distinct values, counted as far as the bound, past 1024 too | `too_few_distinct_values` |
+| `min_bit_rising`, `min_bit_falling` | edges of each bit | `too_few_bit_rises`, `too_few_bit_falls` |
+| `max_x_dwell`, `max_z_dwell` | ticks each bit spends at `x`, at `z` | `x_dwell_too_long`, `z_dwell_too_long` |
+
+A failure carries `expected` and `actual`, and for a per-bit bound the `bit`,
+the least significant being 0. Records list the signal's bounds in the order
+of the table, then each bit's. The samples are writes of the signal, after the
+value held before them, including those replaced at their own tick: from the
+first change to the last for a maximum on changes or toggles, at the first
+zero-width change for `max_zero_width`, over the stretch that takes the bit's
+cumulative dwell above its bound, and over the window for a minimum. For a
+dwell failure, `at` is the start of that stretch and `actual` counts all ticks
+in the state across the requested window.
+
+`max_zero_width` sees only glitches without duration: a pulse one tick or more
+wide is two ordinary changes. A signal without a value is `x`, so `max_x_dwell`
+counts the time before its first write; a window without duration has no dwell.
+A `real` variable, an `event`, a variable whose values the reader skipped and a
+rawfile plot are `unsupported`. The check supports up to 65,536 bits per
+signal. Wider declarations produce an `unsupported` record. A reversed window
+or one past the last timestamp is an `invalid_window` error of the check.
 
 - **Limits.** The manifest bounds the report with `max_records` (1000),
   `max_counterexamples` per failing check on a trace (16) and `max_events`
