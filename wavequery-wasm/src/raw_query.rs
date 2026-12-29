@@ -187,16 +187,13 @@ fn execute_real_plot(
         window: [w_start, w_end],
         focus_signal: &measurements.signal_name,
         measurements: MeasurementsOut::new(&measurements, 12),
-        diff: diff_result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map(|report| RawSummaryDiff {
-                pass: report.pass,
-                max_abs_error: report.max_abs_error,
-                max_rel_error: report.max_rel_error,
-                worst_at: report.worst_at,
-                total_mismatches: report.total_mismatches,
-            }),
+        diff: DiffOut::compared(diff_result.as_ref(), |report| RawSummaryDiff {
+            pass: report.pass,
+            max_abs_error: report.max_abs_error,
+            max_rel_error: report.max_rel_error,
+            worst_at: report.worst_at,
+            total_mismatches: report.total_mismatches,
+        }),
     };
     let summary = match embedded(&summary) {
         Ok(summary) => summary,
@@ -351,7 +348,7 @@ struct RawSummary<'a> {
     focus_signal: &'a str,
     measurements: MeasurementsOut<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    diff: Option<RawSummaryDiff>,
+    diff: Option<DiffOut<RawSummaryDiff>>,
 }
 
 #[derive(Serialize)]

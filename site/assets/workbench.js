@@ -392,6 +392,9 @@
         return;
       }
       hideError();
+      if (resp.diff && resp.diff.error) {
+        showError(`diff could not run: ${resp.diff.error}`);
+      }
       setWasmStatus(
         "ready",
         `WASM · READY (${formatBytes(state.wasmBytes)})`
@@ -611,7 +614,7 @@
     el.analogSignalCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
     el.analogThresholdCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
     el.analogSettleCluster.classList.toggle("hidden", !isRaw || resp.isComplex);
-    el.diffTolCluster.classList.toggle("hidden", !(resp.format === "vcd" && hasDiff));
+    el.diffTolCluster.classList.toggle("hidden", !((resp.format === "vcd" || resp.format === "fst") && hasDiff));
 
     el.scopeTimingLabel.textContent = `WASM: ${state.lastWallMs.toFixed(2)} ms`;
 
@@ -777,7 +780,12 @@
       : "None in window";
     const isGlitch = shortest && shortest.durationTicks <= 4;
 
+    const notCompared = resp.diff && resp.diff.error
+      ? [{ k: "Diff Verdict", v: "NOT COMPARED", tone: "red" }]
+      : [];
+
     setMetricsCells([
+      ...notCompared,
       {
         k: "Hierarchy",
         v: `${resp.scopeCount} scopes // ${(resp.signals || []).length} signals`,
@@ -1935,9 +1943,9 @@
   function resetCursorPrompt(resp) {
     el.cursorValues.innerHTML = "";
     if (resp.format === "spice_raw") {
-      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample values (drop .vcd/.raw on scope)`;
+      el.cursorTime.textContent = `CURSOR: hover oscilloscope to sample values (drop .vcd/.fst/.raw on scope)`;
     } else {
-      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex (drop .vcd/.raw on scope)`;
+      el.cursorTime.textContent = `CURSOR: hover lanes to inspect 4-state logic & bus hex (drop .vcd/.fst/.raw on scope)`;
     }
   }
 
