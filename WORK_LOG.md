@@ -10,8 +10,40 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #123**: feat(assert): add activity check for switching, glitch and dwell bounds
+- **PR #122**: Add FST trace support to wavequery-wasm and the browser workbench
+- **PR #117**: Add period, slew and margin check kinds to wq assert
+- **PR #116**: Read FastLZ-compressed value changes in the clean-room FST reader
+- **Issue #120** (closed): Support switching-activity, glitch, and toggle-density bounds in wavequery::assert
+- **Issue #119** (closed): Add FST trace support to wavequery-wasm and the browser workbench
+- **Issue #115** (closed): Add period (frequency, duty_cycle, jitter), slew and setup/hold margin check kinds to wq assert
+- **Issue #114** (closed): Support FastLZ-compressed value changes in the clean-room FST reader
+
 ### 2026-12-28
 
+- **PR #95**: Bump Repo Skills 0.29.29 -> 0.31.11
+- **PR #113**: Fix clippy 1.101 failure at period.rs duty_cycle
+- **PR #111**: wasm: take window min/max coordinates from Waveform::extrema_at
+- **PR #110**: Validate CLI waveforms through one Wave method
+- **PR #105**: wq: add the ac verb, gain, bandwidth and loop margins of a frequency response
+- **PR #104**: Measure the difference or mean of two signals in the analog verbs
+- **PR #103**: wq: borrow slice row signal names from the loaded source
+- **PR #102**: fst: read SystemVerilog and VHDL scope and variable kinds
+- **PR #101**: feat: align waveform captures and compare mapped edges
+- **PR #93**: wq: add the activity verb, switching counts and dwell per signal and bit
+- **PR #91**: analog: report overshoot and undershoot from wq measure
+- **Issue #112** (closed): clippy 1.101: `cargo clippy -D warnings` fails on main at period.rs duty_cycle
+- **Issue #109** (closed): Replace eight CLI waveform validation blocks with a single Wave method
+- **Issue #107** (closed): wasm: take window min/max coordinates from the library instead of a second search
+- **Issue #100** (closed): Read SystemVerilog and VHDL scopes and variables from FST files
+- **Issue #99** (closed): Measure the difference of two signals in the analog verbs
+- **Issue #98** (closed): Let `wq diff` line up two captures on an edge and match different signal names
+- **Issue #96** (closed): Add `wq ac`: gain, bandwidth, unity-gain frequency and phase margin
+- **Issue #92** (closed): Remove repeated signal-name copies from wq slice rows
+- **Issue #89** (closed): Report overshoot, undershoot and their times in wq measure
+- **Issue #88** (closed): Add a wq activity verb: toggle counts and time at 0, 1 and x for each signal in a window
 - **PR #90**: Serialize analog::Edge directly in the wq reports and the WASM harness
 - **Issue #86** (closed): Serialize analog::Edge directly instead of hand-writing its names in wq and the WASM harness
 
