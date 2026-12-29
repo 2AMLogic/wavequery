@@ -2489,6 +2489,26 @@ fn both_loop_gain_conventions_deserialize_and_the_default_is_inverted() {
         panic!("a phase_margin check")
     };
     assert_eq!(*loop_gain, None);
+    let manifest: Manifest = r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [
+        {"id": "gm", "kind": "gain_margin", "signal": "s", "min": 6.0},
+        {"id": "fu", "kind": "unity_frequency", "signal": "s", "loop_gain": "direct", "max": 1e6}
+    ]}"#
+    .parse()
+    .unwrap();
+    let [Check::GainMargin {
+        loop_gain: first,
+        max,
+        ..
+    }, Check::UnityFrequency {
+        loop_gain: second,
+        min,
+        ..
+    }] = [&manifest.assertions[0].check, &manifest.assertions[1].check]
+    else {
+        panic!("a gain_margin and a unity_frequency check")
+    };
+    assert_eq!((*first, *max), (None, None));
+    assert_eq!((*second, *min), (Some(LoopGain::Direct), None));
 }
 
 #[test]
@@ -2679,6 +2699,18 @@ fn malformed_manifests_are_rejected_with_a_diagnostic() {
         (
             r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "phase_margin", "signal": "s", "min": "45"}]}"#,
             "invalid type",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain_margin", "signal": "s", "min": 6.0, "max": 3.0}]}"#,
+            "is above `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "unity_frequency", "signal": "s"}]}"#,
+            "at least one of `min` and `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "unity_frequency", "signal": "s", "loop_gain": "sideways", "min": 1e6}]}"#,
+            "unknown variant `sideways`, expected `inverted` or `direct`",
         ),
     ];
     for (text, expected) in cases {
@@ -3324,6 +3356,54 @@ fn resonant(f: f64) -> (f64, f64) {
     )
 }
 
+/// The poles of [`three_pole_loop`], in Hz.
+const POLES: [f64; 3] = [1e3, 1e6, 1e7];
+
+/// A loop gain measured around a break with three poles and a DC gain of
+/// 1000: `-1000 / Π(1 + jf/pole)` over [`POLES`].
+fn three_pole_loop(f: f64) -> (f64, f64) {
+    let (mut re, mut im) = (1.0, 0.0);
+    for pole in POLES {
+        let (next_re, next_im) = (re - im * f / pole, im + re * f / pole);
+        re = next_re;
+        im = next_im;
+    }
+    let norm = re * re + im * im;
+    (-1000.0 * re / norm, 1000.0 * im / norm)
+}
+
+/// The margins of [`three_pole_loop`] in closed form: the unity-gain
+/// frequency in Hz, the phase margin in degrees, the phase crossover in Hz
+/// and the gain margin in dB.
+fn three_pole_margins() -> (f64, f64, f64, f64) {
+    let [a, b, c] = POLES;
+    // The denominator's imaginary part, (1/a + 1/b + 1/c)·f − f³/(abc),
+    // vanishes at f² = ab + ac + bc; its real part there is 1 − (ab + ac +
+    // bc)(a + b + c)/(abc), and the gain margin is that over the DC gain.
+    let sum = a * b + a * c + b * c;
+    let crossover = sum.sqrt();
+    let gain_margin = 20.0 * ((1.0 - sum * (a + b + c) / (a * b * c)).abs() / 1000.0).log10();
+    // The denominator's magnitude squared is Π(1 + (f/pole)²).
+    let magnitude = |f: f64| {
+        POLES
+            .iter()
+            .map(|pole| 1.0 + (f / pole).powi(2))
+            .product::<f64>()
+    };
+    let (mut low, mut high) = (a, 1e9);
+    while high / low > 1.0 + 1e-12 {
+        let mid = (low * high).sqrt();
+        if magnitude(mid) > 1e6 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let unity = (low * high).sqrt();
+    let lag: f64 = POLES.iter().map(|pole| (unity / pole).atan()).sum();
+    (unity, 180.0 - lag.to_degrees(), crossover, gain_margin)
+}
+
 fn values(failure: &Failure) -> (f64, f64, f64) {
     (
         at(failure),
@@ -3658,6 +3738,253 @@ fn frequency_checks_hold_at_the_limits_of_a_sweep() {
             end: Time::Real(4.0)
         })
     );
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_bound_the_margins_of_a_three_pole_loop() {
+    let dir = TempDir::new();
+    let points = unity_input(1e2, 1e9, 100, three_pole_loop);
+    let raw = dir.write("loop.raw", ac_text(&points));
+    let (unity, _, crossover, gain_margin) = three_pole_margins();
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "room", "kind": "gain_margin", "signal": "v(out)", "min": gain_margin - 1.0 },
+            { "id": "tight", "kind": "gain_margin", "signal": "v(out)", "min": gain_margin + 1.0 },
+            { "id": "cap", "kind": "gain_margin", "signal": "v(out)", "max": gain_margin - 1.0 },
+            { "id": "speed", "kind": "unity_frequency", "signal": "v(out)", "min": unity * 0.99, "max": unity * 1.01 },
+            { "id": "slow", "kind": "unity_frequency", "signal": "v(out)", "min": unity * 1.01 },
+            { "id": "fast", "kind": "unity_frequency", "signal": "v(out)", "max": unity * 0.99 }
+        ]
+    }));
+    assert_eq!(
+        (
+            report.total_assertions,
+            report.passed,
+            report.failed,
+            report.errored
+        ),
+        (6, 2, 4, 0)
+    );
+    assert!(!report.pass);
+    let failures = failures(&report);
+    let names: Vec<(&str, Violation)> = failures
+        .iter()
+        .map(|f| (f.assertion.as_str(), f.reason))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("tight", Violation::BelowMin),
+            ("cap", Violation::AboveMax),
+            ("slow", Violation::BelowMin),
+            ("fast", Violation::AboveMax)
+        ]
+    );
+
+    // The measures are those of `wavequery::ac` on the same samples, and
+    // within the interpolation of 100 points per decade of the closed forms.
+    let frequency: Vec<f64> = points.iter().map(|p| p.0).collect();
+    let signal: Vec<wavequery::spice_raw::Complex> = points
+        .iter()
+        .map(|p| wavequery::spice_raw::Complex::new(p.1 .0, p.1 .1))
+        .collect();
+    let response = wavequery::ac::Response::new(&frequency, &signal, None).unwrap();
+    let inverted = wavequery::ac::LoopGain::Inverted;
+    let phase = response.phase_crossover(inverted).unwrap();
+    let crossing = response.unity_crossings(inverted).next().unwrap();
+    assert_eq!(
+        values(failures[0]),
+        (phase.at, gain_margin + 1.0, phase.gain_margin_db)
+    );
+    assert_eq!(
+        values(failures[1]).2,
+        response.gain_margin(inverted).unwrap()
+    );
+    assert_eq!(
+        values(failures[2]),
+        (crossing.at, unity * 1.01, crossing.at)
+    );
+    assert_eq!(
+        values(failures[3]).0,
+        response.unity_frequency(inverted).unwrap()
+    );
+    for (measured, expected) in [(phase.at, crossover), (crossing.at, unity)] {
+        assert!(
+            (measured / expected - 1.0).abs() < 1e-3,
+            "{measured} vs {expected}"
+        );
+    }
+    assert!(
+        (phase.gain_margin_db - gain_margin).abs() < 0.01,
+        "{}",
+        phase.gain_margin_db
+    );
+    // Each record shows the two samples its crossing lies between, as
+    // complex samples of the signal.
+    for failure in failures {
+        let at = at(failure);
+        let window = failure.window.unwrap();
+        let (Time::Real(low), Time::Real(high)) = (window.start, window.end) else {
+            panic!("a rawfile window")
+        };
+        assert!(low < at && at < high, "{low} {at} {high}");
+        let samples = slice(failure);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].0, Time::Real(low));
+        assert_eq!(samples[1].0, Time::Real(high));
+        assert!(matches!(samples[0].2, Sample::Complex(..)));
+        assert_eq!(failure.signal.as_deref(), Some("v(out)"));
+    }
+
+    // The textbook convention reads the same margins off the loop gain with
+    // the inversion removed, behind a reference that divides out, and the
+    // unity-gain frequency does not depend on the convention.
+    let stimulus = |f: f64| {
+        let (d, i) = (1.0, f / 1e3);
+        (d / (d * d + i * i), -i / (d * d + i * i))
+    };
+    let textbook: Vec<AcPoint> = points
+        .iter()
+        .map(|p| {
+            let (tr, ti) = (-p.1 .0, -p.1 .1);
+            let (rr, ri) = stimulus(p.0);
+            (p.0, (tr * rr - ti * ri, tr * ri + ti * rr), (rr, ri))
+        })
+        .collect();
+    let textbook = dir.write("textbook.raw", ac_text(&textbook));
+    let report = run(&json!({
+        "targets": files(&[&textbook]),
+        "assertions": [
+            { "id": "gm", "kind": "gain_margin", "signal": "v(out)", "reference": "v(in)", "loop_gain": "direct", "min": gain_margin - 0.01, "max": gain_margin + 0.01 },
+            { "id": "fu", "kind": "unity_frequency", "signal": "v(out)", "reference": "v(in)", "loop_gain": "direct", "min": unity * 0.999, "max": unity * 1.001 },
+            { "id": "inverted", "kind": "unity_frequency", "signal": "v(out)", "reference": "v(in)", "min": unity * 0.999, "max": unity * 1.001 }
+        ]
+    }));
+    assert_eq!(
+        (report.passed, report.failed, report.errored),
+        (3, 0, 0),
+        "{:?}",
+        report.records
+    );
+}
+
+#[test]
+fn a_gain_margin_without_a_phase_crossover_errors_and_never_passes() {
+    let dir = TempDir::new();
+    // The two-pole loop lags towards 180° without reaching it: it has a
+    // unity-gain crossing but no phase crossover, and swept from above its
+    // unity-gain frequency it crosses 0 dB neither.
+    let points = unity_input(1e5, 1e8, 20, measured_loop);
+    let loop_raw = dir.write("loop.raw", ac_text(&points));
+    let high = dir.write(
+        "high.raw",
+        ac_text(&unity_input(2e6, 1e8, 20, measured_loop)),
+    );
+    let report = run(&json!({
+        "targets": files(&[&loop_raw, &high]),
+        "assertions": [
+            { "id": "any", "kind": "gain_margin", "signal": "v(out)", "min": -1e9, "max": 1e9 },
+            { "id": "least", "kind": "gain_margin", "signal": "v(out)", "min": 0.0 },
+            { "id": "speed", "kind": "unity_frequency", "signal": "v(out)", "min": 1.0 }
+        ]
+    }));
+    assert_eq!(
+        (report.passed, report.failed, report.errored),
+        (1, 0, 5),
+        "{:?}",
+        report.records
+    );
+    assert!(!report.pass && report.unchecked());
+    let seen: Vec<(&str, &str, Problem, &str)> = faults(&report)
+        .iter()
+        .map(|f| {
+            (
+                file(f.trace_path.as_deref()),
+                f.assertion.as_deref().unwrap_or(""),
+                f.reason,
+                f.message.as_str(),
+            )
+        })
+        .collect();
+    for (trace, id, needle) in [
+        ("loop.raw", "any", "crossing of the critical phase"),
+        ("loop.raw", "least", "crossing of the critical phase"),
+        ("high.raw", "any", "crossing of the critical phase"),
+        ("high.raw", "least", "crossing of the critical phase"),
+        ("high.raw", "speed", "crossing of 0 dB"),
+    ] {
+        assert!(
+            seen.iter().any(|(t, i, r, m)| *t == trace
+                && *i == id
+                && *r == Problem::Unavailable
+                && m.contains(needle)),
+            "{trace} {id} {needle:?} in {seen:?}"
+        );
+    }
+    // The reasons are those `wavequery::ac` reports for the same sweeps.
+    let inverted = wavequery::ac::LoopGain::Inverted;
+    let below = unity_input(2e6, 1e8, 20, measured_loop);
+    let samples = |points: &[AcPoint]| {
+        let frequency: Vec<f64> = points.iter().map(|p| p.0).collect();
+        let signal: Vec<wavequery::spice_raw::Complex> = points
+            .iter()
+            .map(|p| wavequery::spice_raw::Complex::new(p.1 .0, p.1 .1))
+            .collect();
+        (frequency, signal)
+    };
+    let (loop_frequency, loop_signal) = samples(&points);
+    let (high_frequency, high_signal) = samples(&below);
+    let (looped, swept_high) = (
+        wavequery::ac::Response::new(&loop_frequency, &loop_signal, None).unwrap(),
+        wavequery::ac::Response::new(&high_frequency, &high_signal, None).unwrap(),
+    );
+    assert_eq!(
+        looped.phase_crossover(inverted).unwrap_err(),
+        wavequery::ac::Reason::NoPhaseCrossover
+    );
+    assert!(looped.unity_frequency(inverted).is_ok());
+    assert_eq!(
+        swept_high.unity_frequency(inverted).unwrap_err(),
+        wavequery::ac::Reason::NoUnityCrossing
+    );
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_report_unreadable_traces_as_the_other_frequency_checks_do(
+) {
+    let dir = TempDir::new();
+    let vcd = dir.write("t.vcd", timing_vcd(NS));
+    let fst = dir.write("t.fst", timing_fst());
+    let transient = dir.write("step.raw", text(&STEP));
+    let corner = dir.write("ac_ascii.raw", include_str!("fixtures/ac_ascii.raw"));
+    for path in [&vcd, &fst, &transient, &corner] {
+        let fault = |kind: &str| {
+            let report = run(&json!({
+                "targets": files(&[path.as_str()]),
+                "assertions": [{ "id": "c", "kind": kind, "signal": "v(out)", "min": 0.0 }]
+            }));
+            assert_eq!(
+                (report.passed, report.failed, report.errored),
+                (0, 0, 1),
+                "{} {kind}",
+                file(Some(path))
+            );
+            let fault = faults(&report)[0];
+            (fault.reason, fault.message.clone(), fault.signal.clone())
+        };
+        let (reason, message, signal) = fault("phase_margin");
+        assert_eq!(signal.as_deref(), Some("v(out)"));
+        for kind in ["unity_frequency", "gain_margin"] {
+            let (found, text, _) = fault(kind);
+            assert_eq!(found, reason, "{} {kind}", file(Some(path)));
+            if file(Some(path)) == "ac_ascii.raw" && kind == "gain_margin" {
+                assert!(text.contains("crossing of the critical phase"), "{text}");
+            } else {
+                assert_eq!(text, message.replace("phase_margin", kind));
+            }
+        }
+    }
 }
 
 // ---- Pairs: a check on the difference or the mean of two variables ----

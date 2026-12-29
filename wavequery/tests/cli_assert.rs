@@ -1166,6 +1166,165 @@ fn frequency_checks_decide_as_wq_ac_and_exit_zero_three_or_one() {
         .contains("half-power edge below the peak"));
 }
 
+/// An AC plot of a three-pole loop gain: `v(fb)` is
+/// `-1000 / ((1 + jf/1k)(1 + jf/1M)(1 + jf/10M))` and `v(in)` is unity, at
+/// 100 points per decade from 100 Hz to 1 GHz.
+fn three_pole_loop() -> Vec<u8> {
+    let points: Vec<Vec<Sample>> = (0..=700)
+        .map(|i| {
+            let f = 1e2 * 1e7f64.powf(i as f64 / 700.0);
+            let (mut re, mut im) = (1.0, 0.0);
+            for pole in [1e3, 1e6, 1e7] {
+                let (next_re, next_im) = (re - im * f / pole, im + re * f / pole);
+                re = next_re;
+                im = next_im;
+            }
+            let norm = re * re + im * im;
+            vec![
+                Sample::Complex(f, 0.0),
+                Sample::Complex(-1000.0 * re / norm, 1000.0 * im / norm),
+                Sample::Complex(1.0, 0.0),
+            ]
+        })
+        .collect();
+    raw_file(
+        "AC Analysis",
+        &[
+            ("frequency", "frequency"),
+            ("v(fb)", "voltage"),
+            ("v(in)", "voltage"),
+        ],
+        &points,
+        false,
+    )
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_decide_as_wq_ac() {
+    let dir = Dir::new();
+    dir.write("loop.raw", three_pole_loop());
+    let ac = measured(&[
+        "ac",
+        &dir.path("loop.raw"),
+        "--signal",
+        "v(fb)",
+        "--reference",
+        "v(in)",
+    ]);
+    let (gm, fu) = (
+        number(&ac["gain_margin"]["db"]),
+        number(&ac["phase_margin"]["unity_hz"]),
+    );
+    assert!(gm > 20.0 && gm < 22.0, "{gm}");
+    assert!(fu > 7e5 && fu < 9e5, "{fu}");
+
+    // Violated bounds carry the numbers `wq ac` measured, at the crossings.
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["loop.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "reference": "v(in)", "min": gm + 1.0 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "reference": "v(in)", "max": fu * 0.99 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    assert_eq!(
+        (report["failed"].as_u64(), report["errored"].as_u64()),
+        (Some(2), Some(0))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gm");
+    assert_eq!(records[0]["reason"], "below_min");
+    assert_eq!(records[0]["actual"], ac["gain_margin"]["db"]);
+    assert_eq!(records[0]["at"], ac["gain_margin"]["phase_crossover_hz"]);
+    assert_eq!(records[0]["expected"], gm + 1.0);
+    assert_eq!(records[0]["signal"], "v(fb)");
+    let crossover = number(&ac["gain_margin"]["phase_crossover_hz"]);
+    let (start, end) = (
+        number(&records[0]["window"]["start"]),
+        number(&records[0]["window"]["end"]),
+    );
+    assert!(
+        start < crossover && crossover < end,
+        "{start} {crossover} {end}"
+    );
+    assert_eq!(
+        records[0]["samples"].as_array().unwrap().len(),
+        4,
+        "the response and the reference on either side: {}",
+        records[0]
+    );
+    assert_eq!(records[1]["assertion"], "fu");
+    assert_eq!(records[1]["reason"], "above_max");
+    assert_eq!(records[1]["actual"], ac["phase_margin"]["unity_hz"]);
+    assert_eq!(records[1]["at"], ac["phase_margin"]["unity_hz"]);
+    let (start, end) = (
+        number(&records[1]["window"]["start"]),
+        number(&records[1]["window"]["end"]),
+    );
+    assert!(start < fu && fu < end, "{start} {fu} {end}");
+
+    // Passing bounds exit 0, in either convention.
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["loop.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "min": gm - 0.01, "max": gm + 0.01 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "loop_gain": "direct", "min": fu * 0.999, "max": fu * 1.001 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], PASSED);
+    assert_eq!(report["passed"].as_u64(), Some(2));
+
+    // The two-pole loop has no phase crossover: `wq ac` says so, the gain
+    // margin errors with that reason however wide its bounds, and the
+    // unity-gain frequency still evaluates.
+    dir.write("two.raw", loop_gain());
+    let ac = measured(&[
+        "ac",
+        &dir.path("two.raw"),
+        "--signal",
+        "v(fb)",
+        "--reference",
+        "v(in)",
+    ]);
+    assert_eq!(ac["gain_margin"]["reason"], "no_phase_crossover");
+    assert!(ac["phase_margin"]["unity_hz"].is_number());
+    dir.write(
+        "two.json",
+        json!({
+            "targets": files(&["two.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "min": -1e9, "max": 1e9 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "min": 1.0 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["two.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone()
+        ),
+        (json!(1), json!(0), json!(1))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gm");
+    assert_eq!(records[0]["reason"], "unavailable");
+    assert!(records[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("crossing of the critical phase"));
+}
+
 /// `wq` run on `args`, which must succeed.
 fn measured(args: &[&str]) -> Value {
     let (status, document) = common::wq(args);
