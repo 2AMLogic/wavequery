@@ -49,14 +49,13 @@ accident. `wq --help` prints the synopsis.
   document reports, or `null` when the file has none. `slice`, `transitions`,
   `sample`, `margin` and `activity` take whole ticks, as `period` does for a
   one-bit signal, and as the window of a one-bit `delay` trigger does.
-  `crossings`, `measure`, `slew` and `period` on a `real` signal, `spectrum`
-  of a `real` signal, and `delay`
-  on a `real` trigger, take tick counts
-  as numbers, because an interpolated time falls between ticks, as `spectrum`
-  of a clocked word takes whole ticks, like `sample`. They report
-  `coordinate_precision` when a sample tick or a window bound
-  loses precision during conversion. For `measure`, this includes a fractional
-  bound whose conversion changes the interpolated value; `spectrum` rounds a
+  `crossings`, `measure`, `integrate`, `slew`, `period` and `spectrum` on a
+  `real` signal, and `delay` on a `real` trigger, take tick counts as numbers
+  because an interpolated time falls between ticks. `spectrum` of a clocked
+  word takes whole ticks, like `sample`. These queries report
+  `coordinate_precision` when a sample tick or a window bound loses precision
+  during conversion. For `measure` and `integrate`, this includes a fractional
+  bound whose conversion changes the interpolated value. `spectrum` rounds a
   fractional bound like any number, since it moves one grid point at most,
   and accepts a clock edge when its tick converts exactly to a floating-point
   time. Above 2^53 ticks, some ticks still convert exactly, including every
@@ -128,6 +127,7 @@ Options may come before or after the verb, written `--flag value` or
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--minus s \| --mean s] [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
+| `integrate --signal s [--times s] [--negate] [--start t0] [--end t1]` | what are the integral and average of a signal or product? | real variables | real plots |
 | `slew --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `period --signal s [--minus s \| --mean s] [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
 | `delay --trigger s --response s [--trigger-edge e] [--response-edge e] [--trigger-threshold v] [--response-threshold v] [--trigger-minus s \| --trigger-mean s] [--response-minus s \| --response-mean s] [--start t0] [--end t1] [--limit n]` | how long from a trigger edge to the next response edge? | one-bit signals, real variables, mixed | real transient plots |
@@ -308,6 +308,38 @@ away; the amounts are rounded once from the exact ones. `overshoot` and
 `undershoot` are `null`, and `reason` is `no_step` or `step_too_small` as for
 `slew`, when the window ends give no step; equal given levels are `no_step`.
 The key is absent without `--overshoot`.
+
+### Energy, charge and average power
+
+To measure the energy delivered by a supply and its average output power, multiply
+the supply current by its voltage. SPICE counts current entering the supply's
+positive terminal as positive. Use `--negate` to reverse the sign of `--signal`.
+Omit `--times` to integrate the current alone for supply charge.
+
+    wq integrate tran_ascii.raw --signal 'i(v1)' --times 'v(in)' --negate --end 5e-6
+
+On the committed transient fixture this gives 4.3232231559444765e-9 J and
+0.0008646446311888951 W. After the file and plot context, the fields are
+`signal`, `times` (the other signal or `null`), `negate`, `start`, `end`,
+`integral`, `integral_unit`, `average` and `average_unit`.
+
+Each factor varies linearly between its own samples. The window defaults to
+the range where every factor has samples. At each window edge and each
+interior sample of either factor, `integrate` interpolates both values. The
+product is quadratic on each resulting segment. For example, two signals
+that both rise linearly from 0 to 1 in one second have product `t²` and
+integral 1/3. The library integrates each segment exactly, sums the areas,
+and divides by duration for the average. JSON rounds each result once. At
+a point the integral is zero and the average is the signed instantaneous
+value. The library entry point is [`Waveform::integrate`](src/analog/integral.rs).
+
+On a rawfile `time` scale the declared variable kinds supply the units.
+Voltage times current gives J and W in either order. A current alone gives
+C and A, and a voltage gives V*s and V. Other recognized kinds are power,
+time, frequency, charge, capacitance, resistance, impedance and inductance.
+Products use `*` and squares use `^2`. An unknown kind, a different scale,
+or a VCD or FST trace gives `null` for both units. The numbers use the
+native scale in all cases, including ticks for VCD and FST.
 
 ### Transition time
 
@@ -1078,11 +1110,11 @@ exits nonzero:
 | 2 | `invalid_vcd`, `invalid_fst`, `invalid_raw` | the reader rejects the file |
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
-| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal; `ac` on a VCD or an FST file, or on a plot whose scale is not of kind `frequency`; `spectrum` on a file without a time scale, or with `--clock` on a rawfile |
-| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples; `spectrum` on logic values without `--clock`, or on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge, or `ac` reads a plot without samples |
+| 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, `--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal; `ac` on a VCD or an FST file, or on a plot whose scale is not of kind `frequency`; `spectrum` on a file without a time scale, or with `--clock` on a rawfile |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure`, `integrate` or `slew` on logic values; those or `period` on complex samples; `spectrum` on logic values without `--clock`, or on complex samples |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure`, `integrate` or `slew` window leaves the sampled range, `diff` has no range to compare, a `spectrum` window starts before the first sample or ends more than an interval past the last, or holds no clock edge, or `ac` reads a plot without samples |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows; or a `spectrum` word sampled on a clock is unknown at an edge |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period`, or a `spectrum` clock edge or window bound loses precision |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `integrate`, `slew` or `period`, or a `spectrum` clock edge or window bound loses precision |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order; or a `spectrum` record is constant, holds fewer than 16 or more than 1048576 points, or its given fundamental is not positive, at or above Nyquist, or too low for the taper, or its fundamental is too close to Nyquist for the chosen taper. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
@@ -1105,8 +1137,8 @@ manifest, the checks and the report are those of the library's
   whichever directory `wq` runs from; an absolute path is taken as it is.
   `trace_path` spells each path as it was resolved, so it carries the
   directory prefix of the manifest's own path on the command line.
-- **Digital checks** (`equals`, `no_x_z`) read a VCD or an FST trace and name
-  signals as `wq signals` spells them. **Analog checks** (`bounds`,
+- **Digital checks** (`equals`, `no_x_z`, `activity`) read a VCD or an FST
+  trace and name signals as `wq signals` spells them. **Analog checks** (`bounds`,
   `overshoot`, `settling`, `crossings`, `delay`, `mean`, `rms`) measure a
   real rawfile plot, and a pair when `with` names a second variable of the
   plot: `signal` minus `with`, or their mean with `"combine": "mean"`, as
@@ -1115,8 +1147,10 @@ manifest, the checks and the report are those of the library's
   or `to_combine`; a `combine` without its `with` is invalid. A failure
   record repeats `with` and `combine`, and its samples list both variables.
   **Frequency-response checks** (`gain`, `bandwidth`,
-  `phase_margin`) measure an AC plot with `wq ac`'s arithmetic, below.
-  **Timing checks** (`period`, `slew`, `margin`) are described below.
+  `phase_margin`, `gain_margin`, `unity_frequency`) measure an AC plot with
+  `wq ac`'s arithmetic, below.
+  **Timing checks** (`period`, `slew`, `margin`) and the **`activity`** check
+  are described below.
   **`diff`** compares with a reference file, whose `reference` path
   resolves like a target path. An unknown key, an unknown check kind or a
   value that makes no sense makes the manifest invalid.
@@ -1125,7 +1159,7 @@ manifest, the checks and the report are those of the library's
   the counterexample: `at`, `expected`, `actual` and the `window` it was
   found in, with up to `max_events` samples around it. An error carries a
   `reason` and a `message`. If the reader skipped a selected signal's values,
-  `diff`, `no_x_z` and `equals` record an `unsupported` error. This also
+  `diff`, `no_x_z`, `equals` and `activity` record an `unsupported` error. This also
   applies to the clock of an `equals` check. `pass` is `true` only when
   nothing failed, no check went unevaluated and at least one trace was found.
   The report includes `"nine_value":true` when any target or diff reference
@@ -1149,6 +1183,20 @@ The input is high by then, but with a 1 ms time constant the output has
 reached only 2.5 mV: `vout_follows` fails at the first sample of its window,
 and the record shows that sample and the next one.
 
+**Integral checks** use the same signed integral and average as `wq integrate`
+on a real rawfile plot or a real VCD or FST signal. Set `quantity` to
+`integral` (the default) or `average`. The optional `times`, `negate`,
+`start` and `end` match the command-line options. Supply at least one
+inclusive limit, `min` or `max`. A delivered energy budget of 5 nJ over
+the first 5 µs of the transient fixture is written as
+
+    {"id":"supply_budget","kind":"integral","signal":"i(v1)","times":"v(in)","negate":true,"end":5e-6,"max":5e-9}
+
+The check compares the exact result to each bound. A failure reports the
+rounded `actual`, the full measurement window, the `integration` options and a
+bounded sample of the original operands. A rounded `actual` can equal the
+limit it just crossed.
+
 **Frequency-response checks** read a plot whose scale is of kind
 `frequency`, as `wq ac` does: `signal` divided by `reference` when one is
 named, interpolated in the logarithm of frequency, with the phase
@@ -1169,16 +1217,26 @@ taken at and the complex samples either side of it:
   0 dB, under `loop_gain`: `inverted` (the default) for a response
   measured around a loop break, `direct` for one with the inversion
   removed, as [`wq ac` names them](#gain-bandwidth-and-stability-margins).
+- `gain_margin` is the gain margin in dB at the first phase crossover,
+  where the phase reaches the critical axis, under `loop_gain` as
+  `phase_margin` takes it: `gain_margin.db` as `wq ac` reports it.
+- `unity_frequency` is the frequency in Hz of the first crossing of 0 dB,
+  `phase_margin.unity_hz` as `wq ac` reports it. It takes `loop_gain` for
+  parity with `phase_margin`; the crossing does not depend on it.
 
 A measurement the sweep does not hold is an **error** with reason
-`unavailable` and exit status 1: a `gain` frequency outside the sweep, a
-`bandwidth` without both edges, or a `phase_margin` without a unity-gain
-crossing. A plot whose scale is not a frequency makes them `unsupported`,
-and a zero reference sample or a non-positive frequency `invalid_waveform`.
+`unavailable` and exit status 1, never a pass: a `gain` frequency outside
+the sweep, a `bandwidth` without both edges, a `phase_margin` or a
+`unity_frequency` without a unity-gain crossing, or a `gain_margin` without
+a phase crossover. A plot whose scale is not a frequency makes them
+`unsupported`, and a zero reference sample or a non-positive frequency
+`invalid_waveform`.
 
     { "id": "corner", "kind": "gain", "signal": "v(out)", "at": 159.15494309189535, "min": -3.2, "max": -2.8 }
     { "id": "band", "kind": "bandwidth", "signal": "v(out)", "reference": "v(in)", "min": 9e4, "max": 1.1e5 }
     { "id": "stable", "kind": "phase_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 45 }
+    { "id": "damped", "kind": "gain_margin", "signal": "v(fb)", "reference": "v(inj)", "min": 10 }
+    { "id": "fast", "kind": "unity_frequency", "signal": "v(fb)", "reference": "v(inj)", "min": 1e6 }
 
 **Timing checks** gate on the numbers of `wq period`, `wq slew` and
 `wq margin`, measured by the same code.
@@ -1225,6 +1283,45 @@ bound without a paired period, a cycle-to-cycle bound without two adjacent
 periods (when nothing else failed) and a `margin` window without a clean clock
 edge are errors. `margin` on a rawfile, frequency bounds without a time scale
 and `threshold` on a one-bit signal are `unsupported`.
+
+**The `activity` check** gates on the numbers of
+[`wq activity`](#switching-activity), measured by the same code, on a scalar or
+vector logic signal of a VCD or an FST trace. `start` and `end` are ticks,
+defaulting to the whole trace.
+
+    { "id": "gated", "kind": "activity", "signal": "top.gated_clk", "start": 100, "max_changes": 0 }
+    { "id": "exercised", "kind": "activity", "signal": "top.bus[7:0]", "min_bit_rising": 1, "min_bit_falling": 1, "max_x_dwell": 0 }
+
+It names at least one bound, and a value equal to its bound passes. A
+`min_changes` above `max_changes`, or `min_known_toggles` above
+`max_known_toggles`, makes the manifest invalid.
+
+| Bound | Holds | Reason when it does not |
+| ----- | ----- | ----------------------- |
+| `min_changes`, `max_changes` | value changes, zero-width ones included | `too_few_changes`, `too_many_changes` |
+| `max_zero_width` | changes replaced at their own tick | `too_many_zero_width` |
+| `min_known_toggles`, `max_known_toggles` | rising plus falling edges over every bit | `too_few_toggles`, `too_many_toggles` |
+| `min_distinct_values` | distinct values, counted as far as the bound, past 1024 too | `too_few_distinct_values` |
+| `min_bit_rising`, `min_bit_falling` | edges of each bit | `too_few_bit_rises`, `too_few_bit_falls` |
+| `max_x_dwell`, `max_z_dwell` | ticks each bit spends at `x`, at `z` | `x_dwell_too_long`, `z_dwell_too_long` |
+
+A failure carries `expected` and `actual`, and for a per-bit bound the `bit`,
+the least significant being 0. Records list the signal's bounds in the order
+of the table, then each bit's. The samples are writes of the signal, after the
+value held before them, including those replaced at their own tick: from the
+first change to the last for a maximum on changes or toggles, at the first
+zero-width change for `max_zero_width`, over the stretch that takes the bit's
+cumulative dwell above its bound, and over the window for a minimum. For a
+dwell failure, `at` is the start of that stretch and `actual` counts all ticks
+in the state across the requested window.
+
+`max_zero_width` sees only glitches without duration: a pulse one tick or more
+wide is two ordinary changes. A signal without a value is `x`, so `max_x_dwell`
+counts the time before its first write; a window without duration has no dwell.
+A `real` variable, an `event`, a variable whose values the reader skipped and a
+rawfile plot are `unsupported`. The check supports up to 65,536 bits per
+signal. Wider declarations produce an `unsupported` record. A reversed window
+or one past the last timestamp is an `invalid_window` error of the check.
 
 - **Limits.** The manifest bounds the report with `max_records` (1000),
   `max_counterexamples` per failing check on a trace (16) and `max_events`

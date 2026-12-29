@@ -224,6 +224,7 @@ dependencies = [
 name = "wavequery-wasm"
 version = "0.0.0"
 dependencies = [
+ "lz4_flex",
  "serde",
  "serde_json",
  "wavequery",

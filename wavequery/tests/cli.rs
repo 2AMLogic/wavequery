@@ -1877,12 +1877,16 @@ fn every_verb_runs_on_every_supported_combination() {
             "activity",
             "crossings",
             "measure",
+            "integrate",
             "slew",
             "spectrum",
             "ac",
         ] {
             let mut args = vec![verb, file.as_str()];
-            let analog = matches!(verb, "crossings" | "measure" | "slew" | "spectrum");
+            let analog = matches!(
+                verb,
+                "crossings" | "measure" | "integrate" | "slew" | "spectrum"
+            );
             if name.starts_with("multi_") && analog {
                 args.extend(["--plot", "2"].iter().copied());
             }
@@ -1897,7 +1901,7 @@ fn every_verb_runs_on_every_supported_combination() {
                 "crossings" => {
                     args.extend(["--signal", "v(in)", "--threshold", "0.5"].iter().copied())
                 }
-                "measure" | "slew" | "ac" | "spectrum" => {
+                "measure" | "integrate" | "slew" | "ac" | "spectrum" => {
                     args.extend(["--signal", "v(in)"].iter().copied())
                 }
                 _ => {}
@@ -1956,6 +1960,7 @@ fn every_verb_runs_on_every_supported_combination() {
             "0",
         ],
         vec!["measure", &file, "--signal", "top.monitor"],
+        vec!["integrate", &file, "--signal", "top.monitor"],
         vec!["slew", &file, "--signal", "top.monitor"],
         vec![
             "delay",
@@ -6383,5 +6388,148 @@ fn an_event_window_of_a_pair_stays_inside_its_overlap() {
         ],
         1,
         "invalid_window",
+    );
+}
+
+#[test]
+fn integrate_reports_supply_charge_against_ngspice_integ() {
+    // ngspice-47: ngspice -b tests/fixtures/tran.cir prints six significant digits.
+    let reference = -4.48985e-9;
+    for encoding in ["ascii", "binary"] {
+        let file = fixture(&format!("tran_{encoding}.raw"));
+        let args = ["integrate", &file, "--signal", "i(v1)", "--end", "5e-6"];
+        let (_, signed) = ok(&args);
+        assert_eq!(signed["average_unit"], "A");
+        assert_eq!(signed["integral_unit"], "C");
+        let charge = signed["integral"].as_f64().unwrap();
+        assert!(
+            (charge - reference).abs() <= 5e-15,
+            "{charge} vs {reference}"
+        );
+        let (_, delivered) = ok(&with(&args, &["--negate"]));
+        assert_eq!(delivered["integral"], -charge);
+        assert_eq!(delivered["average"], -signed["average"].as_f64().unwrap());
+    }
+}
+
+#[test]
+fn integrate_reports_the_selected_raw_kinds_and_a_fixed_shape() {
+    use Sample::Real;
+    let file = Scratch::write(
+        "ramp.raw",
+        raw_file(
+            "Transient",
+            &[
+                ("axis", "time"),
+                ("rail", "voltage"),
+                ("rail", "current"),
+                ("other", "unknown"),
+            ],
+            &[
+                vec![Real(0.), Real(0.), Real(0.), Real(2.)],
+                vec![Real(1.), Real(2.), Real(-3.), Real(4.)],
+            ],
+            false,
+        ),
+    );
+    let path = file.arg();
+    let args = [
+        "integrate",
+        &path,
+        "--signal",
+        "#2",
+        "--times",
+        "#1",
+        "--negate",
+    ];
+    let (line, parsed) = ok(&args);
+    assert_eq!(
+        line,
+        format!(
+            concat!(
+                r#"{{"format":"raw","file":"{}","plot":{{"index":0,"plotname":"Transient"}},"scale":{{"name":"axis","kind":"time"}},"#,
+                r#""signal":"rail","times":"rail","negate":true,"start":0.0,"end":1.0,"integral":2.0,"integral_unit":"J","average":2.0,"average_unit":"W"}}"#,
+                "\n"
+            ),
+            path
+        )
+    );
+    assert_eq!(parsed["average"], 2.0);
+    let (_, swapped) = ok(&["integrate", &path, "--signal", "#1", "--times", "#2"]);
+    assert_eq!(swapped["average_unit"], "W");
+    assert_eq!(swapped["average"], -2.0);
+    let (_, volt) = ok(&[
+        "integrate",
+        &path,
+        "--signal",
+        "#1",
+        "--start",
+        "0.5",
+        "--end",
+        "0.5",
+    ]);
+    assert_eq!(volt["integral_unit"], "V*s");
+    assert_eq!(volt["average_unit"], "V");
+    assert_eq!(volt["integral"], 0.0);
+    assert_eq!(volt["average"], 1.0);
+    for args in [
+        vec!["integrate", &path, "--signal", "other"],
+        vec!["integrate", &path, "--signal", "#2", "--times", "other"],
+        vec!["integrate", &path, "--signal", "other", "--times", "#1"],
+    ] {
+        let (_, unknown) = ok(&args);
+        assert_eq!(unknown.get("integral_unit"), Some(&Value::Null));
+        assert_eq!(unknown.get("average_unit"), Some(&Value::Null));
+    }
+    let dc = fixture("dc_ascii.raw");
+    let (_, swept) = ok(&["integrate", &dc, "--signal", "v(in)", "--times", "i(v1)"]);
+    assert_eq!(swept["integral_unit"], Value::Null);
+    assert_eq!(swept["average_unit"], Value::Null);
+}
+
+#[test]
+fn integrate_reads_real_vcd_and_fst_in_ticks_and_retains_typed_errors() {
+    for extension in ["vcd", "fst"] {
+        let file = fixture(&format!("fst/counter_one_cycle.{extension}"));
+        let args = ["integrate", &file, "--signal", "top.monitor"];
+        let (_, doc) = ok(&with(&args, &["--start", "1.25", "--end", "1.25"]));
+        assert_eq!(doc["average"], -9.3125);
+        assert_eq!(doc["integral"], 0.0);
+        assert_eq!(doc["integral_unit"], Value::Null);
+        assert_eq!(doc["average_unit"], Value::Null);
+        err(
+            &with(&args, &["--times", "top.clk"]),
+            1,
+            "not_a_real_signal",
+        );
+        err(&with(&args, &["--end", "6"]), 1, "invalid_window");
+        err(
+            &with(&args, &["--end", "1", "--start", "2"]),
+            1,
+            "invalid_window",
+        );
+    }
+    let ac = fixture("ac_binary.raw");
+    err(
+        &["integrate", &ac, "--signal", "v(out)"],
+        1,
+        "complex_signal",
+    );
+    let repeated = Scratch::write(
+        "repeated.raw",
+        raw_file(
+            "Transient",
+            &[("t", "time"), ("i", "current")],
+            &[
+                vec![Sample::Real(1.), Sample::Real(0.)],
+                vec![Sample::Real(1.), Sample::Real(1.)],
+            ],
+            true,
+        ),
+    );
+    err(
+        &["integrate", &repeated.arg(), "--signal", "i"],
+        1,
+        "invalid_waveform",
     );
 }

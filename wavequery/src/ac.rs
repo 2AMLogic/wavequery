@@ -152,6 +152,8 @@ pub struct PhaseCrossover {
     pub db: f64,
     /// The signed gain margin in dB: the negative of `db`.
     pub gain_margin_db: f64,
+    /// The index of the lower of the two samples the crossover lies between.
+    pub segment: usize,
 }
 
 /// Why a measurement is unavailable from the sweep.
@@ -620,6 +622,7 @@ impl<'a> Response<'a> {
                     edge,
                     db,
                     gain_margin_db: -db,
+                    segment,
                 });
             }
         }

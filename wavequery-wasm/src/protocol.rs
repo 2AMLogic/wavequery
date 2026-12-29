@@ -1,11 +1,15 @@
 //! Delimited stdin request protocol (`===KEY===\n...`) and a pure-`std` base64
 //! decoder, so binary SPICE `.raw` files travel as text next to UTF-8 payloads
-//! (VCD, ASCII SPICE `.raw`) without another dependency.
+//! (VCD, ASCII SPICE `.raw`) without another dependency. FST is binary and
+//! travels the same way.
+
+use wavequery::fst::is_fst;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatHint {
     Auto,
     Vcd,
+    Fst,
     SpiceRaw,
 }
 
@@ -122,6 +126,7 @@ impl Request {
                             format = match text {
                                 "auto" => FormatHint::Auto,
                                 "vcd" => FormatHint::Vcd,
+                                "fst" => FormatHint::Fst,
                                 "spice_raw" | "raw" => FormatHint::SpiceRaw,
                                 other => return Err(format!("unknown format '{other}'")),
                             };
@@ -238,6 +243,10 @@ fn decode_payload(bytes: &[u8], encoding: Encoding) -> Result<Vec<u8>, String> {
 }
 
 pub fn sniff_format(bytes: &[u8]) -> FormatHint {
+    // FST is binary, so its header is matched before any whitespace is skipped.
+    if is_fst(bytes) {
+        return FormatHint::Fst;
+    }
     let start = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())

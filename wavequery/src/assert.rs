@@ -33,6 +33,7 @@
 //!     { "id": "clock", "kind": "period", "signal": "top.clk", "min_freq_hz": 9e7, "max_cycle_to_cycle_jitter": 1 },
 //!     { "id": "edges", "kind": "slew", "signal": "v(out)", "low": 0.0, "high": 1.0, "max": 2e-9 },
 //!     { "id": "captured", "kind": "margin", "signal": "top.d", "clock": "top.clk", "min_setup": 2, "min_hold": 1 },
+//!     { "id": "gated", "kind": "activity", "signal": "top.gated_clk", "max_changes": 0, "max_x_dwell": 0 },
 //!     { "id": "golden", "kind": "diff", "reference": "golden/tran.raw", "signals": ["v(out)"], "abs_tol": 1e-3 }
 //!   ]
 //! }
@@ -45,7 +46,8 @@
 //!   plot. A relative target path, like a relative `diff` `reference`, is
 //!   taken from the working directory, or from the directory
 //!   [`Manifest::run_in`] names.
-//! - **Digital checks** (`equals`, `no_x_z`) need a VCD or an FST trace. A
+//! - **Digital checks** (`equals`, `no_x_z`, `activity`) need a VCD or an FST
+//!   trace. A
 //!   signal of either is
 //!   named as [`crate::diff`] names it: `top.clk`, `top.bus[7:0]`. A value is
 //!   a four-state literal; a short literal is extended on the left as in VCD.
@@ -66,6 +68,11 @@
 //!   repeats `with` and `combine`, and its samples list both variables. A
 //!   `delay` record with a pair on either side also names the response in
 //!   `to_signal`, `to_with` and `to_combine`.
+//! - `integral` bounds the signed area of `signal`, or its time average
+//!   with `"quantity": "average"`. `times` names an optional second factor
+//!   and `negate` reverses the first signal. The check accepts real rawfile,
+//!   VCD and FST signals. [`Waveform::integrate`] integrates exactly and
+//!   the inclusive `min` and `max` limits apply before reporting rounds.
 //! - **Timing checks** (`period`, `slew`, `margin`) share their measurement
 //!   with the `wq` verbs of the same name, so a check decides on the numbers
 //!   the verb prints. `period` and `slew` read real rawfile plots and real
@@ -96,15 +103,28 @@
 //!   so one inside a required interval fails. With no later change, hold
 //!   holds when the trace extends at least `min_hold` past the edge and is
 //!   `hold_unobserved` otherwise.
-//! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`) need
-//!   a rawfile plot with a frequency scale, an AC sweep, and measure the
-//!   signal divided by `reference` with [`crate::ac`]: `gain` is in dB at `at`
-//!   Hz, the lowest sampled frequency by default; `bandwidth` is the width in
-//!   Hz between the half-power edges around the peak of the sweep;
-//!   `phase_margin` is in degrees at the first unity-gain crossing, under the
-//!   `loop_gain` convention. A measurement the sweep does not hold is an
+//! - **Frequency-response checks** (`gain`, `bandwidth`, `phase_margin`,
+//!   `gain_margin`, `unity_frequency`) need a rawfile plot with a frequency
+//!   scale, an AC sweep, and measure the signal divided by `reference` with
+//!   [`crate::ac`]: `gain` is in dB at `at` Hz, the lowest sampled frequency
+//!   by default; `bandwidth` is the width in Hz between the half-power edges
+//!   around the peak of the sweep; `phase_margin` is in degrees at the first
+//!   unity-gain crossing, `gain_margin` in dB at the first phase crossover
+//!   and `unity_frequency` in Hz at the first unity-gain crossing, each under
+//!   the `loop_gain` convention. A measurement the sweep does not hold is an
 //!   error, `unavailable`: a frequency outside the sweep, an edge outside it,
 //!   or no crossing.
+//! - `activity` bounds the switching activity of a logic signal as
+//!   [`crate::activity::summarize`] measures it, over `[start, end]` ticks:
+//!   see [`Check::Activity`] for the bounds and the failure reasons. A
+//!   failure carries the count or ticks as `actual`, the `bit` of a per-bit
+//!   bound, and writes of the signal, those replaced at their own tick
+//!   included: for a maximum on changes or toggles from the first change to
+//!   the last, for `max_zero_width` at the first zero-width change, for a
+//!   dwell bound over the stretch that takes the bit's cumulative dwell
+//!   above its bound, and for a minimum over the whole window. A window
+//!   without duration has no dwell. An `event`, a `real`, a skipped variable
+//!   or a signal wider than 65,536 bits is an `unsupported` error.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -173,6 +193,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+mod activity;
+mod sampled;
 mod timing;
 
 /// The default [`Manifest::max_events`].
@@ -262,8 +284,19 @@ pub enum PlotSelector {
     Name(String),
 }
 
-/// What one assertion checks. Digital checks and `margin` need a VCD or FST
-/// trace, analog checks a real rawfile plot, and `period`, `slew` and `diff`
+/// Which result of an integration is held to the assertion's limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegralQuantity {
+    /// Signed area over the window.
+    #[default]
+    Integral,
+    /// Time average, or the instantaneous value in a point window.
+    Average,
+}
+
+/// What one assertion checks. Digital checks, `margin` and `activity` need a
+/// VCD or FST trace, analog checks a real rawfile plot, and `integral`, `period`, `slew` and `diff`
 /// read both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -495,6 +528,28 @@ pub enum Check {
         #[serde(default)]
         end: Option<f64>,
     },
+    /// The signed integral or average of a real signal or product lies
+    /// between the inclusive limits. At least one limit is required.
+    Integral {
+        /// First signal of the integrand.
+        signal: String,
+        /// Optional second factor.
+        times: Option<String>,
+        /// Negate the first signal before integration.
+        #[serde(default)]
+        negate: bool,
+        /// Check the integral by default, or the average.
+        #[serde(default)]
+        quantity: IntegralQuantity,
+        /// Least allowed value.
+        min: Option<f64>,
+        /// Greatest allowed value.
+        max: Option<f64>,
+        /// First coordinate, defaulting to the start of the sampled overlap.
+        start: Option<f64>,
+        /// Last coordinate, defaulting to the end of the sampled overlap.
+        end: Option<f64>,
+    },
     /// The gain of a frequency response in dB at `at` Hz, the lowest
     /// sampled frequency when absent, lies between `min` and `max`. At least
     /// one bound is named.
@@ -548,6 +603,47 @@ pub enum Check {
         #[serde(default)]
         min: Option<f64>,
         /// The greatest allowed phase margin in degrees.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// The gain margin of a loop gain in dB, at its first phase crossover
+    /// where the phase reaches the critical axis, lies between `min` and
+    /// `max`. At least one bound is named.
+    GainMargin {
+        /// The rawfile variable, the response of the loop.
+        signal: String,
+        /// The rawfile variable the signal is divided by, the stimulus of
+        /// the loop; the signal is taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The sign convention of the loop gain. `inverted` when absent.
+        #[serde(default)]
+        loop_gain: Option<LoopGain>,
+        /// The least allowed gain margin in dB.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed gain margin in dB.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+    /// The unity-gain frequency of a loop gain in Hz, at its first crossing
+    /// of 0 dB, lies between `min` and `max`. At least one bound is named.
+    UnityFrequency {
+        /// The rawfile variable, the response of the loop.
+        signal: String,
+        /// The rawfile variable the signal is divided by, the stimulus of
+        /// the loop; the signal is taken alone when absent.
+        #[serde(default)]
+        reference: Option<String>,
+        /// The sign convention of the loop gain, accepted as `phase_margin`
+        /// takes it: the crossing does not depend on it. `inverted` when
+        /// absent.
+        #[serde(default)]
+        loop_gain: Option<LoopGain>,
+        /// The least allowed unity-gain frequency in Hz.
+        #[serde(default)]
+        min: Option<f64>,
+        /// The greatest allowed unity-gain frequency in Hz.
         #[serde(default)]
         max: Option<f64>,
     },
@@ -705,6 +801,63 @@ pub enum Check {
         #[serde(default)]
         min_hold: Option<u64>,
     },
+    /// The switching activity of a logic signal of a VCD or an FST trace,
+    /// scalar or vector, over the closed window `[start, end]`, as
+    /// [`crate::activity::summarize`] and `wq activity` measure it. At least
+    /// one bound is named, and a value equal to its bound holds. A `real`
+    /// variable, an `event`, a skipped variable, or a signal wider than
+    /// 65,536 bits cannot be checked. A window that is reversed or ends past
+    /// the last timestamp is an error of the check, not of the manifest.
+    ///
+    /// Bounds of the signal are reported first, in the order below, then
+    /// those of each bit from the least significant, as `bit` numbers it.
+    /// The reasons are `too_few_changes`, `too_many_changes`,
+    /// `too_many_zero_width`, `too_few_toggles`, `too_many_toggles`,
+    /// `too_few_distinct_values`, `too_few_bit_rises`, `too_few_bit_falls`,
+    /// `x_dwell_too_long` and `z_dwell_too_long`.
+    Activity {
+        /// The signal, by its VCD path.
+        signal: String,
+        /// The first tick of the window. Zero when absent.
+        #[serde(default)]
+        start: Option<u64>,
+        /// The last tick of the window. The last timestamp when absent.
+        #[serde(default)]
+        end: Option<u64>,
+        /// The least allowed number of value changes.
+        #[serde(default)]
+        min_changes: Option<u64>,
+        /// The greatest allowed number of value changes.
+        #[serde(default)]
+        max_changes: Option<u64>,
+        /// The greatest allowed number of zero-width changes: values another
+        /// change at the same tick replaced. A pulse one tick or more wide
+        /// is not one.
+        #[serde(default)]
+        max_zero_width: Option<u64>,
+        /// The least allowed rising plus falling edges over every bit.
+        #[serde(default)]
+        min_known_toggles: Option<u64>,
+        /// The greatest allowed rising plus falling edges over every bit.
+        #[serde(default)]
+        max_known_toggles: Option<u64>,
+        /// The least allowed number of distinct values observed.
+        #[serde(default)]
+        min_distinct_values: Option<u64>,
+        /// The least allowed changes from `0` to `1` of every bit.
+        #[serde(default)]
+        min_bit_rising: Option<u64>,
+        /// The least allowed changes from `1` to `0` of every bit.
+        #[serde(default)]
+        min_bit_falling: Option<u64>,
+        /// The most ticks any bit may spend at `x`, the time before its
+        /// first value included.
+        #[serde(default)]
+        max_x_dwell: Option<u64>,
+        /// The most ticks any bit may spend at `z`.
+        #[serde(default)]
+        max_z_dwell: Option<u64>,
+    },
     /// A trace agrees with a reference file within the tolerances.
     Diff {
         /// The reference trace. A relative path resolves as a [`Target::Files`]
@@ -740,13 +893,17 @@ impl Check {
             Self::Delay { .. } => "delay",
             Self::Mean { .. } => "mean",
             Self::Rms { .. } => "rms",
+            Self::Integral { .. } => "integral",
             Self::Gain { .. } => "gain",
             Self::Bandwidth { .. } => "bandwidth",
             Self::PhaseMargin { .. } => "phase_margin",
+            Self::GainMargin { .. } => "gain_margin",
+            Self::UnityFrequency { .. } => "unity_frequency",
             Self::Diff { .. } => "diff",
             Self::Period { .. } => "period",
             Self::Slew { .. } => "slew",
             Self::Margin { .. } => "margin",
+            Self::Activity { .. } => "activity",
         }
     }
 
@@ -754,7 +911,11 @@ impl Check {
     fn is_frequency(&self) -> bool {
         matches!(
             self,
-            Self::Gain { .. } | Self::Bandwidth { .. } | Self::PhaseMargin { .. }
+            Self::Gain { .. }
+                | Self::Bandwidth { .. }
+                | Self::PhaseMargin { .. }
+                | Self::GainMargin { .. }
+                | Self::UnityFrequency { .. }
         )
     }
 
@@ -817,14 +978,18 @@ impl Check {
                 end,
                 ..
             } => (Subject::new(signal, with, combine), start, end),
-            Self::Equals { .. }
+            Self::Integral { .. }
+            | Self::Equals { .. }
             | Self::NoXz { .. }
             | Self::Gain { .. }
             | Self::Bandwidth { .. }
             | Self::PhaseMargin { .. }
+            | Self::GainMargin { .. }
+            | Self::UnityFrequency { .. }
             | Self::Period { .. }
             | Self::Slew { .. }
             | Self::Margin { .. }
+            | Self::Activity { .. }
             | Self::Diff { .. } => return None,
         };
         Some((subject, *start, *end))
@@ -854,13 +1019,17 @@ impl Check {
             | Self::Settling { signal, .. }
             | Self::Crossings { signal, .. }
             | Self::Mean { signal, .. }
+            | Self::Integral { signal, .. }
             | Self::Rms { signal, .. }
             | Self::Gain { signal, .. }
             | Self::Bandwidth { signal, .. }
             | Self::PhaseMargin { signal, .. }
+            | Self::GainMargin { signal, .. }
+            | Self::UnityFrequency { signal, .. }
             | Self::Period { signal, .. }
             | Self::Slew { signal, .. }
-            | Self::Margin { signal, .. } => Some(signal),
+            | Self::Margin { signal, .. }
+            | Self::Activity { signal, .. } => Some(signal),
             Self::Delay { from, .. } => Some(from),
             Self::Diff { .. } => None,
         }
@@ -1079,7 +1248,19 @@ impl Manifest {
                 ordered(id, *start, *end)
             }
             Check::NoXz { start, end, .. } => ordered(id, *start, *end),
-            Check::Bounds {
+            Check::Integral {
+                times: Some(name), ..
+            } if name.is_empty() => {
+                Err(invalid(format!("assertion `{id}`: `times` names a signal")))
+            }
+            Check::Integral {
+                min,
+                max,
+                start,
+                end,
+                ..
+            }
+            | Check::Bounds {
                 min,
                 max,
                 start,
@@ -1168,12 +1349,14 @@ impl Manifest {
                 }
                 value_bounds(id, *min, *max)
             }
-            Check::Bandwidth { min, max, .. } | Check::PhaseMargin { min, max, .. } => {
-                value_bounds(id, *min, *max)
-            }
+            Check::Bandwidth { min, max, .. }
+            | Check::PhaseMargin { min, max, .. }
+            | Check::GainMargin { min, max, .. }
+            | Check::UnityFrequency { min, max, .. } => value_bounds(id, *min, *max),
             Check::Period { .. } | Check::Slew { .. } | Check::Margin { .. } => {
                 timing::validate(id, check)
             }
+            Check::Activity { .. } => activity::validate(id, check),
             Check::Diff {
                 signals,
                 abs_tol,
@@ -1328,6 +1511,18 @@ pub struct Response {
     pub to_combine: Option<Combine>,
 }
 
+/// The operands and result selected by an integral assertion, alongside
+/// the first operand in [`Failure::signal`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IntegratedSignal {
+    /// Second factor, when requested.
+    pub times: Option<String>,
+    /// Whether the first operand was negated.
+    pub negate: bool,
+    /// Which result exceeded its limits.
+    pub quantity: IntegralQuantity,
+}
+
 /// One counterexample: the coordinate where an assertion did not hold, what it
 /// expected and what it measured, and a slice of the signal around it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1340,6 +1535,10 @@ pub struct Failure {
     pub assertion: String,
     /// The signal that did not hold.
     pub signal: Option<String>,
+    /// The bit whose bound an `activity` check missed, the least significant
+    /// being 0; absent for every other failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit: Option<usize>,
     /// The second signal of the pair `signal` was combined with; absent
     /// for one signal.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1353,6 +1552,9 @@ pub struct Failure {
     /// trigger.
     #[serde(flatten)]
     pub response: Option<Box<Response>>,
+    /// The integrand and quantity of an integral check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Box<IntegratedSignal>>,
     /// What did not hold.
     pub reason: Violation,
     /// The coordinate of the counterexample.
@@ -1443,6 +1645,26 @@ pub enum Violation {
     /// The trace ends before the required hold time of a clock edge is over,
     /// with no data change seen.
     HoldUnobserved,
+    /// Fewer value changes than required.
+    TooFewChanges,
+    /// More value changes than allowed.
+    TooManyChanges,
+    /// More zero-width changes than allowed.
+    TooManyZeroWidth,
+    /// Fewer rising and falling edges than required.
+    TooFewToggles,
+    /// More rising and falling edges than allowed.
+    TooManyToggles,
+    /// Fewer distinct values than required.
+    TooFewDistinctValues,
+    /// A bit rose fewer times than required.
+    TooFewBitRises,
+    /// A bit fell fewer times than required.
+    TooFewBitFalls,
+    /// A bit was `x` for longer than allowed.
+    XDwellTooLong,
+    /// A bit was `z` for longer than allowed.
+    ZDwellTooLong,
 }
 
 /// What went wrong.
@@ -1535,8 +1757,8 @@ pub enum Sample {
     Real(f64),
     /// A complex sample.
     Complex(f64, f64),
-    /// A number of crossings, or a width.
-    Count(usize),
+    /// An integer count, width, or duration in ticks.
+    Count(u64),
 }
 
 impl Serialize for Sample {
@@ -1544,7 +1766,7 @@ impl Serialize for Sample {
         match self {
             Self::Logic(text) => serializer.serialize_str(text),
             Self::Real(value) => Number(*value).serialize(serializer),
-            Self::Count(count) => serializer.serialize_u64(*count as u64),
+            Self::Count(count) => serializer.serialize_u64(*count),
             Self::Complex(re, im) => {
                 let mut parts = serializer.serialize_struct("Complex", 2)?;
                 parts.serialize_field("re", &Number(*re))?;
@@ -2096,9 +2318,11 @@ impl Frame<'_> {
             plot_index: self.plot,
             assertion: self.assertion.to_owned(),
             signal: Some(signal.to_owned()),
+            bit: None,
             with: None,
             combine: None,
             response: None,
+            integration: None,
             reason,
             at: None,
             expected: None,
@@ -2190,9 +2414,11 @@ fn evaluate(
             match check {
                 Check::Diff { .. } => reference_diff(&frame, check, unit, references),
                 Check::Equals { .. } | Check::NoXz { .. } => four_state_check(&frame, trace, check),
-                Check::Period { .. } => timing::period(&frame, timing::Input::Vcd(trace), check),
-                Check::Slew { .. } => timing::slew(&frame, timing::Input::Vcd(trace), check),
+                Check::Integral { .. } => sampled::integral(&frame, sampled::Input::Vcd(trace), check).unwrap_or_else(Outcome::Errored),
+                Check::Period { .. } => timing::period(&frame, sampled::Input::Vcd(trace), check),
+                Check::Slew { .. } => timing::slew(&frame, sampled::Input::Vcd(trace), check),
                 Check::Margin { .. } => timing::margin(&frame, trace, check),
+                Check::Activity { .. } => activity::activity(&frame, trace, check),
                 _ if check.is_frequency() => Outcome::Errored(frame.fault(
                     check.signal(),
                     Problem::Unsupported,
@@ -2216,13 +2442,23 @@ fn evaluate(
         Unit::Raw { plot, .. } => match check {
             Check::Diff { .. } => reference_diff(&frame, check, unit, references),
             _ if check.is_frequency() => frequency(&frame, plot, check),
-            Check::Period { .. } => timing::period(&frame, timing::Input::Raw(plot), check),
-            Check::Slew { .. } => timing::slew(&frame, timing::Input::Raw(plot), check),
+            Check::Integral { .. } => sampled::integral(&frame, sampled::Input::Raw(plot), check)
+                .unwrap_or_else(Outcome::Errored),
+            Check::Period { .. } => timing::period(&frame, sampled::Input::Raw(plot), check),
+            Check::Slew { .. } => timing::slew(&frame, sampled::Input::Raw(plot), check),
             Check::Margin { .. } => Outcome::Errored(frame.fault(
                 check.signal(),
                 Problem::Unsupported,
                 format!(
                     "`margin` needs a VCD or an FST trace; {} is a rawfile plot",
+                    frame.place()
+                ),
+            )),
+            Check::Activity { .. } => Outcome::Errored(frame.fault(
+                check.signal(),
+                Problem::Unsupported,
+                format!(
+                    "`activity` needs a VCD or an FST trace; {} is a rawfile plot",
                     frame.place()
                 ),
             )),
@@ -3291,8 +3527,8 @@ impl<'a, 'f> Analog<'a, 'f> {
         let count = hits.len();
         let counted = |reason: Violation, bound: usize, at: Option<f64>| {
             let mut failure = self.failure(&real, reason);
-            failure.expected = Some(Sample::Count(bound));
-            failure.actual = Some(Sample::Count(count));
+            failure.expected = Some(Sample::Count(bound as u64));
+            failure.actual = Some(Sample::Count(count as u64));
             if let Some(at) = at {
                 self.point_evidence(&mut failure, &real, span, at);
             } else {
@@ -3712,6 +3948,8 @@ fn unavailable(
         ("bandwidth", Reason::BelowSweep) => format!("`bandwidth` needs a half-power edge below the peak of `{signal}`, but {sweep} starts above the level"),
         ("bandwidth", Reason::AboveSweep) => format!("`bandwidth` needs a half-power edge above the peak of `{signal}`, but {sweep} ends above the level"),
         ("phase_margin", Reason::NoUnityCrossing) => format!("`phase_margin` needs a crossing of 0 dB, but `{signal}` has none in {sweep}"),
+        ("gain_margin", Reason::NoPhaseCrossover) => format!("`gain_margin` needs a crossing of the critical phase, but `{signal}` has none in {sweep}"),
+        ("unity_frequency", Reason::NoUnityCrossing) => format!("`unity_frequency` needs a crossing of 0 dB, but `{signal}` has none in {sweep}"),
         (_, reason) => format!("`{name}` cannot measure `{signal}`: {}", reason.name()),
     }
 }
@@ -3735,6 +3973,20 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
             ..
         }
         | Check::PhaseMargin {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        }
+        | Check::GainMargin {
+            signal,
+            reference,
+            min,
+            max,
+            ..
+        }
+        | Check::UnityFrequency {
             signal,
             reference,
             min,
@@ -3789,6 +4041,14 @@ fn frequency(frame: &Frame, plot: &Plot, check: &Check) -> Outcome {
             .unity_crossings(loop_gain.unwrap_or_default())
             .next()
             .map(|crossing| (crossing.phase_margin_deg, crossing.at, crossing.segment))
+            .ok_or(Reason::NoUnityCrossing),
+        Check::GainMargin { loop_gain, .. } => response
+            .phase_crossover(loop_gain.unwrap_or_default())
+            .map(|crossover| (crossover.gain_margin_db, crossover.at, crossover.segment)),
+        Check::UnityFrequency { loop_gain, .. } => response
+            .unity_crossings(loop_gain.unwrap_or_default())
+            .next()
+            .map(|crossing| (crossing.at, crossing.at, crossing.segment))
             .ok_or(Reason::NoUnityCrossing),
         _ => unreachable!("a frequency check"),
     };
@@ -3956,8 +4216,8 @@ fn diff_vcd_traces(
         .map(|mismatch| {
             let mut failure = frame.failure(&mismatch.signal, Violation::ReferenceMismatch);
             if let VcdMismatchKind::Width { expected, actual } = mismatch.kind {
-                failure.expected = Some(Sample::Count(expected));
-                failure.actual = Some(Sample::Count(actual));
+                failure.expected = Some(Sample::Count(expected as u64));
+                failure.actual = Some(Sample::Count(actual as u64));
             }
             if let Some(interval) = mismatch.window {
                 failure.at = Some(coordinate(interval.start));

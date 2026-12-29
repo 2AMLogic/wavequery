@@ -2489,6 +2489,26 @@ fn both_loop_gain_conventions_deserialize_and_the_default_is_inverted() {
         panic!("a phase_margin check")
     };
     assert_eq!(*loop_gain, None);
+    let manifest: Manifest = r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [
+        {"id": "gm", "kind": "gain_margin", "signal": "s", "min": 6.0},
+        {"id": "fu", "kind": "unity_frequency", "signal": "s", "loop_gain": "direct", "max": 1e6}
+    ]}"#
+    .parse()
+    .unwrap();
+    let [Check::GainMargin {
+        loop_gain: first,
+        max,
+        ..
+    }, Check::UnityFrequency {
+        loop_gain: second,
+        min,
+        ..
+    }] = [&manifest.assertions[0].check, &manifest.assertions[1].check]
+    else {
+        panic!("a gain_margin and a unity_frequency check")
+    };
+    assert_eq!((*first, *max), (None, None));
+    assert_eq!((*second, *min), (Some(LoopGain::Direct), None));
 }
 
 #[test]
@@ -2679,6 +2699,18 @@ fn malformed_manifests_are_rejected_with_a_diagnostic() {
         (
             r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "phase_margin", "signal": "s", "min": "45"}]}"#,
             "invalid type",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "gain_margin", "signal": "s", "min": 6.0, "max": 3.0}]}"#,
+            "is above `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "unity_frequency", "signal": "s"}]}"#,
+            "at least one of `min` and `max`",
+        ),
+        (
+            r#"{"targets": [{"source": "files", "paths": ["a"]}], "assertions": [{"id": "a", "kind": "unity_frequency", "signal": "s", "loop_gain": "sideways", "min": 1e6}]}"#,
+            "unknown variant `sideways`, expected `inverted` or `direct`",
         ),
     ];
     for (text, expected) in cases {
@@ -3324,6 +3356,54 @@ fn resonant(f: f64) -> (f64, f64) {
     )
 }
 
+/// The poles of [`three_pole_loop`], in Hz.
+const POLES: [f64; 3] = [1e3, 1e6, 1e7];
+
+/// A loop gain measured around a break with three poles and a DC gain of
+/// 1000: `-1000 / Π(1 + jf/pole)` over [`POLES`].
+fn three_pole_loop(f: f64) -> (f64, f64) {
+    let (mut re, mut im) = (1.0, 0.0);
+    for pole in POLES {
+        let (next_re, next_im) = (re - im * f / pole, im + re * f / pole);
+        re = next_re;
+        im = next_im;
+    }
+    let norm = re * re + im * im;
+    (-1000.0 * re / norm, 1000.0 * im / norm)
+}
+
+/// The margins of [`three_pole_loop`] in closed form: the unity-gain
+/// frequency in Hz, the phase margin in degrees, the phase crossover in Hz
+/// and the gain margin in dB.
+fn three_pole_margins() -> (f64, f64, f64, f64) {
+    let [a, b, c] = POLES;
+    // The denominator's imaginary part, (1/a + 1/b + 1/c)·f − f³/(abc),
+    // vanishes at f² = ab + ac + bc; its real part there is 1 − (ab + ac +
+    // bc)(a + b + c)/(abc), and the gain margin is that over the DC gain.
+    let sum = a * b + a * c + b * c;
+    let crossover = sum.sqrt();
+    let gain_margin = 20.0 * ((1.0 - sum * (a + b + c) / (a * b * c)).abs() / 1000.0).log10();
+    // The denominator's magnitude squared is Π(1 + (f/pole)²).
+    let magnitude = |f: f64| {
+        POLES
+            .iter()
+            .map(|pole| 1.0 + (f / pole).powi(2))
+            .product::<f64>()
+    };
+    let (mut low, mut high) = (a, 1e9);
+    while high / low > 1.0 + 1e-12 {
+        let mid = (low * high).sqrt();
+        if magnitude(mid) > 1e6 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let unity = (low * high).sqrt();
+    let lag: f64 = POLES.iter().map(|pole| (unity / pole).atan()).sum();
+    (unity, 180.0 - lag.to_degrees(), crossover, gain_margin)
+}
+
 fn values(failure: &Failure) -> (f64, f64, f64) {
     (
         at(failure),
@@ -3658,6 +3738,253 @@ fn frequency_checks_hold_at_the_limits_of_a_sweep() {
             end: Time::Real(4.0)
         })
     );
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_bound_the_margins_of_a_three_pole_loop() {
+    let dir = TempDir::new();
+    let points = unity_input(1e2, 1e9, 100, three_pole_loop);
+    let raw = dir.write("loop.raw", ac_text(&points));
+    let (unity, _, crossover, gain_margin) = three_pole_margins();
+    let report = run(&json!({
+        "targets": files(&[&raw]),
+        "assertions": [
+            { "id": "room", "kind": "gain_margin", "signal": "v(out)", "min": gain_margin - 1.0 },
+            { "id": "tight", "kind": "gain_margin", "signal": "v(out)", "min": gain_margin + 1.0 },
+            { "id": "cap", "kind": "gain_margin", "signal": "v(out)", "max": gain_margin - 1.0 },
+            { "id": "speed", "kind": "unity_frequency", "signal": "v(out)", "min": unity * 0.99, "max": unity * 1.01 },
+            { "id": "slow", "kind": "unity_frequency", "signal": "v(out)", "min": unity * 1.01 },
+            { "id": "fast", "kind": "unity_frequency", "signal": "v(out)", "max": unity * 0.99 }
+        ]
+    }));
+    assert_eq!(
+        (
+            report.total_assertions,
+            report.passed,
+            report.failed,
+            report.errored
+        ),
+        (6, 2, 4, 0)
+    );
+    assert!(!report.pass);
+    let failures = failures(&report);
+    let names: Vec<(&str, Violation)> = failures
+        .iter()
+        .map(|f| (f.assertion.as_str(), f.reason))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("tight", Violation::BelowMin),
+            ("cap", Violation::AboveMax),
+            ("slow", Violation::BelowMin),
+            ("fast", Violation::AboveMax)
+        ]
+    );
+
+    // The measures are those of `wavequery::ac` on the same samples, and
+    // within the interpolation of 100 points per decade of the closed forms.
+    let frequency: Vec<f64> = points.iter().map(|p| p.0).collect();
+    let signal: Vec<wavequery::spice_raw::Complex> = points
+        .iter()
+        .map(|p| wavequery::spice_raw::Complex::new(p.1 .0, p.1 .1))
+        .collect();
+    let response = wavequery::ac::Response::new(&frequency, &signal, None).unwrap();
+    let inverted = wavequery::ac::LoopGain::Inverted;
+    let phase = response.phase_crossover(inverted).unwrap();
+    let crossing = response.unity_crossings(inverted).next().unwrap();
+    assert_eq!(
+        values(failures[0]),
+        (phase.at, gain_margin + 1.0, phase.gain_margin_db)
+    );
+    assert_eq!(
+        values(failures[1]).2,
+        response.gain_margin(inverted).unwrap()
+    );
+    assert_eq!(
+        values(failures[2]),
+        (crossing.at, unity * 1.01, crossing.at)
+    );
+    assert_eq!(
+        values(failures[3]).0,
+        response.unity_frequency(inverted).unwrap()
+    );
+    for (measured, expected) in [(phase.at, crossover), (crossing.at, unity)] {
+        assert!(
+            (measured / expected - 1.0).abs() < 1e-3,
+            "{measured} vs {expected}"
+        );
+    }
+    assert!(
+        (phase.gain_margin_db - gain_margin).abs() < 0.01,
+        "{}",
+        phase.gain_margin_db
+    );
+    // Each record shows the two samples its crossing lies between, as
+    // complex samples of the signal.
+    for failure in failures {
+        let at = at(failure);
+        let window = failure.window.unwrap();
+        let (Time::Real(low), Time::Real(high)) = (window.start, window.end) else {
+            panic!("a rawfile window")
+        };
+        assert!(low < at && at < high, "{low} {at} {high}");
+        let samples = slice(failure);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].0, Time::Real(low));
+        assert_eq!(samples[1].0, Time::Real(high));
+        assert!(matches!(samples[0].2, Sample::Complex(..)));
+        assert_eq!(failure.signal.as_deref(), Some("v(out)"));
+    }
+
+    // The textbook convention reads the same margins off the loop gain with
+    // the inversion removed, behind a reference that divides out, and the
+    // unity-gain frequency does not depend on the convention.
+    let stimulus = |f: f64| {
+        let (d, i) = (1.0, f / 1e3);
+        (d / (d * d + i * i), -i / (d * d + i * i))
+    };
+    let textbook: Vec<AcPoint> = points
+        .iter()
+        .map(|p| {
+            let (tr, ti) = (-p.1 .0, -p.1 .1);
+            let (rr, ri) = stimulus(p.0);
+            (p.0, (tr * rr - ti * ri, tr * ri + ti * rr), (rr, ri))
+        })
+        .collect();
+    let textbook = dir.write("textbook.raw", ac_text(&textbook));
+    let report = run(&json!({
+        "targets": files(&[&textbook]),
+        "assertions": [
+            { "id": "gm", "kind": "gain_margin", "signal": "v(out)", "reference": "v(in)", "loop_gain": "direct", "min": gain_margin - 0.01, "max": gain_margin + 0.01 },
+            { "id": "fu", "kind": "unity_frequency", "signal": "v(out)", "reference": "v(in)", "loop_gain": "direct", "min": unity * 0.999, "max": unity * 1.001 },
+            { "id": "inverted", "kind": "unity_frequency", "signal": "v(out)", "reference": "v(in)", "min": unity * 0.999, "max": unity * 1.001 }
+        ]
+    }));
+    assert_eq!(
+        (report.passed, report.failed, report.errored),
+        (3, 0, 0),
+        "{:?}",
+        report.records
+    );
+}
+
+#[test]
+fn a_gain_margin_without_a_phase_crossover_errors_and_never_passes() {
+    let dir = TempDir::new();
+    // The two-pole loop lags towards 180° without reaching it: it has a
+    // unity-gain crossing but no phase crossover, and swept from above its
+    // unity-gain frequency it crosses 0 dB neither.
+    let points = unity_input(1e5, 1e8, 20, measured_loop);
+    let loop_raw = dir.write("loop.raw", ac_text(&points));
+    let high = dir.write(
+        "high.raw",
+        ac_text(&unity_input(2e6, 1e8, 20, measured_loop)),
+    );
+    let report = run(&json!({
+        "targets": files(&[&loop_raw, &high]),
+        "assertions": [
+            { "id": "any", "kind": "gain_margin", "signal": "v(out)", "min": -1e9, "max": 1e9 },
+            { "id": "least", "kind": "gain_margin", "signal": "v(out)", "min": 0.0 },
+            { "id": "speed", "kind": "unity_frequency", "signal": "v(out)", "min": 1.0 }
+        ]
+    }));
+    assert_eq!(
+        (report.passed, report.failed, report.errored),
+        (1, 0, 5),
+        "{:?}",
+        report.records
+    );
+    assert!(!report.pass && report.unchecked());
+    let seen: Vec<(&str, &str, Problem, &str)> = faults(&report)
+        .iter()
+        .map(|f| {
+            (
+                file(f.trace_path.as_deref()),
+                f.assertion.as_deref().unwrap_or(""),
+                f.reason,
+                f.message.as_str(),
+            )
+        })
+        .collect();
+    for (trace, id, needle) in [
+        ("loop.raw", "any", "crossing of the critical phase"),
+        ("loop.raw", "least", "crossing of the critical phase"),
+        ("high.raw", "any", "crossing of the critical phase"),
+        ("high.raw", "least", "crossing of the critical phase"),
+        ("high.raw", "speed", "crossing of 0 dB"),
+    ] {
+        assert!(
+            seen.iter().any(|(t, i, r, m)| *t == trace
+                && *i == id
+                && *r == Problem::Unavailable
+                && m.contains(needle)),
+            "{trace} {id} {needle:?} in {seen:?}"
+        );
+    }
+    // The reasons are those `wavequery::ac` reports for the same sweeps.
+    let inverted = wavequery::ac::LoopGain::Inverted;
+    let below = unity_input(2e6, 1e8, 20, measured_loop);
+    let samples = |points: &[AcPoint]| {
+        let frequency: Vec<f64> = points.iter().map(|p| p.0).collect();
+        let signal: Vec<wavequery::spice_raw::Complex> = points
+            .iter()
+            .map(|p| wavequery::spice_raw::Complex::new(p.1 .0, p.1 .1))
+            .collect();
+        (frequency, signal)
+    };
+    let (loop_frequency, loop_signal) = samples(&points);
+    let (high_frequency, high_signal) = samples(&below);
+    let (looped, swept_high) = (
+        wavequery::ac::Response::new(&loop_frequency, &loop_signal, None).unwrap(),
+        wavequery::ac::Response::new(&high_frequency, &high_signal, None).unwrap(),
+    );
+    assert_eq!(
+        looped.phase_crossover(inverted).unwrap_err(),
+        wavequery::ac::Reason::NoPhaseCrossover
+    );
+    assert!(looped.unity_frequency(inverted).is_ok());
+    assert_eq!(
+        swept_high.unity_frequency(inverted).unwrap_err(),
+        wavequery::ac::Reason::NoUnityCrossing
+    );
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_report_unreadable_traces_as_the_other_frequency_checks_do(
+) {
+    let dir = TempDir::new();
+    let vcd = dir.write("t.vcd", timing_vcd(NS));
+    let fst = dir.write("t.fst", timing_fst());
+    let transient = dir.write("step.raw", text(&STEP));
+    let corner = dir.write("ac_ascii.raw", include_str!("fixtures/ac_ascii.raw"));
+    for path in [&vcd, &fst, &transient, &corner] {
+        let fault = |kind: &str| {
+            let report = run(&json!({
+                "targets": files(&[path.as_str()]),
+                "assertions": [{ "id": "c", "kind": kind, "signal": "v(out)", "min": 0.0 }]
+            }));
+            assert_eq!(
+                (report.passed, report.failed, report.errored),
+                (0, 0, 1),
+                "{} {kind}",
+                file(Some(path))
+            );
+            let fault = faults(&report)[0];
+            (fault.reason, fault.message.clone(), fault.signal.clone())
+        };
+        let (reason, message, signal) = fault("phase_margin");
+        assert_eq!(signal.as_deref(), Some("v(out)"));
+        for kind in ["unity_frequency", "gain_margin"] {
+            let (found, text, _) = fault(kind);
+            assert_eq!(found, reason, "{} {kind}", file(Some(path)));
+            if file(Some(path)) == "ac_ascii.raw" && kind == "gain_margin" {
+                assert!(text.contains("crossing of the critical phase"), "{text}");
+            } else {
+                assert_eq!(text, message.replace("phase_margin", kind));
+            }
+        }
+    }
 }
 
 // ---- Pairs: a check on the difference or the mean of two variables ----
@@ -4680,4 +5007,364 @@ fn timing_manifests_without_a_usable_bound_are_refused() {
     };
     *max_period = Some(f64::NAN);
     assert!(matches!(value.validate(), Err(ManifestError::Invalid(_))));
+}
+
+/// `clk` changes at 5 and 12, `en` at 10. `data` is `00`, takes `01`, `00`
+/// and `10` at 5, is `xz` from 7 and `11` from 10. `never` is not written.
+const ACTIVITY_VCD: &str = "$timescale 1ns $end $scope module top $end \
+     $var wire 1 ! clk $end $var reg 2 \" data [1:0] $end $var wire 1 # en $end \
+     $upscope $end $enddefinitions $end $dumpvars 0! b00 \" 1# $end \
+     #5 1! b01 \" b00 \" b10 \" #7 bxz \" #10 b11 \" 0# #12 0! #20";
+
+/// [`ACTIVITY_VCD`] as an FST file.
+fn activity_fst() -> Vec<u8> {
+    let widths = [1u32, 2, 1];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 16, "clk", 1, 0);
+    w::var(&mut hier, 5, "data [1:0]", 2, 0);
+    w::var(&mut hier, 16, "en", 1, 0);
+    w::upscope(&mut hier);
+    let records: Vec<(usize, Vec<u8>)> = vec![
+        (0, [w::one_bit(0, b'1'), w::one_bit(3, b'0')].concat()),
+        (
+            1,
+            [
+                w::vector(0, b"01"),
+                w::vector(0, b"00"),
+                w::vector(0, b"10"),
+                w::vector(1, b"xz"),
+                w::vector(1, b"11"),
+            ]
+            .concat(),
+        ),
+        (2, w::one_bit(2, b'0')),
+    ];
+    let data = w::section(0, 12, &widths, &[5, 7, 10, 12], Some(b"0001"), &records);
+    let mut file = w::header(20, -9, "writer", "");
+    file.extend(data);
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    w::finish(file)
+}
+
+fn activity_check(id: &str, signal: &str, fields: Value) -> Value {
+    let mut check = json!({ "id": id, "kind": "activity", "signal": signal });
+    check
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    check
+}
+
+/// The report of `assertions` on [`ACTIVITY_VCD`], which its FST repeats.
+fn switching(limits: (usize, usize), assertions: &[Value]) -> Report {
+    let dir = TempDir::new();
+    let report = |path: String| {
+        run(&json!({
+            "targets": files(&[&path]), "assertions": assertions,
+            "max_counterexamples": limits.0, "max_events": limits.1
+        }))
+    };
+    let vcd_path = dir.write("t.vcd", ACTIVITY_VCD);
+    let fst_path = dir.write("t.fst", activity_fst());
+    let vcd = report(vcd_path.clone());
+    let fst = report(fst_path.clone());
+    assert_eq!(
+        fst.to_json().unwrap().replace(&fst_path, &vcd_path),
+        vcd.to_json().unwrap()
+    );
+    vcd
+}
+
+#[test]
+fn activity_bounds_hold_at_the_numbers_of_summarize_and_fail_one_past_them() {
+    let trace = wavequery::parse_vcd(ACTIVITY_VCD.as_bytes()).unwrap();
+    for (name, window) in [
+        ("top.clk", (0, 20)),
+        ("top.data[1:0]", (0, 20)),
+        ("top.data[1:0]", (6, 9)),
+        ("top.en", (10, 10)),
+    ] {
+        let declaration = trace
+            .declarations()
+            .iter()
+            .find(|d| trace.diff_path(d) == name)
+            .unwrap();
+        let summary = wavequery::activity::summarize(
+            trace.transitions(declaration.signal).unwrap(),
+            declaration.width,
+            window.0,
+            window.1,
+            1024,
+        )
+        .unwrap();
+        let least = |field: fn(&wavequery::activity::BitActivity) -> u64| {
+            summary.bits.iter().map(field).min().unwrap()
+        };
+        let most = |state: usize| summary.bits.iter().map(|b| b.dwell[state]).max().unwrap();
+        // Each bound at its own limit, and whether it is a minimum.
+        let bounds = [
+            ("min_changes", summary.changes, true),
+            ("max_changes", summary.changes, false),
+            ("max_zero_width", summary.zero_width, false),
+            ("min_known_toggles", summary.known_toggles, true),
+            ("max_known_toggles", summary.known_toggles, false),
+            ("min_distinct_values", summary.distinct_values as u64, true),
+            ("min_bit_rising", least(|b| b.rising), true),
+            ("min_bit_falling", least(|b| b.falling), true),
+            ("max_x_dwell", most(2), false),
+            ("max_z_dwell", most(3), false),
+        ];
+        for (field, limit, minimum) in bounds {
+            let check = |bound: u64| {
+                let mut check =
+                    activity_check("a", name, json!({ "start": window.0, "end": window.1 }));
+                check[field] = json!(bound);
+                switching((16, 16), &[check])
+            };
+            let report = check(limit);
+            assert!(report.pass, "{name} {field} {limit}: {report:?}");
+            let past = match (minimum, limit) {
+                (true, _) => limit + 1,
+                (false, 0) => continue,
+                (false, _) => limit - 1,
+            };
+            let report = check(past);
+            assert_eq!(report.failed, 1, "{name} {field} {past}: {report:?}");
+            let failure = failures(&report)[0];
+            assert_eq!(failure.expected, Some(Sample::Count(past)));
+            assert_eq!(failure.actual, Some(Sample::Count(limit)));
+        }
+    }
+}
+
+#[test]
+fn activity_failures_name_the_bound_the_bit_and_the_stretch() {
+    let report = switching(
+        (16, 16),
+        &[activity_check(
+            "bus",
+            "top.data[1:0]",
+            json!({
+                "max_changes": 4, "max_zero_width": 0, "min_bit_rising": 2,
+                "max_x_dwell": 0, "max_z_dwell": 2
+            }),
+        )],
+    );
+    assert_eq!((report.failed, report.total_records), (1, 6));
+    let found = failures(&report);
+    let named: Vec<_> = found
+        .iter()
+        .map(|f| (f.reason, f.bit, f.at, f.window.unwrap()))
+        .collect();
+    let span = |start, end| Window {
+        start: Time::Tick(start),
+        end: Time::Tick(end),
+    };
+    let tick = |at| Some(Time::Tick(at));
+    assert_eq!(
+        named,
+        [
+            (Violation::TooManyChanges, None, tick(5), span(5, 10)),
+            (Violation::TooManyZeroWidth, None, tick(5), span(5, 5)),
+            (Violation::TooFewBitRises, Some(0), None, span(0, 20)),
+            (Violation::ZDwellTooLong, Some(0), tick(7), span(7, 10)),
+            (Violation::TooFewBitRises, Some(1), None, span(0, 20)),
+            (Violation::XDwellTooLong, Some(1), tick(7), span(7, 10)),
+        ]
+    );
+    let values = |failure: &Failure| -> Vec<(Time, Sample)> {
+        slice(failure)
+            .into_iter()
+            .map(|(at, signal, value)| {
+                assert_eq!(signal, "top.data[1:0]");
+                (at, value)
+            })
+            .collect()
+    };
+    let write = |at, value: &str| (Time::Tick(at), Sample::Logic(value.to_owned()));
+    // The value held before the glitch, then every write of its tick.
+    assert_eq!(
+        values(found[1]),
+        [
+            write(5, "00"),
+            write(5, "01"),
+            write(5, "00"),
+            write(5, "10")
+        ]
+    );
+    assert_eq!(
+        values(found[5]),
+        [write(7, "10"), write(7, "xz"), write(10, "11")]
+    );
+    let json = report.to_json().unwrap();
+    assert!(json.contains(r#""reason":"x_dwell_too_long""#), "{json}");
+    assert!(json.contains(r#""bit":1,"#), "{json}");
+}
+
+#[test]
+fn activity_dwell_evidence_shows_the_stretch_that_exceeds_the_bound() {
+    let dir = TempDir::new();
+    // Both bits start unwritten. The high bit is x on [3,4) and [10,18);
+    // the low bit is z on [5,6) and [10,20) within the requested window.
+    let path = dir.write(
+        "dwell.vcd",
+        "$var wire 2 ! bus $end $enddefinitions $end #4 b00 ! #5 b0z ! #6 b00 ! \
+         #10 bxz ! #14 b00 ! bxz ! #18 b1z ! #25 b00 !",
+    );
+    let report = run(&json!({
+        "targets": files(&[&path]),
+        "assertions": [activity_check("dwell", "bus", json!({
+            "start": 3, "end": 20, "max_x_dwell": 1, "max_z_dwell": 5
+        }))]
+    }));
+    let found = failures(&report);
+    assert_eq!(found.len(), 2);
+    for (failure, bit, reason, total, end) in [
+        (found[0], 0, Violation::ZDwellTooLong, 11, 20),
+        (found[1], 1, Violation::XDwellTooLong, 9, 18),
+    ] {
+        assert_eq!((failure.bit, failure.reason), (Some(bit), reason));
+        assert_eq!(failure.actual, Some(Sample::Count(total)));
+        assert_eq!(failure.at, Some(Time::Tick(10)));
+        assert_eq!(
+            failure.window,
+            Some(Window {
+                start: Time::Tick(10),
+                end: Time::Tick(end)
+            })
+        );
+        assert!(failure.samples.iter().any(
+            |event| event.at == Time::Tick(10) && event.value == Sample::Logic("xz".to_owned())
+        ));
+        assert!(!failure.truncated);
+    }
+}
+
+#[test]
+fn activity_output_is_bounded_and_counts_stay_exact() {
+    let checks = [activity_check(
+        "bits",
+        "top.data[1:0]",
+        json!({ "max_changes": 0, "min_bit_rising": 9, "min_bit_falling": 9 }),
+    )];
+    let report = switching((2, 1), &checks);
+    assert_eq!((report.total_records, report.records.len()), (5, 2));
+    assert!(report.truncated);
+    let found = failures(&report);
+    assert_eq!(found[0].reason, Violation::TooManyChanges);
+    assert_eq!(
+        (found[1].reason, found[1].bit),
+        (Violation::TooFewBitRises, Some(0))
+    );
+    assert!(found.iter().all(|f| f.samples.len() == 1 && f.truncated));
+}
+
+#[test]
+fn activity_counts_distinct_values_beyond_the_default_cap() {
+    let dir = TempDir::new();
+    let mut vcd = String::from("$var reg 11 ! v [10:0] $end $enddefinitions $end");
+    for value in 0..1500u32 {
+        vcd.push_str(&format!("\n#{value} b{value:011b} !"));
+    }
+    let path = dir.write("wide.vcd", vcd);
+    let check = |bound: u64| {
+        run(&json!({ "targets": files(&[&path]), "assertions": [
+            activity_check("v", "v[10:0]", json!({ "min_distinct_values": bound }))
+        ] }))
+    };
+    assert!(check(1500).pass);
+    let report = check(1501);
+    assert_eq!(failures(&report)[0].actual, Some(Sample::Count(1500)));
+    assert_eq!(report.failed, 1);
+}
+
+#[test]
+fn activity_checks_nothing_vacuously() {
+    let dir = TempDir::new();
+    let vcd = dir.write(
+        "kinds.vcd",
+        "$scope module top $end $var real 64 % v $end $var event 1 & e $end \
+         $var wire 1 ! a $end $var wire 1 \" a $end $var wire 1 # s $end \
+         $upscope $end $enddefinitions $end #0 r1.5 % 1& 0! 1\" 0# #10",
+    );
+    let string_fst = {
+        let widths = [1u32, u32::MAX];
+        let mut hier = Vec::new();
+        w::scope(&mut hier, 0, "top");
+        w::var(&mut hier, 16, "s", 1, 0);
+        w::var(&mut hier, 21, "text", 0, 0);
+        w::upscope(&mut hier);
+        let data = w::section(0, 10, &widths, &[5], Some(b"0"), &[]);
+        let mut file = w::header(10, -9, "writer", "");
+        file.extend(data);
+        file.extend(w::geometry(&widths));
+        file.extend(w::hierarchy(&hier));
+        dir.write("string.fst", w::finish(file))
+    };
+    let port = format!(
+        "{}/tests/fixtures/fst/port/port.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = dir.write("step.raw", text(&STEP));
+    let refused = |path: &str, mut assertion: Value, problem: Problem| {
+        assertion["max_changes"] = json!(100);
+        let report = run(&json!({ "targets": files(&[path]), "assertions": [assertion] }));
+        assert!(!report.pass);
+        assert_eq!((report.errored, report.failed), (1, 0), "{report:?}");
+        assert_eq!(faults(&report)[0].reason, problem, "{report:?}");
+    };
+    let on = |signal: &str| activity_check("a", signal, json!({}));
+    refused(&vcd, on("top.v"), Problem::Unsupported);
+    refused(&vcd, on("top.e"), Problem::Unsupported);
+    refused(&vcd, on("top.a"), Problem::AmbiguousSignal);
+    refused(&vcd, on("top.missing"), Problem::UnknownSignal);
+    refused(&string_fst, on("top.text"), Problem::Unsupported);
+    refused(&port, on("top.clk"), Problem::Unsupported);
+    refused(&raw, on("v(out)"), Problem::Unsupported);
+    for window in [
+        json!({ "start": 6, "end": 5 }),
+        json!({ "start": 11 }),
+        json!({ "end": 11 }),
+    ] {
+        refused(
+            &vcd,
+            activity_check("a", "top.s", window),
+            Problem::InvalidWindow,
+        );
+    }
+    let mut plotted = on("top.s");
+    plotted["plot"] = json!(0);
+    refused(&vcd, plotted, Problem::Unsupported);
+}
+
+#[test]
+fn activity_manifests_name_consistent_known_bounds() {
+    let parse = |fields: Value| {
+        Manifest::from_json(
+            &json!({ "targets": files(&["t.vcd"]),
+                     "assertions": [activity_check("a", "s", fields)] })
+            .to_string(),
+        )
+    };
+    for fields in [
+        json!({}),
+        json!({ "start": 1, "end": 2 }),
+        json!({ "min_changes": 2, "max_changes": 1 }),
+        json!({ "min_known_toggles": 2, "max_known_toggles": 1 }),
+        json!({ "max_changes": 1, "max_glitches": 0 }),
+        json!({ "max_changes": -1 }),
+    ] {
+        assert!(parse(fields.clone()).is_err(), "{fields}");
+    }
+    let manifest = parse(json!({ "min_changes": 1, "max_changes": 1 })).unwrap();
+    assert!(matches!(
+        manifest.assertions[0].check,
+        Check::Activity {
+            min_changes: Some(1),
+            max_changes: Some(1),
+            ..
+        }
+    ));
 }

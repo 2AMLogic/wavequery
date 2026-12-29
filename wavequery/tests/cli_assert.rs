@@ -1166,6 +1166,165 @@ fn frequency_checks_decide_as_wq_ac_and_exit_zero_three_or_one() {
         .contains("half-power edge below the peak"));
 }
 
+/// An AC plot of a three-pole loop gain: `v(fb)` is
+/// `-1000 / ((1 + jf/1k)(1 + jf/1M)(1 + jf/10M))` and `v(in)` is unity, at
+/// 100 points per decade from 100 Hz to 1 GHz.
+fn three_pole_loop() -> Vec<u8> {
+    let points: Vec<Vec<Sample>> = (0..=700)
+        .map(|i| {
+            let f = 1e2 * 1e7f64.powf(i as f64 / 700.0);
+            let (mut re, mut im) = (1.0, 0.0);
+            for pole in [1e3, 1e6, 1e7] {
+                let (next_re, next_im) = (re - im * f / pole, im + re * f / pole);
+                re = next_re;
+                im = next_im;
+            }
+            let norm = re * re + im * im;
+            vec![
+                Sample::Complex(f, 0.0),
+                Sample::Complex(-1000.0 * re / norm, 1000.0 * im / norm),
+                Sample::Complex(1.0, 0.0),
+            ]
+        })
+        .collect();
+    raw_file(
+        "AC Analysis",
+        &[
+            ("frequency", "frequency"),
+            ("v(fb)", "voltage"),
+            ("v(in)", "voltage"),
+        ],
+        &points,
+        false,
+    )
+}
+
+#[test]
+fn gain_margin_and_unity_frequency_checks_decide_as_wq_ac() {
+    let dir = Dir::new();
+    dir.write("loop.raw", three_pole_loop());
+    let ac = measured(&[
+        "ac",
+        &dir.path("loop.raw"),
+        "--signal",
+        "v(fb)",
+        "--reference",
+        "v(in)",
+    ]);
+    let (gm, fu) = (
+        number(&ac["gain_margin"]["db"]),
+        number(&ac["phase_margin"]["unity_hz"]),
+    );
+    assert!(gm > 20.0 && gm < 22.0, "{gm}");
+    assert!(fu > 7e5 && fu < 9e5, "{fu}");
+
+    // Violated bounds carry the numbers `wq ac` measured, at the crossings.
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["loop.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "reference": "v(in)", "min": gm + 1.0 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "reference": "v(in)", "max": fu * 0.99 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    assert_eq!(
+        (report["failed"].as_u64(), report["errored"].as_u64()),
+        (Some(2), Some(0))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gm");
+    assert_eq!(records[0]["reason"], "below_min");
+    assert_eq!(records[0]["actual"], ac["gain_margin"]["db"]);
+    assert_eq!(records[0]["at"], ac["gain_margin"]["phase_crossover_hz"]);
+    assert_eq!(records[0]["expected"], gm + 1.0);
+    assert_eq!(records[0]["signal"], "v(fb)");
+    let crossover = number(&ac["gain_margin"]["phase_crossover_hz"]);
+    let (start, end) = (
+        number(&records[0]["window"]["start"]),
+        number(&records[0]["window"]["end"]),
+    );
+    assert!(
+        start < crossover && crossover < end,
+        "{start} {crossover} {end}"
+    );
+    assert_eq!(
+        records[0]["samples"].as_array().unwrap().len(),
+        4,
+        "the response and the reference on either side: {}",
+        records[0]
+    );
+    assert_eq!(records[1]["assertion"], "fu");
+    assert_eq!(records[1]["reason"], "above_max");
+    assert_eq!(records[1]["actual"], ac["phase_margin"]["unity_hz"]);
+    assert_eq!(records[1]["at"], ac["phase_margin"]["unity_hz"]);
+    let (start, end) = (
+        number(&records[1]["window"]["start"]),
+        number(&records[1]["window"]["end"]),
+    );
+    assert!(start < fu && fu < end, "{start} {fu} {end}");
+
+    // Passing bounds exit 0, in either convention.
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["loop.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "min": gm - 0.01, "max": gm + 0.01 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "loop_gain": "direct", "min": fu * 0.999, "max": fu * 1.001 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], PASSED);
+    assert_eq!(report["passed"].as_u64(), Some(2));
+
+    // The two-pole loop has no phase crossover: `wq ac` says so, the gain
+    // margin errors with that reason however wide its bounds, and the
+    // unity-gain frequency still evaluates.
+    dir.write("two.raw", loop_gain());
+    let ac = measured(&[
+        "ac",
+        &dir.path("two.raw"),
+        "--signal",
+        "v(fb)",
+        "--reference",
+        "v(in)",
+    ]);
+    assert_eq!(ac["gain_margin"]["reason"], "no_phase_crossover");
+    assert!(ac["phase_margin"]["unity_hz"].is_number());
+    dir.write(
+        "two.json",
+        json!({
+            "targets": files(&["two.raw"]),
+            "assertions": [
+                { "id": "gm", "kind": "gain_margin", "signal": "v(fb)", "min": -1e9, "max": 1e9 },
+                { "id": "fu", "kind": "unity_frequency", "signal": "v(fb)", "min": 1.0 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["two.json"], UNCHECKED);
+    assert_eq!(
+        (
+            report["passed"].clone(),
+            report["failed"].clone(),
+            report["errored"].clone()
+        ),
+        (json!(1), json!(0), json!(1))
+    );
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records[0]["assertion"], "gm");
+    assert_eq!(records[0]["reason"], "unavailable");
+    assert!(records[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("crossing of the critical phase"));
+}
+
 /// `wq` run on `args`, which must succeed.
 fn measured(args: &[&str]) -> Value {
     let (status, document) = common::wq(args);
@@ -1391,4 +1550,186 @@ fn timing_checks_on_a_pair_match_the_verbs_and_report_a_missing_edge() {
     assert_eq!(report["passed"], 1, "{report}");
     assert_eq!(report["records"][0]["reason"], "too_few_periods");
     assert_eq!(report["records"][0]["with"], "v(n)");
+}
+
+#[test]
+fn an_activity_check_decides_on_the_numbers_wq_activity_prints() {
+    let dir = Dir::new();
+    dir.write("t.vcd", TIMING);
+    let fst = format!(
+        "{}/tests/fixtures/fst/counter.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    for (trace, signal) in [("t.vcd", "top.clk"), (fst.as_str(), "top.count[7:0]")] {
+        let path = if trace == fst {
+            trace.to_owned()
+        } else {
+            dir.path(trace)
+        };
+        let printed = measured(&["activity", &path, "--signals", signal]);
+        let changes = printed["signals"][0]["changes"].as_u64().unwrap();
+        assert!(changes > 0, "{signal}");
+        let check = |bound: u64| {
+            json!({ "id": "a", "kind": "activity", "signal": signal,
+                    "min_changes": bound, "max_changes": bound })
+        };
+        checked(&dir, trace, check(changes), PASSED);
+        let report = checked(&dir, trace, check(changes - 1), FAILED);
+        assert_eq!(report["records"][0]["reason"], "too_many_changes");
+        assert_eq!(report["records"][0]["actual"], changes);
+        assert_eq!(
+            report["records"][0]["at"],
+            printed["signals"][0]["first_change"]
+        );
+        // A window the trace does not hold, and a reversed one, are errors
+        // of the check rather than of the manifest.
+        for (start, end) in [(2, 1), (0, u64::from(u32::MAX))] {
+            let mut windowed = check(changes);
+            windowed["start"] = json!(start);
+            windowed["end"] = json!(end);
+            let report = checked(&dir, trace, windowed, UNCHECKED);
+            assert_eq!(report["records"][0]["reason"], "invalid_window");
+        }
+    }
+}
+
+#[test]
+fn activity_width_limit_errors_only_the_oversized_check() {
+    let dir = Dir::new();
+    dir.write(
+        "wide.vcd",
+        "$var wire 65536 ! fits $end $var wire 65537 @ wide $end \
+         $enddefinitions $end b0 ! b0 @ #1",
+    );
+    dir.write(
+        "m.json",
+        json!({
+            "targets": files(&["wide.vcd"]),
+            "assertions": [
+                { "id": "wide", "kind": "activity", "signal": "wide", "max_changes": 0 },
+                { "id": "fits", "kind": "activity", "signal": "fits", "max_changes": 0 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], UNCHECKED);
+    assert_eq!(report["errored"], 1);
+    assert_eq!(report["passed"], 1);
+    let fault = &report["records"][0];
+    assert_eq!(fault["signal"], "wide");
+    assert_eq!(fault["reason"], "unsupported");
+    let message = fault["message"].as_str().unwrap();
+    assert!(
+        message.contains("65537") && message.contains("65536"),
+        "{message}"
+    );
+}
+
+#[test]
+fn activity_dwell_counts_keep_all_64_bits_in_json() {
+    let dir = Dir::new();
+    dir.write(
+        "long.vcd",
+        "$var wire 1 ! s $end $enddefinitions $end x! #5000000000",
+    );
+    let report = checked(
+        &dir,
+        "long.vcd",
+        json!({ "id": "x", "kind": "activity", "signal": "s", "max_x_dwell": 4_500_000_000u64 }),
+        FAILED,
+    );
+    let failure = &report["records"][0];
+    assert_eq!(failure["expected"].as_u64(), Some(4_500_000_000));
+    assert_eq!(failure["actual"].as_u64(), Some(5_000_000_000));
+}
+
+#[test]
+fn integral_assertions_share_the_exact_product_and_limit_failure_evidence() {
+    let dir = Dir::new();
+    // Distinct grids. The product is -t² on [0,1] and -t on [1,2].
+    dir.write(
+        "p.vcd",
+        "$var real 64 ! v $end $var real 64 % i $end \
+        $enddefinitions $end #0 r0 ! r0 % #1 r-1 % #2 r2 ! r-1 %",
+    );
+    let check = json!({"id":"energy", "kind":"integral", "signal":"i", "times":"v", "negate":true, "min":1.8, "max":2});
+    checked(&dir, "p.vcd", check.clone(), PASSED);
+    let mut average = check;
+    average["quantity"] = json!("average");
+    let report = checked(&dir, "p.vcd", average, FAILED);
+    let record = &report["records"][0];
+    assert_eq!(record["reason"], "below_min");
+    assert_eq!(record["expected"], 1.8);
+    assert_eq!(record["actual"], 11.0 / 12.0);
+    assert_eq!(
+        record["integration"],
+        json!({"times":"v","negate":true,"quantity":"average"})
+    );
+    assert_eq!(record["window"], json!({"start":0,"end":2}));
+
+    // The reported nearest float equals this max, but 1/3 exceeds it.
+    let third =
+        json!({"id":"third", "kind":"integral", "signal":"v", "times":"v", "end":1, "max":1.0/3.0});
+    dir.write(
+        "third.json",
+        json!({"targets":files(&["p.vcd"]), "assertions":[third]}).to_string(),
+    );
+    let report = verdict(&dir.0, &["third.json", "--max-events", "1"], FAILED);
+    let record = &report["records"][0];
+    assert_eq!(record["reason"], "above_max");
+    assert_eq!(record["expected"], record["actual"]);
+    assert_eq!(record["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(record["truncated"], true);
+}
+
+#[test]
+fn integral_assertions_accept_a_point_and_report_unusable_inputs() {
+    let dir = Dir::new();
+    dir.write("a.raw", tran(&[2.0, 4.0, 6.0]));
+    checked(
+        &dir,
+        "a.raw",
+        json!({"id":"area", "kind":"integral", "signal":"v(out)", "start":1e-6, "end":1e-6, "min":0, "max":0}),
+        PASSED,
+    );
+    checked(
+        &dir,
+        "a.raw",
+        json!({"id":"point", "kind":"integral", "quantity":"average", "signal":"v(out)", "start":1e-6, "end":1e-6, "min":4, "max":4}),
+        PASSED,
+    );
+    let base = json!({"id":"area", "kind":"integral", "signal":"v(out)", "min":0});
+    for (field, value, reason) in [
+        ("end", json!(1.0), "invalid_window"),
+        ("times", json!("missing"), "unknown_signal"),
+    ] {
+        let mut check = base.clone();
+        check[field] = value;
+        assert_eq!(
+            checked(&dir, "a.raw", check, UNCHECKED)["records"][0]["reason"],
+            reason
+        );
+    }
+    dir.write("ac.raw", include_bytes!("fixtures/ac_binary.raw"));
+    assert_eq!(
+        checked(&dir, "ac.raw", base, UNCHECKED)["records"][0]["reason"],
+        "complex_signal"
+    );
+    for fields in [
+        json!({}),
+        json!({"min": 2, "max": 1}),
+        json!({"quantity":"peak","min":1}),
+        json!({"times":"","min":0}),
+    ] {
+        let mut check = json!({"id":"bad","kind":"integral","signal":"v(out)"});
+        check
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        dir.write(
+            "bad.json",
+            json!({"targets":files(&["a.raw"]),"assertions":[check]}).to_string(),
+        );
+        err(&dir.0, &["bad.json"], INVALID, "invalid_manifest");
+    }
 }

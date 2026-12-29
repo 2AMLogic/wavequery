@@ -1,25 +1,50 @@
-//! VCD query execution, signal timeline summarization, glitch/pulse detection,
-//! and optional Golden-vs-Revised differential verification via `wavequery::diff::diff_vcd`.
+//! Digital (VCD and FST) query execution, signal timeline summarization,
+//! glitch/pulse detection, and optional Golden-vs-Revised differential
+//! verification via `wavequery::diff::diff_vcd`.
+//!
+//! The format hint selects the reader of the primary payload. The reference is
+//! read as FST or VCD according to its own bytes.
+//!
+//! A signal carries `enum` (a position in `enums`), `nine_value` and `skipped`
+//! where the file gives them. Declarations that share a timeline can be typed
+//! differently: `enum` belongs to `path`, and `aliasEnums` names the table of
+//! each alias that has one. The response holds at most `MAX_EVENTS` enum
+//! labels, counted over all tables; a table that lost labels says
+//! `"truncated": true`.
 
-use crate::protocol::Request;
+use crate::protocol::{FormatHint, Request};
 use crate::response::{embedded, error_envelope, to_json, DiffOut, TokenMetrics};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use wavequery::diff::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
+use wavequery::fst::{is_fst, parse_fst};
 use wavequery::model::{
-    Declaration, Logic, PackedVector, ScopeKind, SignalId, Timescale, Trace, Transition, Value,
+    Declaration, Logic, PackedVector, ScopeKind, SignalId, SkipReason, Timescale, Trace,
+    Transition, Value,
 };
 use wavequery::parse_vcd;
 
-pub fn execute_vcd(req: &Request) -> String {
-    let trace = match parse_vcd(Cursor::new(&req.data)) {
+pub fn execute_digital(req: &Request) -> String {
+    let (format, parsed) = if req.resolved_format() == FormatHint::Fst {
+        ("fst", parse_fst(&req.data).map_err(|err| err.to_string()))
+    } else {
+        (
+            "vcd",
+            parse_vcd(Cursor::new(&req.data)).map_err(|err| err.to_string()),
+        )
+    };
+    let trace = match parsed {
         Ok(t) => t,
-        Err(err) => return error_envelope(&err.to_string()),
+        Err(err) => return error_envelope(&err),
     };
 
     let ref_trace = match &req.ref_data {
+        Some(bytes) if is_fst(bytes) => match parse_fst(bytes) {
+            Ok(t) => Some(t),
+            Err(err) => return error_envelope(&format!("reference FST: {err}")),
+        },
         Some(bytes) => match parse_vcd(Cursor::new(bytes)) {
             Ok(t) => Some(t),
             Err(err) => return error_envelope(&format!("reference VCD: {err}")),
@@ -79,6 +104,8 @@ pub fn execute_vcd(req: &Request) -> String {
         diff_vcd(rt, &trace, &opts)
     });
 
+    let (enums, declaration_enums) = enum_tables(&trace, &signal_groups, req.max_events);
+
     let rows: Vec<SignalRow<'_>> = signal_groups
         .iter()
         .map(|group| {
@@ -88,6 +115,7 @@ pub fn execute_vcd(req: &Request) -> String {
             SignalRow {
                 decl,
                 alias_indices,
+                metadata: Metadata::new(&trace, *primary_idx, alias_indices, &declaration_enums),
                 stats: analyze_digital_timeline(&trace, decl, timeline, w_start, w_end),
             }
         })
@@ -101,7 +129,7 @@ pub fn execute_vcd(req: &Request) -> String {
 
     // Build the compact agent summary JSON first so we can report its exact byte size.
     let summary = VcdSummary {
-        format: "vcd",
+        format,
         timescale: timescale.as_ref(),
         window_ticks: [w_start as f64, w_end as f64],
         window_event_count: window_events.count,
@@ -110,21 +138,19 @@ pub fn execute_vcd(req: &Request) -> String {
             .iter()
             .map(|row| SummarySignal::new(&trace, row, w_end))
             .collect(),
-        diff: diff_result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map(|report| VcdSummaryDiff {
-                pass: report.pass,
-                total_mismatches: report.total_mismatches,
-                time_tol_fs: req.diff_time_tol_fs,
-                truncated: report.truncated,
-                mismatches: report
-                    .mismatches
-                    .iter()
-                    .take(16)
-                    .map(SummaryMismatch::from)
-                    .collect(),
-            }),
+        enums: &enums,
+        diff: DiffOut::compared(diff_result.as_ref(), |report| VcdSummaryDiff {
+            pass: report.pass,
+            total_mismatches: report.total_mismatches,
+            time_tol_fs: req.diff_time_tol_fs,
+            truncated: report.truncated,
+            mismatches: report
+                .mismatches
+                .iter()
+                .take(16)
+                .map(SummaryMismatch::from)
+                .collect(),
+        }),
     };
     let summary = match embedded(&summary) {
         Ok(summary) => summary,
@@ -134,7 +160,7 @@ pub fn execute_vcd(req: &Request) -> String {
 
     to_json(&VcdEnvelope {
         ok: true,
-        format: "vcd",
+        format,
         date: trace.date.as_deref(),
         version: trace.version.as_deref(),
         timescale,
@@ -162,6 +188,7 @@ pub fn execute_vcd(req: &Request) -> String {
             .iter()
             .map(|row| signal_out(&trace, row, &ref_by_path, req, w_start, w_end, tick_fs))
             .collect(),
+        enums: &enums,
         diff: DiffOut::compared(diff_result.as_ref(), |report| {
             VcdDiffOut::new(report, req, tick_fs)
         }),
@@ -187,6 +214,8 @@ struct VcdEnvelope<'a> {
     agent_summary: &'a RawValue,
     scopes: Vec<ScopeOut<'a>>,
     signals: Vec<SignalOut>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    enums: &'a [EnumOut<'a>],
     diff: Option<DiffOut<VcdDiffOut<'a>>>,
 }
 
@@ -199,8 +228,10 @@ struct VcdSummary<'a> {
     window_event_count: usize,
     window_truncated: bool,
     signals: Vec<SummarySignal>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    enums: &'a [EnumOut<'a>],
     #[serde(skip_serializing_if = "Option::is_none")]
-    diff: Option<VcdSummaryDiff<'a>>,
+    diff: Option<DiffOut<VcdSummaryDiff<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -259,6 +290,8 @@ struct SummarySignal {
     shortest_pulse: Option<MinPulse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     value_at_end: Option<String>,
+    #[serde(flatten)]
+    metadata: Metadata,
 }
 
 impl SummarySignal {
@@ -277,6 +310,7 @@ impl SummarySignal {
             xz_transitions: stats.hazards,
             shortest_pulse: if scalar { stats.min_pulse } else { None },
             value_at_end: trace.value_at(decl.signal, w_end).map(compact_value_label),
+            metadata: row.metadata.clone(),
         }
     }
 }
@@ -303,6 +337,8 @@ struct SignalOut {
     truncated: bool,
     transitions: Vec<TransitionOut>,
     reference: Option<ReferenceOut>,
+    #[serde(flatten)]
+    metadata: Metadata,
 }
 
 #[derive(Serialize)]
@@ -499,6 +535,114 @@ struct SignalRow<'a> {
     decl: &'a Declaration,
     alias_indices: &'a [usize],
     stats: TimelineStats,
+    metadata: Metadata,
+}
+
+/// What a file says about how to read a signal's values. Each member is left
+/// out where it has nothing to say.
+#[derive(Clone, Serialize)]
+struct Metadata {
+    #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+    enumeration: Option<usize>,
+    #[serde(rename = "aliasEnums", skip_serializing_if = "Vec::is_empty")]
+    alias_enums: Vec<AliasEnum>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    nine_value: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<&'static str>,
+}
+
+impl Metadata {
+    /// The metadata of a row: the enumeration of each of its declarations, and
+    /// the flags taken over all of them.
+    fn new(trace: &Trace, primary: usize, aliases: &[usize], enums: &[Option<usize>]) -> Self {
+        let declarations = || {
+            std::iter::once(primary)
+                .chain(aliases.iter().copied())
+                .map(|index| &trace.declarations()[index])
+        };
+        Self {
+            enumeration: enums[primary],
+            alias_enums: aliases
+                .iter()
+                .filter_map(|&index| {
+                    Some(AliasEnum {
+                        path: trace.display_path(&trace.declarations()[index]),
+                        enumeration: enums[index]?,
+                    })
+                })
+                .collect(),
+            nine_value: declarations().any(|decl| decl.nine_value),
+            skipped: declarations()
+                .find_map(|decl| decl.skipped)
+                .map(SkipReason::name),
+        }
+    }
+}
+
+/// The enumeration table of one alias of a row.
+#[derive(Clone, Serialize)]
+struct AliasEnum {
+    path: String,
+    #[serde(rename = "enum")]
+    enumeration: usize,
+}
+
+#[derive(Serialize)]
+struct EnumOut<'a> {
+    name: &'a str,
+    /// Each value with its label, in the file's order.
+    labels: Vec<EnumLabelOut<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct EnumLabelOut<'a> {
+    value: &'a str,
+    label: &'a str,
+}
+
+/// The enumeration tables the declarations of the signal groups refer to, each
+/// once, in the order first referred to, and each declaration's position in that
+/// list. `limit` bounds the labels of all tables together.
+fn enum_tables<'a>(
+    trace: &'a Trace,
+    groups: &[(usize, Vec<usize>)],
+    limit: usize,
+) -> (Vec<EnumOut<'a>>, Vec<Option<usize>>) {
+    let mut positions = BTreeMap::new();
+    let mut tables = Vec::new();
+    let mut budget = limit;
+    let mut declaration_enums = vec![None; trace.declarations().len()];
+    for &index in groups
+        .iter()
+        .flat_map(|(primary, aliases)| std::iter::once(primary).chain(aliases))
+    {
+        let Some(at) = trace.declarations()[index].enum_table else {
+            continue;
+        };
+        declaration_enums[index] = Some(*positions.entry(at).or_insert_with(|| {
+            let table = &trace.enums[at];
+            let labels: Vec<_> = table
+                .labels
+                .iter()
+                .take(budget)
+                .map(|label| EnumLabelOut {
+                    value: &label.value,
+                    label: &label.label,
+                })
+                .collect();
+            budget -= labels.len();
+            tables.push(EnumOut {
+                name: &table.name,
+                truncated: labels.len() < table.labels.len(),
+                labels,
+            });
+            tables.len() - 1
+        }));
+    }
+    (tables, declaration_enums)
 }
 
 fn signal_out(
@@ -565,6 +709,7 @@ fn signal_out(
             .map(|tr| TransitionOut::new(tr.time as f64, &tr.value))
             .collect(),
         reference,
+        metadata: row.metadata.clone(),
     }
 }
 

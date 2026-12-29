@@ -4,6 +4,8 @@
 //! `===SETTLE_PCT===`, `===DATA===`, optional `===REF_DATA===`) and emits a
 //! bounded, deterministic JSON envelope to `stdout`.
 
+#[cfg(test)]
+mod fst_tests;
 mod protocol;
 mod raw_query;
 mod response;
@@ -19,7 +21,7 @@ pub fn run_request(input: &[u8]) -> String {
         Err(msg) => return error_envelope(&msg),
     };
     match req.resolved_format() {
-        FormatHint::Vcd | FormatHint::Auto => vcd_query::execute_vcd(&req),
+        FormatHint::Vcd | FormatHint::Fst | FormatHint::Auto => vcd_query::execute_digital(&req),
         FormatHint::SpiceRaw => raw_query::execute_raw(&req),
     }
 }
