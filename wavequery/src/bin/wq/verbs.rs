@@ -5,6 +5,7 @@ use crate::diagnostic::{Code, Diagnostic};
 use crate::json::{sample, Context, Coordinate, Number, Quantity, Sample};
 use crate::source::{in_scope, Data, Raw, Source, Vcd, VcdSelection};
 use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
@@ -86,6 +87,20 @@ pub fn run<'a>(source: &'a Source, verb: &Verb) -> Result<impl Serialize + 'a, D
                 end: end.as_ref(),
                 limit: *limit,
             },
+        ),
+        Verb::Integrate {
+            signal,
+            times,
+            negate,
+            start,
+            end,
+        } => integrate(
+            source,
+            signal,
+            times.as_deref(),
+            *negate,
+            start.as_ref(),
+            end.as_ref(),
         ),
         Verb::Measure {
             signal,
@@ -181,6 +196,7 @@ enum Report<'a> {
     Sampled(Sampled<'a>),
     Crossings(Crossings<'a>),
     Measure(Measure<'a>),
+    Integral(IntegralReport<'a>),
     Slew(Slew<'a>),
     Period(Box<Period<'a>>),
     Delay(DelayReport<'a>),
@@ -1237,27 +1253,27 @@ fn resolve<'a>(
     signal: &str,
     pair: Option<&Pair>,
 ) -> Result<(Subject, Waves<'a>), Diagnostic> {
-    let (name, wave) = waveform(source, verb, signal)?;
+    let first = waveform(source, verb, signal)?;
     let Some(pair) = pair else {
         return Ok((
             Subject {
-                signal: name,
+                signal: first.name,
                 with: None,
                 combine: None,
             },
-            Waves::One(wave),
+            Waves::One(first.wave),
         ));
     };
-    let (with, second) = waveform(source, verb, &pair.other)?;
+    let second = waveform(source, verb, &pair.other)?;
     Ok((
         Subject {
-            signal: name,
-            with: Some(with),
+            signal: first.name,
+            with: Some(second.name),
             combine: Some(pair.combine),
         },
         Waves::Pair {
-            first: wave,
-            second,
+            first: first.wave,
+            second: second.wave,
         },
     ))
 }
@@ -1426,6 +1442,119 @@ fn hits_in_window<S: analog::Sample>(
         }
     }
     (hits, false)
+}
+
+#[derive(Serialize)]
+struct IntegralReport<'a> {
+    #[serde(flatten)]
+    context: Context<'a>,
+    signal: String,
+    times: Option<String>,
+    negate: bool,
+    start: Coordinate,
+    end: Coordinate,
+    integral: Number,
+    integral_unit: Option<String>,
+    average: Number,
+    average_unit: Option<String>,
+}
+
+fn integrate<'a>(
+    source: &'a Source,
+    signal: &str,
+    times: Option<&str>,
+    negate: bool,
+    start: Option<&Bound>,
+    end: Option<&Bound>,
+) -> Result<Report<'a>, Diagnostic> {
+    let first = waveform(source, "integrate", signal)?;
+    let other = times
+        .map(|name| waveform(source, "integrate", name))
+        .transpose()?;
+    let wave = first.wave.validated(&first.name, &source.file)?;
+    let factor = other
+        .as_ref()
+        .map(|s| s.wave.validated(&s.name, &source.file))
+        .transpose()?;
+    let (lower, upper) = analog_bounds(source, start, end)?;
+    for bound in [&lower, &upper].into_iter().flatten() {
+        bound.check_measurement(&wave)?;
+        if let Some(factor) = &factor {
+            bound.check_measurement(factor)?;
+        }
+    }
+    let result = wave
+        .integrate(
+            factor.as_ref(),
+            lower.as_ref().map(AnalogBound::time),
+            upper.as_ref().map(AnalogBound::time),
+            negate,
+        )
+        .map_err(|error| analog_failure(&first.name, &source.file, error))?;
+    let (integral_unit, average_unit) =
+        integration_units(source, first.kind, other.as_ref()).unzip();
+    let vcd = matches!(source.data, Data::Vcd(_));
+    Ok(Report::Integral(IntegralReport {
+        context: source.context(),
+        signal: first.name,
+        times: other.map(|s| s.name),
+        negate,
+        start: reported_bound(vcd, result.start, lower.as_ref()),
+        end: reported_bound(vcd, result.end, upper.as_ref()),
+        integral: Number(result.integral.to_f64().expect("rational converts")),
+        integral_unit,
+        average: Number(result.average.to_f64().expect("rational converts")),
+        average_unit,
+    }))
+}
+
+/// SI units from the rawfile's declared kinds on a time scale.
+fn integration_units(
+    source: &Source,
+    kind: Option<&str>,
+    other: Option<&RealSignal<'_>>,
+) -> Option<(String, String)> {
+    let Data::Raw(raw) = &source.data else {
+        return None;
+    };
+    if !raw
+        .plot()
+        .variables()
+        .first()?
+        .kind()
+        .eq_ignore_ascii_case("time")
+    {
+        return None;
+    }
+    fn symbol(kind: &str) -> Option<&'static str> {
+        Some(match kind.to_ascii_lowercase().as_str() {
+            "voltage" => "V",
+            "current" => "A",
+            "power" => "W",
+            "time" => "s",
+            "frequency" => "Hz",
+            "charge" => "C",
+            "capacitance" => "F",
+            "resistance" | "impedance" => "ohm",
+            "inductance" => "H",
+            _ => return None,
+        })
+    }
+    let first = symbol(kind?)?;
+    let average = match other {
+        None => first.to_owned(),
+        Some(other) => match (first, symbol(other.kind?)?) {
+            ("V", "A") | ("A", "V") => "W".to_owned(),
+            (a, b) if a == b => format!("{a}^2"),
+            (a, b) => format!("{a}*{b}"),
+        },
+    };
+    let integral = match average.as_str() {
+        "A" => "C".to_owned(),
+        "W" => "J".to_owned(),
+        _ => format!("{average}*s"),
+    };
+    Some((integral, average))
 }
 
 fn measure<'a>(
@@ -3100,6 +3229,12 @@ impl AnalogBound {
         })
     }
 
+    fn time(&self) -> TimeBound<'_> {
+        self.decimal
+            .as_ref()
+            .map_or(TimeBound::Binary(self.real), TimeBound::Exact)
+    }
+
     fn compare_event<S: analog::Sample>(&self, event: EventTime<S>) -> Ordering {
         match &self.decimal {
             Some(exact) => event.compare_rational_time(exact),
@@ -3127,9 +3262,7 @@ impl AnalogBound {
 }
 
 fn measurement_bound(real: f64, bound: Option<&AnalogBound>) -> TimeBound<'_> {
-    bound
-        .and_then(|b| b.decimal.as_ref())
-        .map_or(TimeBound::Binary(real), TimeBound::Exact)
+    bound.map_or(TimeBound::Binary(real), AnalogBound::time)
 }
 
 fn analog_bounds(
@@ -3175,11 +3308,13 @@ impl Wave<'_> {
     }
 }
 
-fn waveform<'a>(
-    source: &'a Source,
-    verb: &str,
-    name: &str,
-) -> Result<(String, Wave<'a>), Diagnostic> {
+struct RealSignal<'a> {
+    name: String,
+    kind: Option<&'a str>,
+    wave: Wave<'a>,
+}
+
+fn waveform<'a>(source: &'a Source, verb: &str, name: &str) -> Result<RealSignal<'a>, Diagnostic> {
     match &source.data {
         Data::Vcd(vcd) => {
             let selection = vcd.select_readable(&source.file, name)?;
@@ -3204,7 +3339,11 @@ fn waveform<'a>(
                     selection.name, source.file
                 )),
             })?;
-            Ok((selection.name, Wave::Owned(time, value)))
+            Ok(RealSignal {
+                name: selection.name,
+                kind: None,
+                wave: Wave::Owned(time, value),
+            })
         }
         Data::Raw(raw) => {
             let selection = raw.select(&source.file, name)?;
@@ -3215,7 +3354,11 @@ fn waveform<'a>(
                 _ => None,
             };
             match real {
-                Some(wave) => Ok((selection.name, wave)),
+                Some(wave) => Ok(RealSignal {
+                    name: selection.name,
+                    kind: Some(raw.plot().variables()[selection.index].kind()),
+                    wave,
+                }),
                 None => Err(Code::ComplexSignal.with(format!(
                     "`{}` of `{}` plot {} is complex; `{verb}` needs a real signal",
                     selection.name, source.file, raw.index
