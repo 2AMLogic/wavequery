@@ -49,11 +49,11 @@ accident. `wq --help` prints the synopsis.
   document reports, or `null` when the file has none. `slice`, `transitions`,
   `sample`, `margin` and `activity` take whole ticks, as `period` does for a
   one-bit signal, and as the window of a one-bit `delay` trigger does.
-  `crossings`, `measure`, `slew` and `period` on a `real` signal, and `delay`
+  `crossings`, `measure`, `integrate`, `slew` and `period` on a `real` signal, and `delay`
   on a `real` trigger, take tick counts
   as numbers, because an interpolated time falls between ticks. They report
   `coordinate_precision` when a sample tick or a window bound
-  loses precision during conversion. For `measure`, this includes a fractional
+  loses precision during conversion. For `measure` and `integrate`, this includes a fractional
   bound whose conversion changes the interpolated value. Window statistics
   use the requested duration of each segment. Settling includes both decimal
   bounds and reports the requested start when the signal stays in band
@@ -122,6 +122,7 @@ Options may come before or after the verb, written `--flag value` or
 | `sample --clock c --signals a,b [--edge e] [--reading r] [--start t0] [--end t1] [--max-events n]` | what did a register see at each clock edge? | yes | no (`unsupported`) |
 | `crossings --signal s --threshold v [--minus s \| --mean s] [--edge e] [--hysteresis b] [--start t0] [--end t1] [--limit n]` | when did it cross a level? | real variables | real plots |
 | `measure --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--settling-target v --settling-tol w] [--overshoot [--initial v --final v]]` | what are its statistics, and how far does it ring past a step? | real variables | real plots |
+| `integrate --signal s [--times s] [--negate] [--start t0] [--end t1]` | what are the integral and average of a signal or product? | real variables | real plots |
 | `slew --signal s [--minus s \| --mean s] [--start t0] [--end t1] [--low v --high v] [--low-fraction f] [--high-fraction f]` | how long does an edge take? | real variables | real plots |
 | `eye --signal s --ui time [--phase time] [--clock s] [--minus s \| --mean s]` | how far and how long is a serial eye open? | real data, one-bit or real clock | real transient plots |
 | `period --signal s [--minus s \| --mean s] [--threshold v] [--hysteresis b] [--edge rising\|falling] [--start t0] [--end t1]` | how regular is a clock? | one-bit signals, real variables | real transient plots |
@@ -302,6 +303,38 @@ away; the amounts are rounded once from the exact ones. `overshoot` and
 `undershoot` are `null`, and `reason` is `no_step` or `step_too_small` as for
 `slew`, when the window ends give no step; equal given levels are `no_step`.
 The key is absent without `--overshoot`.
+
+### Energy, charge and average power
+
+To measure the energy delivered by a supply and its average output power, multiply
+the supply current by its voltage. SPICE counts current entering the supply's
+positive terminal as positive. Use `--negate` to reverse the sign of `--signal`.
+Omit `--times` to integrate the current alone for supply charge.
+
+    wq integrate tran_ascii.raw --signal 'i(v1)' --times 'v(in)' --negate --end 5e-6
+
+On the committed transient fixture this gives 4.3232231559444765e-9 J and
+0.0008646446311888951 W. After the file and plot context, the fields are
+`signal`, `times` (the other signal or `null`), `negate`, `start`, `end`,
+`integral`, `integral_unit`, `average` and `average_unit`.
+
+Each factor varies linearly between its own samples. The window defaults to
+the range where every factor has samples. At each window edge and each
+interior sample of either factor, `integrate` interpolates both values. The
+product is quadratic on each resulting segment. For example, two signals
+that both rise linearly from 0 to 1 in one second have product `t²` and
+integral 1/3. The library integrates each segment exactly, sums the areas,
+and divides by duration for the average. JSON rounds each result once. At
+a point the integral is zero and the average is the signed instantaneous
+value. The library entry point is [`Waveform::integrate`](src/analog/integral.rs).
+
+On a rawfile `time` scale the declared variable kinds supply the units.
+Voltage times current gives J and W in either order. A current alone gives
+C and A, and a voltage gives V*s and V. Other recognized kinds are power,
+time, frequency, charge, capacitance, resistance, impedance and inductance.
+Products use `*` and squares use `^2`. An unknown kind, a different scale,
+or a VCD or FST trace gives `null` for both units. The numbers use the
+native scale in all cases, including ticks for VCD and FST.
 
 ### Transition time
 
@@ -976,10 +1009,10 @@ exits nonzero:
 | 1 | `unknown_plot`, `ambiguous_plot` | no plot, or more than one, has that name |
 | 1 | `unknown_signal`, `ambiguous_signal` | no signal, or more than one, has that name |
 | 1 | `unsupported` | the verb or option does not apply to this format: `transitions` or `sample` on a rawfile, a multi-bit or `real` clock, ``--plot` on a VCD or an FST file, `--scope` on a rawfile; `diff` on a VCD and a rawfile, on a VCD or an FST file without a timescale, on plots that differ in scale name or in real against complex, `--time-tol` on rawfiles, `--start` or `--end` on VCD and FST; `period` on a vector or `event`, on a plot without a time scale, or with `--threshold` or `--hysteresis` on a one-bit signal; `ac` on a VCD or an FST file, or on a plot whose scale is not of kind `frequency` |
-| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure` or `slew` on logic values; those or `period` on complex samples |
-| 1 | `invalid_window` | `--start` is after `--end`, a `measure` or `slew` window leaves the sampled range, `diff` has no range to compare, or `ac` reads a plot without samples |
+| 1 | `not_a_real_signal`, `complex_signal` | `crossings`, `measure`, `integrate` or `slew` on logic values; those or `period` on complex samples |
+| 1 | `invalid_window` | `--start` is after `--end`, a `measure`, `integrate` or `slew` window leaves the sampled range, `diff` has no range to compare, or `ac` reads a plot without samples |
 | 1 | `invalid_waveform` | the samples are not a function of time: not finite, or two at one coordinate; or `ac` reads a frequency that is not positive, a sample that is not finite, a zero reference, or a response that is zero or overflows |
-| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `slew` or `period` |
+| 1 | `coordinate_precision` | a VCD sample, window bound, or large interpolated time loses precision in `crossings`, `measure`, `integrate`, `slew` or `period` |
 | 1 | `invalid_measurement` | a level or width of a measurement is not finite, a width is negative, or the levels or fractions of `slew` are out of range or order. For `diff`, the marker must be a one-bit logic signal with the requested edge occurrence |
 | 2 | `cannot_write_output` | stdout cannot take the document |
 
@@ -1047,6 +1080,20 @@ output from 3 µs on:
 The input is high by then, but with a 1 ms time constant the output has
 reached only 2.5 mV: `vout_follows` fails at the first sample of its window,
 and the record shows that sample and the next one.
+
+**Integral checks** use the same signed integral and average as `wq integrate`
+on a real rawfile plot or a real VCD or FST signal. Set `quantity` to
+`integral` (the default) or `average`. The optional `times`, `negate`,
+`start` and `end` match the command-line options. Supply at least one
+inclusive limit, `min` or `max`. A delivered energy budget of 5 nJ over
+the first 5 µs of the transient fixture is written as
+
+    {"id":"supply_budget","kind":"integral","signal":"i(v1)","times":"v(in)","negate":true,"end":5e-6,"max":5e-9}
+
+The check compares the exact result to each bound. A failure reports the
+rounded `actual`, the full measurement window, the `integration` options and a
+bounded sample of the original operands. A rounded `actual` can equal the
+limit it just crossed.
 
 **Frequency-response checks** read a plot whose scale is of kind
 `frequency`, as `wq ac` does: `signal` divided by `reference` when one is

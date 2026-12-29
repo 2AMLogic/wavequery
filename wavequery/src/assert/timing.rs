@@ -2,20 +2,14 @@
 //! [`crate::period`], [`crate::eye`], [`crate::analog`] and [`crate::sample`], which the `wq`
 //! verbs of the same names use.
 
+use super::sampled::{coordinate, real_slice, vcd_declaration, Input, Operand};
 use super::*;
 use crate::analog::{Error, EventTime, NoTransition, TransitionSpec};
 use crate::eye;
 use crate::model::VarKind;
 use crate::period::{crossing_marks, digital_marks, frequency_hz, Accumulator, Cycle, Instant};
-use crate::sample::{edge_margins, real_samples, RealSampleError};
+use crate::sample::edge_margins;
 use std::convert::Infallible;
-
-/// The trace a timing check reads.
-#[derive(Clone, Copy)]
-pub(super) enum Input<'a> {
-    Vcd(&'a model::Trace),
-    Raw(&'a Plot),
-}
 
 pub(super) fn validate(id: &str, check: &Check) -> Result<(), ManifestError> {
     let fail = |message: String| Err(invalid(format!("assertion `{id}`: {message}")));
@@ -174,103 +168,6 @@ pub(super) fn validate(id: &str, check: &Check) -> Result<(), ManifestError> {
     }
 }
 
-/// A coordinate of an analog measurement: a whole tick of a VCD trace is
-/// written as one.
-fn coordinate(vcd: bool, at: f64) -> Time {
-    if vcd && at >= 0.0 && at.fract() == 0.0 && at < u64::MAX as f64 {
-        Time::Tick(at as u64)
-    } else {
-        Time::Real(at)
-    }
-}
-
-/// One real signal of a trace.
-struct Operand {
-    name: String,
-    time: Vec<f64>,
-    value: Vec<f64>,
-}
-
-impl Operand {
-    fn load(frame: &Frame, input: Input<'_>, name: &str) -> Result<Self, Fault> {
-        let (time, value) = match input {
-            Input::Vcd(trace) => {
-                let declaration = vcd_declaration(frame, trace, name)?;
-                if !declaration.kind.is_real() {
-                    return Err(frame.fault(
-                        Some(name),
-                        Problem::Unsupported,
-                        format!("`{name}` is not a real variable"),
-                    ));
-                }
-                let changes = trace.transitions(declaration.signal).unwrap_or_default();
-                real_samples(changes).map_err(|error| {
-                    let message = match error {
-                        RealSampleError::Precision { index, tick } => format!(
-                            "sample {index} of `{name}` at tick {tick} cannot be represented exactly"
-                        ),
-                        RealSampleError::NotReal { index } => {
-                            format!("sample {index} of `{name}` is not a real number")
-                        }
-                    };
-                    frame.fault(Some(name), Problem::InvalidWaveform, message)
-                })?
-            }
-            Input::Raw(plot) => {
-                let real = Real::load(
-                    frame,
-                    plot,
-                    Subject {
-                        signal: name,
-                        with: None,
-                        combine: None,
-                    },
-                )?;
-                (real.time.to_vec(), real.operands[0].1.to_vec())
-            }
-        };
-        Ok(Self {
-            name: name.to_owned(),
-            time,
-            value,
-        })
-    }
-
-    fn waveform(&self, frame: &Frame) -> Result<Waveform<'_>, Fault> {
-        Waveform::new(&self.time, &self.value)
-            .map_err(|error| measurement_fault(frame, &self.name, error))
-    }
-}
-
-/// A declaration whose values the reader holds.
-fn vcd_declaration<'a>(
-    frame: &Frame,
-    trace: &'a model::Trace,
-    name: &str,
-) -> Result<&'a Declaration, Fault> {
-    let declaration = find_declaration(trace, name).map_err(|reason| {
-        let message = match reason {
-            Problem::AmbiguousSignal => {
-                format!("several VCD signals are named `{name}` in `{}`", frame.path)
-            }
-            _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
-        };
-        frame.fault(Some(name), reason, message)
-    })?;
-    match declaration.skipped {
-        Some(reason) => Err(frame.fault(
-            Some(name),
-            Problem::Unsupported,
-            format!(
-                "values of `{name}` in `{}` were skipped ({})",
-                frame.path,
-                reason.name()
-            ),
-        )),
-        None => Ok(declaration),
-    }
-}
-
 /// What a failure names and samples: a one-bit signal, or one real signal or
 /// a pair of them.
 enum Measured<'a> {
@@ -280,7 +177,7 @@ enum Measured<'a> {
         signal: SignalId,
     },
     Real {
-        operands: Vec<Operand>,
+        operands: Vec<Operand<'a>>,
         combine: Option<Combine>,
         vcd: bool,
     },
@@ -289,7 +186,7 @@ enum Measured<'a> {
 impl<'a> Measured<'a> {
     fn real(
         frame: &Frame,
-        input: Input<'_>,
+        input: Input<'a>,
         signal: &str,
         with: Option<&str>,
         combine: Option<Combine>,
@@ -360,54 +257,6 @@ impl<'a> Measured<'a> {
         failure.samples = samples;
         failure.truncated = truncated;
     }
-}
-
-/// The values of every operand at the two ends of the window, interpolated
-/// when between samples, and the samples between them. The ends are kept
-/// first when `max_events` cuts the slice.
-fn real_slice(
-    frame: &Frame,
-    operands: &[Operand],
-    vcd: bool,
-    (start, end): Span,
-    max_events: usize,
-) -> (Vec<Event>, bool) {
-    let mut events = Vec::new();
-    let mut context = Vec::new();
-    let mut more = false;
-    for (rank, operand) in operands.iter().enumerate() {
-        let Ok(wave) = operand.waveform(frame) else {
-            continue;
-        };
-        let ends = std::iter::once(start).chain((end != start).then_some(end));
-        events.extend(ends.filter_map(|at| wave.value_at(at).map(|value| (at, rank, value))));
-        let first = operand.time.partition_point(|&t| t <= start);
-        let last = operand.time.partition_point(|&t| t < end).max(first);
-        // Never more than the slice can hold, however long the window is.
-        let kept = (last - first).min(max_events);
-        more |= last - first > kept;
-        context.extend((first..first + kept).map(|i| (operand.time[i], rank, operand.value[i])));
-    }
-    let order = |a: &(f64, usize, f64), b: &(f64, usize, f64)| {
-        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-    };
-    events.sort_by(order);
-    context.sort_by(order);
-    let room = max_events.saturating_sub(events.len());
-    let truncated = more || events.len() > max_events || context.len() > room;
-    context.truncate(room);
-    events.truncate(max_events);
-    events.extend(context);
-    events.sort_by(order);
-    let events = events
-        .into_iter()
-        .map(|(at, rank, value)| Event {
-            at: coordinate(vcd, at),
-            signal: operands[rank].name.clone(),
-            value: Sample::Real(value),
-        })
-        .collect();
-    (events, truncated)
 }
 
 /// One counterexample before its samples are taken.

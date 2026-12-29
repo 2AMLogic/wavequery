@@ -1,5 +1,5 @@
 //! Analog measurements on a signal that is linear between samples:
-//! interpolated threshold crossings, time-weighted window statistics,
+//! interpolated threshold crossings, integrals of signals and products, window statistics,
 //! settling time, transition time, and the overshoot and undershoot of a
 //! step.
 //!
@@ -13,6 +13,9 @@
 //! hold. [`Waveform::pair`] builds one from two waveforms, and every
 //! measurement then decides on the exact value and rounds once when it
 //! reports.
+
+mod integral;
+pub use integral::Integral;
 
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive};
@@ -1860,6 +1863,50 @@ impl Pair {
     }
 }
 
+/// Times where either signal has a sample strictly inside the window, in
+/// ascending order. A shared sample time appears once.
+fn interior_knots<'a>(
+    left: &'a [f64],
+    right: &'a [f64],
+    start: TimeBound<'_>,
+    end: TimeBound<'_>,
+) -> impl Iterator<Item = f64> + 'a {
+    let inside = |time: &'a [f64]| {
+        let from = time.partition_point(|&t| TimeBound::Binary(t) <= start);
+        let rest = &time[from..];
+        rest[..rest.partition_point(|&t| TimeBound::Binary(t) < end)]
+            .iter()
+            .copied()
+            .peekable()
+    };
+    let (mut left, mut right) = (inside(left), inside(right));
+    std::iter::from_fn(move || match (left.peek(), right.peek()) {
+        (Some(a), Some(b)) if a == b => {
+            right.next();
+            left.next()
+        }
+        (Some(a), Some(b)) if b < a => right.next(),
+        (Some(_), _) => left.next(),
+        _ => right.next(),
+    })
+}
+
+impl<S: Sample> Waveform<'_, S> {
+    fn range(&self) -> Option<(f64, f64)> {
+        Some((*self.time.first()?, *self.time.last()?))
+    }
+
+    fn overlap(&self, other: &Self) -> Result<(f64, f64), Error> {
+        let (first, second) = (self.range(), other.range());
+        first
+            .zip(second)
+            .and_then(|((a0, a1), (b0, b1))| {
+                (b0 <= a1 && a0 <= b1).then(|| (a0.max(b0), a1.min(b1)))
+            })
+            .ok_or(Error::NoOverlap { first, second })
+    }
+}
+
 impl Waveform<'_, f64> {
     /// `combine` of `self` and `other`, where both are defined.
     ///
@@ -1873,49 +1920,27 @@ impl Waveform<'_, f64> {
     /// An error when the ranges do not overlap: the pair is then defined
     /// nowhere, which is not the same as a signal without a crossing.
     pub fn pair(&self, other: &Waveform<'_>, combine: Combine) -> Result<Pair, Error> {
-        fn range(wave: &Waveform<'_, f64>) -> Option<(f64, f64)> {
-            Some((*wave.time.first()?, *wave.time.last()?))
-        }
-        let (first, second) = (range(self), range(other));
-        let overlap = first.zip(second).and_then(|((a0, a1), (b0, b1))| {
-            (b0 <= a1 && a0 <= b1).then(|| (a0.max(b0), a1.min(b1)))
-        });
-        let Some((start, end)) = overlap else {
-            return Err(Error::NoOverlap { first, second });
-        };
-        let mut time = Vec::new();
-        let mut value = Vec::new();
-        let (mut i, mut j) = (
-            self.time.partition_point(|&t| t < start),
-            other.time.partition_point(|&t| t < start),
+        let (start, end) = self.overlap(other)?;
+        let inside = interior_knots(
+            self.time,
+            other.time,
+            TimeBound::Binary(start),
+            TimeBound::Binary(end),
         );
-        let mut at = start;
-        loop {
-            time.push(at);
-            let (first, second) = (
-                self.exact_at(TimeBound::Binary(at))
-                    .expect("inside the overlap"),
-                other
-                    .exact_at(TimeBound::Binary(at))
-                    .expect("inside the overlap"),
-            );
-            value.push(combine.apply(&first, &second));
-            while self.time.get(i) == Some(&at) {
-                i += 1;
-            }
-            while other.time.get(j) == Some(&at) {
-                j += 1;
-            }
-            if at == end {
-                break;
-            }
-            at = match (self.time.get(i), other.time.get(j)) {
-                (Some(&a), Some(&b)) => a.min(b),
-                (Some(&a), None) | (None, Some(&a)) => a,
-                (None, None) => end,
-            }
-            .min(end);
-        }
+        let time: Vec<_> = std::iter::once(start)
+            .chain(inside)
+            .chain((start < end).then_some(end))
+            .collect();
+        let value = time
+            .iter()
+            .map(|&t| {
+                let at = TimeBound::Binary(t);
+                combine.apply(
+                    &self.exact_at(at).expect("inside the overlap"),
+                    &other.exact_at(at).expect("inside the overlap"),
+                )
+            })
+            .collect();
         Ok(Pair { time, value })
     }
 }

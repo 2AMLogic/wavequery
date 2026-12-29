@@ -199,6 +199,28 @@ fn single_difference_and_mean_agree_and_assert_gates_the_verb_figures() {
 }
 
 #[test]
+fn eye_and_integral_checks_share_a_manifest_on_both_time_axes() {
+    // Four UIs with two linear ramps centered at 4 and 12. The high
+    // plateau and the two half-ramps enclose 6 + 1 + 1 units of area.
+    let transient = raw(&[0., 3., 5., 11., 13., 16.], &[0., 0., 1., 1., 0., 0.]);
+    let trace = Scratch::write(
+        "serial.vcd",
+        "$var real 64 ! data $end $enddefinitions $end \
+         #0 r0 ! #3 r0 ! #5 r1 ! #11 r1 ! #13 r0 ! #16 r0 !",
+    );
+    let manifest = json!({
+        "targets": [{"source": "files", "paths": [transient.arg(), trace.arg()]}],
+        "assertions": [
+            {"id": "receiver", "kind": "eye", "signal": "data", "ui": 4, "phase": 2, "min_height": 1},
+            {"id": "area", "kind": "integral", "signal": "data", "min": 8, "max": 8}
+        ]
+    });
+    let schema = Scratch::write("serial.json", manifest.to_string());
+    let result = report(&["assert", &schema.arg()]);
+    assert_eq!(result["passed"], 4);
+}
+
+#[test]
 fn closed_fails_even_at_zero_minima_and_unmeasurable_is_unchecked() {
     let (times, values) = rc(0.6);
     let file = raw(&times, &values);
