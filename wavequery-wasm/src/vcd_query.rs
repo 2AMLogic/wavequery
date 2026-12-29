@@ -21,8 +21,8 @@ use std::io::Cursor;
 use wavequery::diff::{diff_vcd, VcdDiff, VcdDiffOptions, VcdMismatch, VcdMismatchKind};
 use wavequery::fst::{is_fst, parse_fst};
 use wavequery::model::{
-    Declaration, Logic, PackedVector, ScopeKind, SignalId, SkipReason, Timescale, Trace,
-    Transition, Value,
+    Declaration, Logic, PackedVector, ScopeKind, SignalId, SkipReason, StringValue, Timescale,
+    Trace, Transition, Value,
 };
 use wavequery::parse_vcd;
 
@@ -289,7 +289,7 @@ struct SummarySignal {
     #[serde(skip_serializing_if = "Option::is_none")]
     shortest_pulse: Option<MinPulse>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value_at_end: Option<String>,
+    value_at_end: Option<SummaryValue>,
     #[serde(flatten)]
     metadata: Metadata,
 }
@@ -376,6 +376,11 @@ enum ValueOut {
         kind: &'static str,
         real: f64,
     },
+    String {
+        kind: &'static str,
+        #[serde(flatten)]
+        value: StringValue,
+    },
 }
 
 impl ValueOut {
@@ -394,6 +399,10 @@ impl ValueOut {
                     has_xz,
                 }
             }
+            Value::String(value) => Self::String {
+                kind: "string",
+                value: value.clone(),
+            },
             Value::Real(real) => Self::Real {
                 kind: "real",
                 real: *real,
@@ -811,11 +820,19 @@ fn slice_transitions(
     }
 }
 
-fn compact_value_label(value: &Value) -> String {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SummaryValue {
+    Label(String),
+    String(StringValue),
+}
+
+fn compact_value_label(value: &Value) -> SummaryValue {
     match value {
-        Value::Scalar(l) => l.name().to_owned(),
-        Value::Vector(v) => format_vector(v).1,
-        Value::Real(r) => format!("{r}"),
+        Value::Scalar(l) => SummaryValue::Label(l.name().to_owned()),
+        Value::Vector(v) => SummaryValue::Label(format_vector(v).1),
+        Value::Real(r) => SummaryValue::Label(format!("{r}")),
+        Value::String(value) => SummaryValue::String(value.clone()),
     }
 }
 

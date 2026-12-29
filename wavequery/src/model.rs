@@ -2,7 +2,7 @@
 //! Query times are the unsigned tick counts in the file. The optional
 //! [`Timescale`] gives the physical duration of one tick.
 
-use serde::ser::{Serialize, Serializer};
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::fmt::{self, Write};
 
 /// A number as JSON writes it. A finite number is a JSON number in its
@@ -289,8 +289,7 @@ impl SignalId {
 pub struct Declaration {
     pub scope: Option<usize>,
     pub kind: VarKind,
-    /// The width in bits; 0 for a variable-length string, whose values the
-    /// FST reader skips.
+    /// The width in bits; 0 for a variable-length string.
     pub width: usize,
     pub reference: String,
     pub range: Option<BitRange>,
@@ -305,10 +304,18 @@ pub struct Declaration {
     pub skipped: Option<SkipReason>,
 }
 
+impl Declaration {
+    /// Variable-length FST geometry has zero width, including on aliases.
+    /// A VCD real can also declare a width of zero.
+    pub fn is_variable_length_string(&self) -> bool {
+        self.width == 0 && !self.kind.is_real() && self.skipped.is_none()
+    }
+}
+
 /// Why a reader kept no values of a declared variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
-    /// An FST variable-length string, which [`Value`] cannot hold.
+    /// Reported by earlier FST readers for variable-length strings.
     VariableLengthString,
     /// An FST port's states and strengths, which [`Value`] cannot hold.
     PortStrength,
@@ -441,11 +448,45 @@ impl fmt::Display for PackedVector {
     }
 }
 
+/// The bounded byte prefix of one FST string assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringValue {
+    /// The first [`Self::MAX_BYTES`] bytes, or the entire payload if shorter.
+    pub bytes: Box<[u8]>,
+    /// Whether additional bytes followed this prefix in the file.
+    pub truncated: bool,
+}
+
+impl StringValue {
+    /// Maximum number of payload bytes kept per assignment.
+    pub const MAX_BYTES: usize = 256;
+
+    pub fn new(payload: &[u8]) -> Self {
+        Self {
+            bytes: payload[..payload.len().min(Self::MAX_BYTES)].into(),
+            truncated: payload.len() > Self::MAX_BYTES,
+        }
+    }
+}
+
+impl Serialize for StringValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serializer.serialize_struct("StringValue", 2)?;
+        match std::str::from_utf8(&self.bytes) {
+            Ok(text) => value.serialize_field("text", text)?,
+            Err(_) => value.serialize_field("bytes", &self.bytes)?,
+        }
+        value.serialize_field("truncated", &self.truncated)?;
+        value.end()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Scalar(Logic),
     Vector(PackedVector),
     Real(f64),
+    String(StringValue),
 }
 
 #[derive(Debug, PartialEq)]

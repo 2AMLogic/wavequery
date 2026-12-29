@@ -22,8 +22,8 @@ accident. `wq --help` prints the synopsis.
 - An FST file gives the same answers as the VCD it was converted from, with
   `"format":"fst"`. Every verb that reads a VCD reads it. What it holds is
   what the trace holds: a value change inside a `$dumpoff` region stays, a
-  signal nothing was written to is `x` from the start rather than without a
-  value, and a real signal is 64 bits wide.
+  logic signal can take its initial value from the block frame, and a real
+  signal is 64 bits wide.
 - The scope and variable kinds an FST hierarchy adds for SystemVerilog and
   VHDL (a package, a struct, an interface, a generate block; `bit`, `int`,
   `byte`, `enum` and the rest) are read under their own names, never
@@ -31,9 +31,8 @@ accident. `wq --help` prints the synopsis.
   that refer to it. The nine values of VHDL `std_logic` are read by the
   `to_X01Z` rule of IEEE 1164: `u`, `w` and `-` are `x`, `l` is `0` and `h`
   is `1`, and the document says so with `"nine_value":true`. A
-  variable-length string is listed with the width 0 and the reason
-  `"skipped":"variable_length_string"`; its changes are not read, and the
-  rest of the file loads. A port that `vcd2fst` wrote from an EVCD carries a
+  variable-length string has width 0. Its assignments are read at the file's
+  integer ticks. A port that `vcd2fst` wrote from an EVCD carries a
   state and two strengths per bit, which have no four-state value: it is
   listed at its width with `"skipped":"port_strength"`, and its changes are
   not read. Not read, each an `invalid_fst` diagnostic that
@@ -105,6 +104,15 @@ accident. `wq --help` prints the synopsis.
   as `x`, `L` as `0`, `H` as `1`, `0`, `1` and `Z` as themselves. Every
   document over such a file carries `"nine_value":true`, and `wq signals`
   marks the signals whose values were mapped.
+- An FST string value holds the first **256 bytes** of the assignment.
+  If those bytes form valid UTF-8, the value is an object such as
+  `{"text":"ready","truncated":false}`. Otherwise it carries the byte values
+  in order, for example `{"bytes":[255,0,128],"truncated":false}`. The byte
+  form also preserves a partial UTF-8 character at the cap. The value's
+  `truncated` field is true exactly when the original payload exceeded 256
+  bytes. The document's `truncated` field reports the event or row limit
+  independently. Before the first assignment the value is `null`. An empty
+  assignment is `{"text":"","truncated":false}`.
 - A real sample is a JSON number. A complex sample is `{"re":..,"im":..}`.
 - A number that is not finite is written as its name, `"NaN"`, `"Infinity"`
   or `"-Infinity"`, because JSON has no other way to write it.
@@ -175,12 +183,10 @@ refer to once: its name, and each value as bits with its label, in the file's
 order. `--limit` also bounds the labels of all the tables together; a table
 that was cut carries `"truncated":true`, and so does the document.
 `nine_value` marks a signal
-whose nine-value digits were read as four. `skipped` says why a signal
-holds no values: `variable_length_string` for a string, which is listed at
-the width 0 so the rest of the file loads, and `port_strength` for a port
-whose values are states and strengths. If a skipped signal supplies the clock
-for `sample`, the signal for `period`, or either edge for `delay`, the query
-returns `unsupported` with that reason.
+whose nine-value digits were read as four. A port whose values include drive
+strengths carries `"skipped":"port_strength"`. A readable string lists
+`"kind":"string","width":0` without a `skipped` field. A query that uses a
+string or a skipped port as a clock or measurement input returns `unsupported`.
 
     wq signals counter.vcd --scope top.sink
     {"format":"vcd",...,"limit":1000,"signals":[{"index":6,"name":"top.sink.clk_in","kind":"wire","width":1,"range":null},{"index":7,"name":"top.sink.data[0:7]","kind":"wire","width":8,"range":{"left":0,"right":7}},{"index":8,"name":"top.sink.sensed","kind":"real","width":64,"range":null}],"truncated":false}
@@ -213,15 +219,16 @@ The cap applies to the combined event list.
     wq slice tran.raw --signals 'v(in),v(out)' --start 5e-7 --end 2e-6 --max-events 3
     {"format":"raw",...,"signals":[{"index":1,"name":"v(in)"},{"index":2,"name":"v(out)"}],"start":5e-7,"end":2e-6,"max_events":3,"initial":[{"index":1,"signal":"v(in)","value":0.4309675302776312},{"index":2,"signal":"v(out)","value":0.00009285308587540261}],"events":[{"at":5.509675302776312e-7,"index":1,"signal":"v(in)","value":0.5509675302776312},{"at":5.509675302776312e-7,"index":2,"signal":"v(out)","value":0.0001517545130527826},{"at":6.709675302776312e-7,"index":1,"signal":"v(in)","value":0.6709675302776312}],"truncated":true}
 
-`transitions` lists the changes of one VCD signal. `--start` defaults to 0
-and `--end` to the last timestamp in the file. It reads VCD files only.
+`transitions` lists the changes of one VCD or FST signal. `--start` defaults to 0
+and `--end` to the last timestamp in the file.
 
     wq transitions counter.vcd --signal top.clk
     {"format":"vcd",...,"signal":"top.clk","start":0,"end":20,"max_events":1000,"events":[{"at":0,"value":"x"},{"at":2,"value":"0"},{"at":5,"value":"1"},{"at":10,"value":"0"},{"at":15,"value":"1"},{"at":20,"value":"0"}],"truncated":false}
 
 `sample` lists, for each edge of a clock in the closed window, the value of
-each selected signal. It reads VCD files only. `--start` defaults to 0 and
-`--end` to the last timestamp; `--max-events` caps the rows.
+each selected signal. It reads VCD and FST files, including FST string data.
+`--start` defaults to 0 and `--end` to the last timestamp. `--max-events`
+caps the rows.
 
     wq sample counter.vcd --clock top.clk --signals 'top.count[7:0],top.ready' --end 15
     {"format":"vcd",...,"clock":{"index":0,"name":"top.clk"},"signals":[{"index":2,"name":"top.count[7:0]"},{"index":1,"name":"top.ready"}],"edge":"rising","reading":"before","start":0,"end":15,"max_events":1000,"rows":[{"at":5,"edge":"rising","clean":true,"values":["00000000","1"]},{"at":15,"edge":"rising","clean":true,"values":["00000001","0"]}],"truncated":false}
@@ -652,8 +659,8 @@ one of its three distinct values, because a write at `t0` replaced it.
   signal whose scope path is the prefix or lies inside it, in file order,
   each once however many aliases it has. Each timeline is reported under
   its first selected declaration with readable logic values. Real variables
-  (`real`, `real_parameter`, `realtime` or `shortreal`), events and
-  declarations whose values the reader skipped are ineligible.
+  (`real`, `real_parameter`, `realtime` or `shortreal`), variable-length
+  strings, events and declarations whose values the reader skipped are ineligible.
   A timeline with no eligible declaration counts once in `skipped` and
   consumes none of the bit budget.
 - **Window.** `--start` defaults to 0 and `--end` to the last timestamp, both
@@ -1017,9 +1024,8 @@ The comparison rules are those of the
   `--signals` that neither side has is `unknown_signal`. A name that two
   signals of one file share is `ambiguous_signal` when both files have it,
   never resolved to the first of them.
-- If either FST file skipped the values of a selected signal, for example a
-  variable-length string, `diff` reports `unsupported`. Use `--signals` to
-  compare signals whose values are available.
+- Selecting a variable-length string or a port with skipped values on either side
+  returns `unsupported`. Use `--signals` to compare bit or numeric signals.
 
 **Only the shared range is compared**, and `range` states it. Data outside it
 does not affect the verdict, so a candidate that ends early can pass: compare
@@ -1162,9 +1168,10 @@ manifest, the checks and the report are those of the library's
   and per error, in trace path, plot and manifest order. A failure carries
   the counterexample: `at`, `expected`, `actual` and the `window` it was
   found in, with up to `max_events` samples around it. An error carries a
-  `reason` and a `message`. If the reader skipped a selected signal's values,
-  `diff`, `no_x_z`, `equals` and `activity` record an `unsupported` error. This also
-  applies to the clock of an `equals` check. `pass` is `true` only when
+  `reason` and a `message`. If a check selects a variable-length string or a
+  signal with skipped values, `diff`, `no_x_z`, `equals` and `activity` record
+  an `unsupported` error. This also applies to the clock of an `equals`
+  check. `pass` is `true` only when
   nothing failed, no check went unevaluated and at least one trace was found.
   The report includes `"nine_value":true` when any target or diff reference
   contains mapped `std_logic` values, even when all checks pass.
@@ -1322,8 +1329,8 @@ in the state across the requested window.
 `max_zero_width` sees only glitches without duration: a pulse one tick or more
 wide is two ordinary changes. A signal without a value is `x`, so `max_x_dwell`
 counts the time before its first write; a window without duration has no dwell.
-A `real` variable, an `event`, a variable whose values the reader skipped and a
-rawfile plot are `unsupported`. The check supports up to 65,536 bits per
+A `real` variable, an `event`, a variable-length string, a variable with skipped
+values and a rawfile plot are `unsupported`. The check supports up to 65,536 bits per
 signal. Wider declarations produce an `unsupported` record. A reversed window
 or one past the last timestamp is an `invalid_window` error of the check.
 

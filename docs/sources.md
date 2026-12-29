@@ -51,8 +51,11 @@ reference's layout):
 - The nine `std_logic` digits are mapped to four states by the `to_X01Z`
   rule of IEEE 1164 (`u`, `w`, `-` to `x`; `l` to `0`; `h` to `1`) and the
   output says so, rather than widening the value type.
-- A variable-length string is listed at the width 0 and its changes are
-  not read; the rest of the file loads.
+- #100 listed a variable-length string at width 0. For #129,
+  `fst-reader` 0.17.1's `src/reader.rs` supplied the string record layout.
+  Its `read_signals` callback independently confirmed the ticks and full byte
+  payloads of `tests/fixtures/fst/strings.fst`, including the zero-length
+  write. The wavequery reader retains up to 256 bytes per assignment.
 
 Differences from the reference, found with `vcd2fst` output:
 
@@ -67,8 +70,6 @@ Differences from the reference, found with `vcd2fst` output:
   reader, are a typed `Unsupported` error rather than an attempt, as are a
   scope, variable or attribute type the reference does not define and a
   one-bit value with no nine-value form.
-- The reference reads the values of a variable-length string; this reader
-  skips them (above).
 
 From `vcd2fst` 3.3.121 output (`fixtures/fst/port/port.fst`): a port's
 encoded length `3 * bits + 2` is also its geometry value, and its frame

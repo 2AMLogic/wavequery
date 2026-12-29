@@ -123,8 +123,8 @@
 //!   the last, for `max_zero_width` at the first zero-width change, for a
 //!   dwell bound over the stretch that takes the bit's cumulative dwell
 //!   above its bound, and for a minimum over the whole window. A window
-//!   without duration has no dwell. An `event`, a `real`, a skipped variable
-//!   or a signal wider than 65,536 bits is an `unsupported` error.
+//!   without duration has no dwell. An `event`, a `real`, a variable-length string,
+//!   a skipped variable or a signal wider than 65,536 bits is an `unsupported` error.
 //! - **`diff`** compares each trace against a reference file with
 //!   [`crate::diff`]: plot `i` of a candidate against plot `i` of the
 //!   reference. An unfiltered rawfile comparison requires matching plot indices
@@ -805,8 +805,8 @@ pub enum Check {
     /// scalar or vector, over the closed window `[start, end]`, as
     /// [`crate::activity::summarize`] and `wq activity` measure it. At least
     /// one bound is named, and a value equal to its bound holds. A `real`
-    /// variable, an `event`, a skipped variable, or a signal wider than
-    /// 65,536 bits cannot be checked. A window that is reversed or ends past
+    /// variable, an `event`, a variable-length string, a skipped variable,
+    /// or a signal wider than 65,536 bits cannot be checked. A window that is reversed or ends past
     /// the last timestamp is an error of the check, not of the manifest.
     ///
     /// Bounds of the signal are reported first, in the order below, then
@@ -1747,12 +1747,13 @@ pub struct Window {
     pub end: Time,
 }
 
-/// A value: a four-state string at the declared width, a real number, a
-/// complex sample, or a count.
+/// A four-state value, FST string, real number, complex sample, or count.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sample {
     /// `0`, `1`, `x` and `z` digits, as [`crate::diff`] spells a VCD value.
     Logic(String),
+    /// A bounded FST string value.
+    String(Box<model::StringValue>),
     /// A real sample, or a real measure.
     Real(f64),
     /// A complex sample.
@@ -1765,6 +1766,7 @@ impl Serialize for Sample {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Logic(text) => serializer.serialize_str(text),
+            Self::String(value) => value.serialize(serializer),
             Self::Real(value) => Number(*value).serialize(serializer),
             Self::Count(count) => serializer.serialize_u64(*count),
             Self::Complex(re, im) => {
@@ -1793,6 +1795,7 @@ fn logic_text(value: &Value) -> Sample {
         Value::Scalar(logic) => Sample::Logic(logic.name().to_owned()),
         Value::Vector(bits) => Sample::Logic(bits.to_string()),
         Value::Real(real) => Sample::Real(*real),
+        Value::String(value) => Sample::String(Box::new(value.clone())),
     }
 }
 
@@ -2634,7 +2637,7 @@ impl<'a, 'f> Digital<'a, 'f> {
             Some(Value::Vector(bits)) => {
                 (0..bits.width()).any(|bit| matches!(bits.bit(bit), Some(Logic::X | Logic::Z)))
             }
-            Some(Value::Real(_)) => false,
+            Some(Value::Real(_) | Value::String(_)) => false,
         };
         let initial = self.trace.value_at(signal, start);
         let mut failures = self.frame.failures();
@@ -2756,25 +2759,30 @@ fn find_declaration<'a>(trace: &'a model::Trace, name: &str) -> Result<&'a Decla
     found.ok_or(Problem::UnknownSignal)
 }
 
-fn digital_signal<'a>(
+/// A bit or numeric measurement input.
+fn numeric_declaration<'a>(
     frame: &Frame,
     trace: &'a model::Trace,
     name: &str,
 ) -> Result<&'a Declaration, Fault> {
     let declaration = find_declaration(trace, name).map_err(|reason| {
-        frame.fault(
-            Some(name),
-            reason,
-            match reason {
-                Problem::AmbiguousSignal => {
-                    format!("several VCD signals are named `{name}` in `{}`", frame.path)
-                }
-                _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
-            },
-        )
+        let message = match reason {
+            Problem::AmbiguousSignal => {
+                format!("several VCD signals are named `{name}` in `{}`", frame.path)
+            }
+            _ => format!("no VCD signal named `{name}` in `{}`", frame.path),
+        };
+        frame.fault(Some(name), reason, message)
     })?;
-    if let Some(reason) = declaration.skipped {
+    if declaration.is_variable_length_string() {
         return Err(frame.fault(
+            Some(name),
+            Problem::Unsupported,
+            format!("`{name}` in `{}` is a variable-length string", frame.path),
+        ));
+    }
+    match declaration.skipped {
+        Some(reason) => Err(frame.fault(
             Some(name),
             Problem::Unsupported,
             format!(
@@ -2782,8 +2790,17 @@ fn digital_signal<'a>(
                 frame.path,
                 reason.name()
             ),
-        ));
+        )),
+        None => Ok(declaration),
     }
+}
+
+fn digital_signal<'a>(
+    frame: &Frame,
+    trace: &'a model::Trace,
+    name: &str,
+) -> Result<&'a Declaration, Fault> {
+    let declaration = numeric_declaration(frame, trace, name)?;
     if declaration.kind.is_real() {
         Err(frame.fault(
             Some(name),
@@ -4406,7 +4423,9 @@ fn diff_fault(frame: &Frame, err: DiffError) -> Fault {
     let (signal, reason) = match &err {
         DiffError::UnknownSignal(name) => (Some(name.clone()), Problem::UnknownSignal),
         DiffError::AmbiguousSignal(name) => (Some(name.clone()), Problem::AmbiguousSignal),
-        DiffError::SkippedSignal { path, .. } => (Some(path.clone()), Problem::Unsupported),
+        DiffError::SkippedSignal { path, .. } | DiffError::StringSignal(path) => {
+            (Some(path.clone()), Problem::Unsupported)
+        }
         DiffError::MissingTimescale => (None, Problem::Unsupported),
         DiffError::InvalidTolerance => (None, Problem::InvalidMeasurement),
         DiffError::InvalidCaptureOptions(_) | DiffError::InvalidMarker(_) => {

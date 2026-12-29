@@ -110,7 +110,7 @@ pub fn is_known(value: &Value) -> bool {
         Value::Vector(bits) => {
             (0..bits.width()).all(|index| matches!(bits.bit(index), Some(Logic::Zero | Logic::One)))
         }
-        Value::Real(_) => false,
+        Value::Real(_) | Value::String(_) => false,
     }
 }
 
@@ -259,8 +259,8 @@ pub const MAX_REAL_SAMPLES: usize = crate::spectrum::MAX_POINTS;
 /// Why the samples of a word on a clock are not a real signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleError {
-    /// The signal holds no value yet, or a value with an `x` or `z` digit,
-    /// at this tick.
+    /// The signal holds a string, a value with an `x` or `z` digit, or no
+    /// value yet at this tick.
     Unknown(u64),
     /// A tick that has no exact floating-point time.
     InexactTick(u64),
@@ -296,7 +296,8 @@ impl std::error::Error for SampleError {}
 /// first: an unsigned one is the binary number they spell, a signed one the
 /// two's complement number, whatever the declared range. A one-bit value is
 /// `0` or `1` unsigned and `0` or `−1` signed, and a real value is itself.
-/// `None` when a digit is `x` or `z`, or no `f64` holds the number exactly.
+/// `None` for a string, an `x` or `z` digit, or a number outside exact `f64`
+/// representation.
 pub fn real_value(value: &Value, signed: bool) -> Option<f64> {
     number(value, signed).ok()
 }
@@ -311,6 +312,7 @@ enum NoNumber {
 fn number(value: &Value, signed: bool) -> Result<f64, NoNumber> {
     match value {
         Value::Real(real) => Ok(*real),
+        Value::String(_) => Err(NoNumber::Unknown),
         Value::Scalar(logic) => match logic {
             Logic::Zero => Ok(0.0),
             Logic::One => Ok(if signed { -1.0 } else { 1.0 }),
@@ -450,6 +452,13 @@ mod tests {
             .unwrap()[0]
             .value
             .clone()
+    }
+
+    #[test]
+    fn real_value_refuses_strings_with_numeric_text() {
+        let string = Value::String(crate::model::StringValue::new(b"123"));
+        assert_eq!(real_value(&string, false), None);
+        assert_eq!(real_value(&string, true), None);
     }
 
     #[test]

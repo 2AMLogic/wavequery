@@ -8,8 +8,8 @@ use wavequery::model::{Timescale, Value};
 use wavequery::spice_raw::{Complex, Plot, Signal};
 
 /// One value of a row: a four-state logic value as `0`, `1`, `x` and `z`
-/// digits at the declared width, a real number, or a complex sample as its
-/// `re` and `im` parts.
+/// digits at the declared width, a bounded FST string, a real number, or a
+/// complex sample as its `re` and `im` parts.
 #[derive(Clone, Copy, Debug)]
 pub enum Sample<'a> {
     Logic(&'a Value),
@@ -23,6 +23,7 @@ impl Serialize for Sample<'_> {
             Self::Logic(Value::Scalar(logic)) => serializer.serialize_str(logic.name()),
             Self::Logic(Value::Vector(bits)) => serializer.collect_str(bits),
             Self::Logic(Value::Real(real)) => Number(*real).serialize(serializer),
+            Self::Logic(Value::String(value)) => value.serialize(serializer),
             Self::Real(real) => Number(real).serialize(serializer),
             Self::Complex(sample) => {
                 let mut parts = serializer.serialize_struct("Complex", 2)?;

@@ -2,7 +2,7 @@
 //! [`crate::period`], [`crate::analog`] and [`crate::sample`], which the `wq`
 //! verbs of the same names use.
 
-use super::sampled::{coordinate, real_slice, vcd_declaration, Input, Operand};
+use super::sampled::{coordinate, real_slice, Input, Operand};
 use super::*;
 use crate::analog::{Error, EventTime, NoTransition, TransitionSpec};
 use crate::model::VarKind;
@@ -661,7 +661,7 @@ pub(super) fn period(frame: &Frame, input: Input<'_>, check: &Check) -> Outcome 
 
     // A one-bit signal of its own is read from its changes.
     if let (Input::Vcd(trace), None) = (input, with) {
-        let declaration = match vcd_declaration(frame, trace, signal) {
+        let declaration = match numeric_declaration(frame, trace, signal) {
             Ok(declaration) => declaration,
             Err(fault) => return Outcome::Errored(fault),
         };
