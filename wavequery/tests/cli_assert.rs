@@ -1165,3 +1165,230 @@ fn frequency_checks_decide_as_wq_ac_and_exit_zero_three_or_one() {
         .unwrap()
         .contains("half-power edge below the peak"));
 }
+
+/// `wq` run on `args`, which must succeed.
+fn measured(args: &[&str]) -> Value {
+    let (status, document) = common::wq(args);
+    assert_eq!(status, 0, "{args:?}: {document}");
+    document
+}
+
+/// The report of one assertion on `trace`.
+fn checked(dir: &Dir, trace: &str, assertion: Value, status: i32) -> Value {
+    dir.write(
+        "m.json",
+        json!({ "targets": files(&[trace]), "assertions": [assertion] }).to_string(),
+    );
+    verdict(&dir.0, &["m.json"], status)
+}
+
+fn number(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("{value} is no number"))
+}
+
+/// The next `f64` below a positive one.
+fn below(value: f64) -> f64 {
+    f64::from_bits(value.to_bits() - 1)
+}
+
+/// `clk` with uneven periods and `v`, a real square wave with uneven ramps.
+const TIMING: &str = "$timescale 10ps $end $scope module top $end $var wire 1 ! clk $end \
+     $var wire 1 \" d $end $var real 64 % v $end $upscope $end $enddefinitions $end \
+     #0 0! 0\" r0 % #7 1\" r0 % #10 1! r0.2 % #13 r1.1 % #20 0! r1 % #31 1! r0 % #33 0\" \
+     #41 0! r0 % #48 r0.9 % #55 1! r1 % #60 r0 % #70";
+
+#[test]
+fn a_period_check_decides_on_the_numbers_wq_period_prints() {
+    let dir = Dir::new();
+    dir.write("t.vcd", TIMING);
+    dir.write(
+        "ramp.raw",
+        tran(&[0.0, 0.7, 1.0, 0.1, 0.0, 0.3, 1.0, 1.0, 0.0, 0.0, 0.9, 0.0]),
+    );
+    let fst = format!(
+        "{}/tests/fixtures/fst/counter.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    for (trace, signal, threshold) in [
+        ("t.vcd", "top.clk", None),
+        ("t.vcd", "top.v", Some("0.33")),
+        ("ramp.raw", "v(out)", Some("0.45")),
+        (fst.as_str(), "top.clk", None),
+    ] {
+        let path = if trace == fst {
+            trace.to_owned()
+        } else {
+            dir.path(trace)
+        };
+        let mut args = vec!["period", path.as_str(), "--signal", signal];
+        let mut base = json!({ "id": "p", "kind": "period", "signal": signal });
+        if let Some(threshold) = threshold {
+            args.extend(["--threshold", threshold]);
+            base["threshold"] = json!(threshold.parse::<f64>().unwrap());
+        }
+        let printed = measured(&args);
+        let with = |fields: &[(&str, f64)]| {
+            let mut check = base.clone();
+            for (name, value) in fields {
+                check[*name] = json!(value);
+            }
+            check
+        };
+        let mut bounds = vec![
+            ("min_period", number(&printed["period"]["min"])),
+            ("max_period", number(&printed["period"]["max"])),
+            ("min_freq_hz", number(&printed["frequency_hz"])),
+            ("max_freq_hz", number(&printed["frequency_hz"])),
+            ("min_duty_cycle", number(&printed["duty_cycle"])),
+            ("max_duty_cycle", number(&printed["duty_cycle"])),
+            (
+                "max_jitter_stddev",
+                number(&printed["period_population_stddev"]),
+            ),
+        ];
+        if let Some(change) = printed["max_adjacent_period_change"].as_f64() {
+            bounds.push(("max_cycle_to_cycle_jitter", change));
+        }
+        checked(&dir, trace, with(&bounds), PASSED);
+
+        // Just inside the frequency the record repeats what was printed.
+        let frequency = number(&printed["frequency_hz"]);
+        let report = checked(
+            &dir,
+            trace,
+            with(&[("max_freq_hz", below(frequency))]),
+            FAILED,
+        );
+        assert_eq!(report["records"][0]["actual"], printed["frequency_hz"]);
+        let longest = number(&printed["period"]["max"]);
+        let report = checked(&dir, trace, with(&[("max_period", below(longest))]), FAILED);
+        assert_eq!(number(&report["records"][0]["actual"]), longest, "{report}");
+        assert_eq!(report["records"][0]["at"], printed["longest_period_start"]);
+    }
+}
+
+#[test]
+fn the_first_transition_of_a_slew_check_is_the_one_wq_slew_prints() {
+    let dir = Dir::new();
+    dir.write("t.vcd", TIMING);
+    dir.write("ramp.raw", tran(&[0.0, 0.7, 1.0, 0.1, 0.0, 0.3, 1.0]));
+    // One edge, so the levels of the window ends leave one transition.
+    dir.write("edge.raw", tran(&[0.0, 0.7, 1.0]));
+    for (trace, signal, levels) in [
+        ("t.vcd", "top.v", true),
+        ("ramp.raw", "v(out)", true),
+        ("edge.raw", "v(out)", false),
+    ] {
+        let path = dir.path(trace);
+        let mut args = vec!["slew", path.as_str(), "--signal", signal];
+        let mut check = json!({ "id": "s", "kind": "slew", "signal": signal });
+        if levels {
+            args.extend(["--low", "0", "--high", "1"]);
+            check["low"] = json!(0.0);
+            check["high"] = json!(1.0);
+        }
+        let printed = measured(&args);
+        let time = number(&printed["transition_time"]);
+        check["max"] = json!(below(time));
+        let report = checked(&dir, trace, check.clone(), FAILED);
+        let first = &report["records"][0];
+        assert_eq!(first["actual"], printed["transition_time"], "{report}");
+        close(&first["at"], number(&printed["from_time"]));
+        close(&first["window"]["end"], number(&printed["to_time"]));
+
+        // Alone in its window, the transition meets bounds equal to it.
+        check["min"] = json!(time);
+        check["max"] = json!(time);
+        if levels {
+            // A rounded end can fall just short of the crossing.
+            check["end"] = json!(number(&printed["to_time"]) * (1.0 + 1e-12));
+        }
+        checked(&dir, trace, check, PASSED);
+    }
+}
+
+#[test]
+fn a_margin_check_decides_on_the_numbers_wq_margin_prints() {
+    let dir = Dir::new();
+    dir.write("t.vcd", TIMING);
+    let fst = format!(
+        "{}/tests/fixtures/fst/counter.fst",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    for (trace, clock, data) in [
+        ("t.vcd", "top.clk", "top.d"),
+        (fst.as_str(), "top.clk", "top.valid"),
+    ] {
+        let path = if trace == fst {
+            trace.to_owned()
+        } else {
+            dir.path(trace)
+        };
+        let printed = measured(&["margin", &path, "--clock", clock, "--data", data]);
+        let setup = printed["setup"]["min"].as_u64().expect("a setup time");
+        // `valid` never changes again, and the trace runs 5 past its last edge.
+        let hold = printed["hold"]["min"].as_u64().unwrap_or(5);
+        let check = |setup: u64, hold: u64| {
+            json!({ "id": "m", "kind": "margin", "signal": data, "clock": clock,
+                    "min_setup": setup, "min_hold": hold })
+        };
+        checked(&dir, trace, check(setup, hold), PASSED);
+        let report = checked(&dir, trace, check(setup + 1, hold), FAILED);
+        assert_eq!(report["records"][0]["actual"], setup);
+        assert_eq!(report["records"][0]["at"], printed["setup"]["min_at"]);
+        let report = checked(&dir, trace, check(setup, hold + 1), FAILED);
+        assert_eq!(report["records"][0]["actual"], hold);
+    }
+}
+
+#[test]
+fn timing_checks_on_a_pair_match_the_verbs_and_report_a_missing_edge() {
+    let dir = Dir::new();
+    let points: Vec<Vec<Sample>> = [0.0, 0.8, 1.0, 0.1, 0.0, 0.9, 1.0, 0.0, 0.7]
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            vec![
+                Sample::Real(1e-6 * index as f64),
+                Sample::Real(value),
+                Sample::Real(0.1),
+            ]
+        })
+        .collect();
+    let variables = [("time", "time"), ("v(p)", "voltage"), ("v(n)", "voltage")];
+    dir.write(
+        "corners/tt.raw",
+        raw_file("Transient Analysis", &variables, &points, false),
+    );
+    let path = dir.path("corners/tt.raw");
+    let printed = measured(&[
+        "period",
+        &path,
+        "--signal",
+        "v(p)",
+        "--mean",
+        "v(n)",
+        "--threshold",
+        "0.3",
+    ]);
+    dir.write(
+        "m.json",
+        json!({
+            "targets": [{ "source": "directory", "path": "corners" }],
+            "assertions": [
+                { "id": "p", "kind": "period", "signal": "v(p)", "with": "v(n)", "combine": "mean",
+                  "threshold": 0.3, "min_period": printed["period"]["min"],
+                  "max_period": printed["period"]["max"] },
+                { "id": "none", "kind": "period", "signal": "v(p)", "with": "v(n)",
+                  "threshold": 5.0, "max_period": 1.0 }
+            ]
+        })
+        .to_string(),
+    );
+    let report = verdict(&dir.0, &["m.json"], FAILED);
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["records"][0]["reason"], "too_few_periods");
+    assert_eq!(report["records"][0]["with"], "v(n)");
+}

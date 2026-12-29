@@ -3,6 +3,9 @@
 //! `tests/fixtures` and from traces written into a temporary directory, so
 //! the public reader, measurement and diff modules are exercised end to end.
 
+mod common;
+
+use common::fst_writer as w;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4108,4 +4111,573 @@ fn a_pair_arms_its_hysteresis_on_the_exact_band_edge() {
         ]
     }));
     assert_eq!(report.passed, 1, "{report:?}");
+}
+
+/// The `timing` traces. `clk` rises at 10, 30, 52 and 70 (periods 20, 22 and
+/// 18) and falls at 20, 38 and 61 (high times 10, 8 and 9). `d` changes at
+/// 27, 32, 45, 68 (to `x`) and 69. `v` ramps: up over [10, 20], down over
+/// [30, 34], up over [40, 60], down over [70, 80]. `gnd` is zero throughout,
+/// on a time axis of its own.
+const BITS: [(u64, &str, u8); 12] = [
+    (10, "!", b'1'),
+    (20, "!", b'0'),
+    (27, "\"", b'1'),
+    (30, "!", b'1'),
+    (32, "\"", b'0'),
+    (38, "!", b'0'),
+    (45, "\"", b'1'),
+    (52, "!", b'1'),
+    (61, "!", b'0'),
+    (68, "\"", b'x'),
+    (69, "\"", b'1'),
+    (70, "!", b'1'),
+];
+const RAMPS: [(u64, f64); 9] = [
+    (0, 0.0),
+    (10, 0.0),
+    (20, 1.0),
+    (30, 1.0),
+    (34, 0.0),
+    (40, 0.0),
+    (60, 1.0),
+    (70, 1.0),
+    (80, 0.0),
+];
+
+fn timing_vcd(timescale: &str) -> String {
+    let mut text = format!(
+        "{timescale} $scope module top $end $var wire 1 ! clk $end $var wire 1 \" d $end \
+         $var real 64 % v $end $var real 64 & gnd $end $upscope $end $enddefinitions $end\n"
+    );
+    for tick in 0..=80 {
+        let mut changes = String::new();
+        if tick == 0 {
+            changes.push_str("0! 0\" r0 & ");
+        }
+        if tick == 80 {
+            changes.push_str("r0 & ");
+        }
+        for (_, id, digit) in BITS.iter().filter(|bit| bit.0 == tick) {
+            changes.push_str(&format!("{}{id} ", *digit as char));
+        }
+        for (_, value) in RAMPS.iter().filter(|ramp| ramp.0 == tick) {
+            changes.push_str(&format!("r{value} % "));
+        }
+        if !changes.is_empty() {
+            text.push_str(&format!("#{tick} {changes}\n"));
+        }
+    }
+    text
+}
+
+/// [`timing_vcd`] as an FST file.
+fn timing_fst() -> Vec<u8> {
+    let widths = [1u32, 1, 0, 0];
+    let mut hier = Vec::new();
+    w::scope(&mut hier, 0, "top");
+    w::var(&mut hier, 16, "clk", 1, 0);
+    w::var(&mut hier, 16, "d", 1, 0);
+    w::var(&mut hier, 3, "v", 8, 0);
+    w::var(&mut hier, 3, "gnd", 8, 0);
+    w::upscope(&mut hier);
+    let mut times: Vec<u64> = BITS.iter().map(|bit| bit.0).collect();
+    times.extend(RAMPS.iter().map(|ramp| ramp.0).filter(|&tick| tick > 0));
+    times.sort_unstable();
+    times.dedup();
+    // Each record counts in entries of the time table from the one before.
+    let records = |changes: &[(u64, Vec<u8>)], encode: &dyn Fn(u32, &[u8]) -> Vec<u8>| {
+        let mut previous = 0;
+        let mut out = Vec::new();
+        for (tick, value) in changes {
+            let index = times.binary_search(tick).unwrap() as u32;
+            out.extend(encode(index - previous, value));
+            previous = index;
+        }
+        out
+    };
+    let bit = |id: &str| -> Vec<(u64, Vec<u8>)> {
+        BITS.iter()
+            .filter(|bit| bit.1 == id)
+            .map(|bit| (bit.0, vec![bit.2]))
+            .collect()
+    };
+    // An `x` record holds the delta above four bits, the last of them set.
+    let one_bit = |delta: u32, digit: &[u8]| match digit[0] {
+        b'x' => w::uvar((u64::from(delta) << 4) | 1),
+        digit => w::one_bit(delta, digit),
+    };
+    let real = |delta, value: &[u8]| w::real(delta, f64::from_le_bytes(value.try_into().unwrap()));
+    let reals = |changes: &[(u64, f64)]| -> Vec<(u64, Vec<u8>)> {
+        changes
+            .iter()
+            .map(|&(tick, value)| (tick, value.to_le_bytes().to_vec()))
+            .collect()
+    };
+    let chains = vec![
+        (0, records(&bit("!"), &one_bit)),
+        (1, records(&bit("\""), &one_bit)),
+        (2, records(&reals(&RAMPS[1..]), &real)),
+        (3, records(&reals(&[(80, 0.0)]), &real)),
+    ];
+    // The values at tick zero; a real is the bytes after its record's delta.
+    let mut frame = b"00".to_vec();
+    for _ in 0..2 {
+        frame.extend(&w::real(0, 0.0)[1..]);
+    }
+    let data = w::section(0, 80, &widths, &times, Some(&frame), &chains);
+    let mut file = w::header(80, -9, "writer", "");
+    file.extend(data);
+    file.extend(w::geometry(&widths));
+    file.extend(w::hierarchy(&hier));
+    w::finish(file)
+}
+
+/// The ramps as a transient plot in seconds, one tick a nanosecond.
+fn timing_raw(scale: f64) -> String {
+    let mut text = format!(
+        "Title: ramps\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 3\nNo. Points: {}\nVariables:\n0 time time\n1 v(out) voltage\n2 v(gnd) voltage\nValues:\n",
+        RAMPS.len()
+    );
+    for (index, (tick, value)) in RAMPS.iter().enumerate() {
+        text.push_str(&format!(
+            "{index} {}\n\t{}\n\t0\n",
+            *tick as f64 * 1e-9,
+            value * scale
+        ));
+    }
+    text
+}
+
+const NS: &str = "$timescale 1ns $end";
+
+/// The report of the assertions on the timing VCD, which the FST of the same
+/// trace must repeat.
+fn timed(assertions: Value) -> Report {
+    let dir = TempDir::new();
+    let report =
+        |path: String| run(&json!({ "targets": files(&[&path]), "assertions": assertions }));
+    let vcd = report(dir.write("t.vcd", timing_vcd(NS)));
+    let fst = report(dir.write("t.fst", timing_fst()));
+    let strip = |report: &Report| report.to_json().unwrap().replace(&dir.path(""), "");
+    assert_eq!(
+        strip(&vcd).replace("t.vcd", "t"),
+        strip(&fst).replace("t.fst", "t")
+    );
+    vcd
+}
+
+/// `(assertion, reason, at, actual)` of every failure.
+fn found(report: &Report) -> Vec<(&str, Violation, Option<f64>, Option<f64>)> {
+    failures(report)
+        .into_iter()
+        .map(|failure| {
+            let number = |time: Time| match time {
+                Time::Tick(tick) => tick as f64,
+                Time::Real(at) => at,
+                Time::Femtoseconds(fs) => fs as f64,
+            };
+            let actual = match failure.actual {
+                Some(Sample::Real(value)) => Some(value),
+                Some(Sample::Count(count)) => Some(count as f64),
+                _ => None,
+            };
+            (
+                failure.assertion.as_str(),
+                failure.reason,
+                failure.at.map(number),
+                actual,
+            )
+        })
+        .collect()
+}
+
+fn check(id: &str, kind: &str, fields: Value) -> Value {
+    let mut check = json!({ "id": id, "kind": kind });
+    check
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    check
+}
+
+#[test]
+fn period_bounds_equal_to_the_measures_pass_and_tighter_ones_name_the_period() {
+    let clk = |id: &str, mut fields: Value| {
+        fields["signal"] = json!("top.clk");
+        check(id, "period", fields)
+    };
+    let stddev = (8.0f64 / 3.0).sqrt();
+    let report = timed(json!([clk(
+        "exact",
+        json!({
+            "min_period": 18.0, "max_period": 22.0, "min_freq_hz": 5e7, "max_freq_hz": 5e7,
+            "min_duty_cycle": 0.45, "max_duty_cycle": 0.45, "max_jitter_stddev": stddev,
+            "max_cycle_to_cycle_jitter": 4.0, "min_periods": 3
+        })
+    )]));
+    assert_eq!((report.pass, report.passed), (true, 1), "{report:?}");
+
+    let report = timed(json!([
+        clk("short", json!({ "min_period": 19.0 })),
+        clk("long", json!({ "max_period": 21.0 })),
+        clk("slow", json!({ "min_freq_hz": 6e7 })),
+        clk("fast", json!({ "max_freq_hz": 4e7 })),
+        clk("duty", json!({ "max_duty_cycle": 0.4 })),
+        clk("low_duty", json!({ "min_duty_cycle": 0.5 })),
+        clk("jitter", json!({ "max_jitter_stddev": 1.0 })),
+        clk("c2c", json!({ "max_cycle_to_cycle_jitter": 1.0 })),
+        clk("count", json!({ "min_periods": 4 })),
+        clk(
+            "window",
+            json!({ "max_period": 100.0, "start": 31.0, "end": 60.0 })
+        ),
+        clk("falling", json!({ "edge": "falling", "max_period": 20.0 })),
+    ]));
+    use Violation::*;
+    assert_eq!(
+        found(&report),
+        [
+            ("short", PeriodTooShort, Some(52.0), Some(18.0)),
+            ("long", PeriodTooLong, Some(30.0), Some(22.0)),
+            ("slow", FrequencyTooLow, Some(30.0), Some(5e7)),
+            ("fast", FrequencyTooHigh, Some(52.0), Some(5e7)),
+            ("duty", DutyCycleTooHigh, Some(10.0), Some(0.45)),
+            ("low_duty", DutyCycleTooLow, Some(30.0), Some(0.45)),
+            ("jitter", JitterTooHigh, Some(30.0), Some(stddev)),
+            ("c2c", CycleToCycleJitterTooHigh, Some(10.0), Some(2.0)),
+            ("c2c", CycleToCycleJitterTooHigh, Some(30.0), Some(4.0)),
+            ("count", TooFewPeriods, None, Some(3.0)),
+            // No period lies inside the window.
+            ("window", TooFewPeriods, None, Some(0.0)),
+            ("falling", PeriodTooLong, Some(38.0), Some(23.0)),
+        ]
+    );
+}
+
+#[test]
+fn period_never_passes_on_a_quantity_the_trace_does_not_define() {
+    // Two rising edges: one period, and no adjacent pair.
+    let report = timed(json!([
+        check(
+            "c2c",
+            "period",
+            json!({ "signal": "top.clk", "end": 40.0, "max_cycle_to_cycle_jitter": 9.0 })
+        ),
+        check(
+            "unthreshold",
+            "period",
+            json!({ "signal": "top.v", "max_period": 9.0 })
+        ),
+        check(
+            "bit_threshold",
+            "period",
+            json!({ "signal": "top.clk", "threshold": 0.5, "max_period": 9.0 })
+        ),
+        check(
+            "fraction",
+            "period",
+            json!({ "signal": "top.clk", "start": 0.5, "max_period": 9.0 })
+        ),
+        check(
+            "missing",
+            "period",
+            json!({ "signal": "top.nope", "max_period": 9.0 })
+        ),
+    ]));
+    assert_eq!(
+        faults(&report)
+            .iter()
+            .map(|fault| fault.reason)
+            .collect::<Vec<_>>(),
+        [
+            Problem::Unavailable,
+            Problem::InvalidMeasurement,
+            Problem::Unsupported,
+            Problem::InvalidWindow,
+            Problem::UnknownSignal,
+        ]
+    );
+
+    let dir = TempDir::new();
+    let untimed = dir.write("t.vcd", timing_vcd(""));
+    let report = run(&json!({
+        "targets": files(&[&untimed]),
+        "assertions": [
+            check("hz", "period", json!({ "signal": "top.clk", "min_freq_hz": 1.0 })),
+            check("ticks", "period", json!({ "signal": "top.clk", "max_period": 22.0 })),
+        ]
+    }));
+    assert_eq!((report.passed, report.errored), (1, 1));
+    assert_eq!(faults(&report)[0].reason, Problem::Unsupported);
+
+    let report = run(&json!({
+        "targets": files(&["tests/fixtures/dc_ascii.raw"]),
+        "assertions": [check("dc", "period", json!({ "signal": "v(in)", "threshold": 0.5, "max_period": 1.0 }))]
+    }));
+    assert_eq!(
+        faults(&report)[0].reason,
+        Problem::Unsupported,
+        "{report:?}"
+    );
+}
+
+#[test]
+fn slew_checks_every_complete_transition_of_reals_and_pairs() {
+    let levels = |id: &str, mut fields: Value| {
+        fields["signal"] = json!("top.v");
+        fields["low"] = json!(0.0);
+        fields["high"] = json!(1.0);
+        check(id, "slew", fields)
+    };
+    let report = timed(json!([
+        levels("max", json!({ "max": 7.0 })),
+        levels("min", json!({ "min": 4.0, "edge": "falling" })),
+        levels("count", json!({ "min_count": 3, "edge": "rising" })),
+        levels("enough", json!({ "min_count": 4 })),
+        levels(
+            "outside",
+            json!({ "min_count": 1, "start": 12.0, "end": 18.0 })
+        ),
+        // The signal ends where it began, so the window ends make no step.
+        check("no_step", "slew", json!({ "signal": "top.v", "max": 7.0 })),
+        check(
+            "step",
+            "slew",
+            json!({ "signal": "top.v", "end": 25.0, "min": 8.5, "max": 8.5 })
+        ),
+        levels(
+            "pair",
+            json!({ "with": "top.gnd", "max": 7.0, "edge": "rising" })
+        ),
+        check(
+            "digital",
+            "slew",
+            json!({ "signal": "top.clk", "max": 7.0 })
+        ),
+    ]));
+    use Violation::*;
+    let records = found(&report);
+    let expected = [
+        ("max", AboveMax, 11.0, 8.0),
+        ("max", AboveMax, 42.0, 16.0),
+        ("max", AboveMax, 71.0, 8.0),
+        ("min", BelowMin, 30.4, 3.2),
+        ("count", TooFewTransitions, f64::NAN, 2.0),
+        ("outside", TooFewTransitions, f64::NAN, 0.0),
+        ("step", BelowMin, 11.0, 8.0),
+        ("pair", AboveMax, 11.0, 8.0),
+        ("pair", AboveMax, 42.0, 16.0),
+    ];
+    assert_eq!(records.len(), expected.len(), "{records:?}");
+    for (record, (id, reason, at, actual)) in records.iter().zip(expected) {
+        assert_eq!((record.0, record.1), (id, reason));
+        assert!(
+            record.2.map_or(at.is_nan(), |found| close(found, at)),
+            "{record:?}"
+        );
+        assert!(close(record.3.unwrap(), actual), "{record:?}");
+    }
+    assert_eq!(
+        faults(&report)
+            .iter()
+            .map(|fault| fault.reason)
+            .collect::<Vec<_>>(),
+        [Problem::Unavailable, Problem::Unsupported]
+    );
+    let pair = failures(&report)
+        .into_iter()
+        .find(|failure| failure.assertion == "pair")
+        .unwrap();
+    assert_eq!(
+        (pair.with.as_deref(), pair.combine),
+        (Some("top.gnd"), Some(Combine::Difference))
+    );
+}
+
+#[test]
+fn margin_checks_setup_and_hold_at_every_clean_edge() {
+    let margin = |id: &str, mut fields: Value| {
+        fields["signal"] = json!("top.d");
+        fields["clock"] = json!("top.clk");
+        check(id, "margin", fields)
+    };
+    let report = timed(json!([
+        // The least setup is 1 at the edge at 70, the least hold 2 at 30.
+        margin("exact", json!({ "min_setup": 1, "min_hold": 2 })),
+        margin("setup", json!({ "min_setup": 4 })),
+        margin("hold", json!({ "min_hold": 3 })),
+        // No change follows the edge at 70, and the trace runs 10 past it.
+        margin("observed", json!({ "min_hold": 10, "start": 70 })),
+        margin("unobserved", json!({ "min_hold": 11, "start": 70 })),
+        // `d` is `x` from 68 to 69, inside both required intervals.
+        margin("x_setup", json!({ "min_setup": 2, "start": 70 })),
+        margin("x_hold", json!({ "min_hold": 17, "start": 52, "end": 52 })),
+        margin("no_edge", json!({ "min_setup": 1, "start": 11, "end": 29 })),
+    ]));
+    use Violation::*;
+    assert_eq!(
+        found(&report),
+        [
+            ("setup", SetupViolation, Some(30.0), Some(3.0)),
+            ("setup", SetupViolation, Some(70.0), Some(1.0)),
+            ("hold", HoldViolation, Some(30.0), Some(2.0)),
+            ("unobserved", HoldUnobserved, Some(70.0), Some(10.0)),
+            ("x_setup", SetupViolation, Some(70.0), Some(1.0)),
+            ("x_hold", HoldViolation, Some(52.0), Some(16.0)),
+        ]
+    );
+    assert_eq!(faults(&report)[0].reason, Problem::NoSamples);
+}
+
+#[test]
+fn margin_fails_on_unknown_data_at_an_edge() {
+    // Without its write at 35, `rst_n` of `VCD` is `x` at the edges at 25
+    // and 35 and known at the others; `idle` is never written.
+    let dir = TempDir::new();
+    let vcd = dir.write("x.vcd", VCD.replace("#35 1! 1\" b0000 #", "#35 1!"));
+    let report = run(&json!({
+        "targets": files(&[&vcd]),
+        "assertions": [
+            check("x", "margin", json!({ "signal": "top.rst_n", "clock": "top.clk", "min_hold": 0 })),
+            check("never", "margin", json!({ "signal": "top.idle", "clock": "top.clk", "min_setup": 0, "end": 10 })),
+        ]
+    }));
+    assert_eq!(
+        found(&report),
+        [
+            ("x", Violation::UnknownAtEdge, Some(25.0), None),
+            ("x", Violation::UnknownAtEdge, Some(35.0), None),
+            ("never", Violation::UnknownAtEdge, Some(5.0), None),
+        ]
+    );
+}
+
+#[test]
+fn timing_checks_sweep_a_directory_of_corners_within_their_limits() {
+    let dir = TempDir::new();
+    dir.write("corners/tt.raw", timing_raw(1.0));
+    // Half the swing never reaches the upper threshold.
+    dir.write("corners/ss.raw", timing_raw(0.5));
+    let assertions = json!([
+        check(
+            "slew",
+            "slew",
+            json!({ "signal": "v(out)", "with": "v(gnd)", "low": 0.0, "high": 1.0, "max": 2e-8 })
+        ),
+        check(
+            "period",
+            "period",
+            json!({ "signal": "v(out)", "threshold": 0.6, "max_period": 4e-8, "min_freq_hz": 2e7 })
+        ),
+        check(
+            "margin",
+            "margin",
+            json!({ "signal": "v(out)", "clock": "v(gnd)", "min_setup": 1 })
+        ),
+    ]);
+    let manifest_of = |extra: Value| {
+        let mut value = json!({
+            "targets": [{ "source": "directory", "path": dir.path("corners") }],
+            "assertions": assertions
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    };
+    let report = run(&manifest_of(json!({})));
+    assert_eq!((report.passed, report.failed, report.errored), (2, 2, 2));
+    assert_eq!(
+        found(&report),
+        [
+            ("slew", Violation::TooFewTransitions, None, Some(0.0)),
+            ("period", Violation::TooFewPeriods, None, Some(0.0)),
+        ]
+    );
+    for fault in faults(&report) {
+        assert_eq!(fault.reason, Problem::Unsupported);
+    }
+
+    let mut tight = manifest_of(json!({ "max_events": 2, "max_counterexamples": 2 }));
+    tight["assertions"] = json!([check(
+        "all",
+        "slew",
+        json!({ "signal": "v(out)", "low": 0.0, "high": 0.5, "max": 1e-9 })
+    )]);
+    let report = run(&tight);
+    // Four transitions on each corner, two kept.
+    assert_eq!(
+        (report.total_records, report.records.len(), report.truncated),
+        (8, 4, true)
+    );
+    assert!(failures(&report).iter().all(|f| f.samples.len() == 2));
+    tight["max_records"] = json!(1);
+    let report = run(&tight);
+    assert_eq!(
+        (report.total_records, report.records.len(), report.truncated),
+        (8, 1, true)
+    );
+    assert_eq!(report, run(&tight));
+}
+
+#[test]
+fn timing_manifests_without_a_usable_bound_are_refused() {
+    let refused = |assertion: Value| {
+        let value = json!({ "targets": files(&["a.vcd"]), "assertions": [assertion] });
+        assert!(
+            Manifest::from_json(&value.to_string()).is_err(),
+            "{value} was accepted"
+        );
+    };
+    let period = |fields: Value| {
+        let mut check = check("p", "period", fields);
+        check["signal"] = json!("s");
+        check
+    };
+    refused(period(json!({})));
+    refused(period(json!({ "max_perod": 1.0 })));
+    refused(period(json!({ "min_period": 2.0, "max_period": 1.0 })));
+    refused(period(json!({ "min_freq_hz": 2.0, "max_freq_hz": 1.0 })));
+    refused(period(
+        json!({ "min_duty_cycle": 0.6, "max_duty_cycle": 0.4 }),
+    ));
+    refused(period(json!({ "max_period": 1.0, "edge": "either" })));
+    refused(period(json!({ "max_period": 1.0, "hysteresis": -1.0 })));
+    refused(period(json!({ "min_periods": 0 })));
+    let slew = |fields: Value| {
+        let mut check = check("s", "slew", fields);
+        check["signal"] = json!("s");
+        check
+    };
+    refused(slew(json!({})));
+    refused(slew(json!({ "min": 2.0, "max": 1.0 })));
+    refused(slew(json!({ "max": 1.0, "low": 0.0 })));
+    refused(slew(json!({ "max": 1.0, "low": 1.0, "high": 0.0 })));
+    refused(slew(
+        json!({ "max": 1.0, "low_fraction": 0.9, "high_fraction": 0.1 }),
+    ));
+    refused(slew(json!({ "min_count": 0 })));
+    refused(slew(json!({ "max": 1.0, "combine": "mean" })));
+    refused(check("m", "margin", json!({ "signal": "d", "clock": "c" })));
+    refused(check(
+        "m",
+        "margin",
+        json!({ "signal": "d", "clock": "c", "min_setup": -1 }),
+    ));
+    refused(check(
+        "m",
+        "margin",
+        json!({ "signal": "d", "clock": "c", "min_setup": 1, "max_setup": 2 }),
+    ));
+
+    let mut value = manifest(&json!({
+        "targets": files(&["a.vcd"]),
+        "assertions": [period(json!({ "max_period": 1.0 }))]
+    }));
+    let Check::Period { max_period, .. } = &mut value.assertions[0].check else {
+        panic!("a period check");
+    };
+    *max_period = Some(f64::NAN);
+    assert!(matches!(value.validate(), Err(ManifestError::Invalid(_))));
 }
