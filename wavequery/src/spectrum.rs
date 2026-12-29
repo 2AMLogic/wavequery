@@ -56,9 +56,6 @@ const ON_SAMPLE: f64 = 1e-9;
 /// A window spans a whole number of periods when its cycle count is within
 /// this of a whole number.
 const WHOLE_CYCLE: f64 = 1e-6;
-/// Allow this much drift from noise and quantization when rounding a
-/// detected frequency leaves every harmonic in the same bin.
-const DETECTED_WHOLE_CYCLE: f64 = 0.01;
 /// The share of the power in the detected bin and its neighbours that one
 /// sinusoid may leave unexplained and still be taken for what they hold.
 const FIT_RESIDUAL: f64 = 1e-4;
@@ -442,13 +439,6 @@ pub fn analyze(
         highest: highest_fundamental as f64 / duration,
         taper: spec.taper,
     };
-    let harmonic_bins = |cycles: f64| {
-        (1..).map_while(move |harmonic: usize| {
-            let at = harmonic as f64 * cycles;
-            let bin = at.round() as usize;
-            (at <= limit + WHOLE_CYCLE && bin <= highest_bin).then_some((harmonic, bin))
-        })
-    };
     let mut unresolved_fundamental = false;
     let (origin, fundamental, cycles) = match spec.fundamental {
         Some(given) => {
@@ -471,12 +461,6 @@ pub fn analyze(
                 return Err(too_high(peak as f64 / duration));
             }
             let cycles = match detect(&transform, peak, spec.taper) {
-                Some(fitted)
-                    if (fitted - fitted.round()).abs() <= DETECTED_WHOLE_CYCLE
-                        && harmonic_bins(fitted).eq(harmonic_bins(fitted.round())) =>
-                {
-                    fitted.round()
-                }
                 Some(fitted) => fitted,
                 None => {
                     unresolved_fundamental = true;
@@ -534,8 +518,12 @@ pub fn analyze(
         let sides = if 2 * bin == points { 1.0 } else { 2.0 };
         (sides * power).sqrt() * scale
     };
-    for (harmonic, bin) in harmonic_bins(cycles) {
+    for harmonic in 1.. {
         let at = harmonic as f64 * cycles;
+        let bin = at.round() as usize;
+        if at > limit + WHOLE_CYCLE || bin > highest_bin {
+            break;
+        }
         let (power, separated) = tone(harmonic, bin, at)?;
         // A separated tone has both sides, on the Nyquist bin too.
         let amplitude = if separated {
@@ -1384,10 +1372,10 @@ mod tests {
     #[test]
     fn detection_flags_a_tone_between_bins() {
         for taper in [Taper::Rectangular, Taper::Hann] {
-            for cycles in [8.4, 8.6] {
+            for cycles in [8.0078125, 8.4, 8.6] {
                 let found = second(|t| (TAU * cycles * t).cos(), &spec(taper, None)).unwrap();
                 assert!(found.fractional_cycles, "{taper} {cycles}");
-                assert_close(found.cycles, cycles, 0.05, "cycles");
+                assert_close(found.cycles, cycles, 1e-6, "cycles");
             }
             let whole = second(|t| (TAU * 8.0 * t).cos(), &spec(taper, None)).unwrap();
             assert!(!whole.fractional_cycles);
@@ -1417,10 +1405,56 @@ mod tests {
             assert_close(harmonic.amplitude, 0.25, 1e-6, "amplitude");
             assert_close(found.thd_db, db(0.25_f64.powi(2)), 0.001, "thd");
         }
+    }
 
-        let snapped = second(|t| (TAU * 8.0078125 * t).cos(), &spec(Taper::Hann, None)).unwrap();
-        assert!(!snapped.fractional_cycles && !snapped.unresolved_fundamental);
-        assert_eq!(snapped.cycles, 8.0);
+    #[test]
+    fn detection_preserves_harmonic_phase_when_the_bin_is_unchanged() {
+        const POINTS: usize = 1024;
+        for cycles in [8.0, 8.0078125] {
+            let found = whole(
+                POINTS + 1,
+                |tick| {
+                    let turn = TAU * cycles * tick / POINTS as f64;
+                    turn.cos() + 0.25 * (60.0 * turn).cos()
+                },
+                &spec(Taper::Hann, None),
+            );
+            let harmonic = found.harmonics[59];
+            assert_eq!((harmonic.harmonic, harmonic.bin), (60, 480));
+            assert_close(harmonic.phase, 0.0, 2e-5, "phase at the window start");
+            assert_close(found.cycles, cycles, 1e-6, "cycles");
+            assert!(!found.unresolved_fundamental);
+            assert_eq!(found.fractional_cycles, cycles != 8.0);
+        }
+    }
+
+    #[test]
+    fn detection_refuses_a_fractional_harmonic_just_below_nyquist() {
+        let rectangular = spec(Taper::Rectangular, None);
+        let cycles = 7.999;
+        for phase in [0.0, std::f64::consts::FRAC_PI_2] {
+            let error = second(
+                |t| (TAU * cycles * t).cos() + 0.25 * (TAU * 8.0 * cycles * t + phase).cos(),
+                &Spec {
+                    limit: 0,
+                    ..rectangular
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::UnresolvedTone { harmonic: 8, .. }),
+                "{phase}: {error}"
+            );
+        }
+        let coherent = second(
+            |t| (TAU * 8.0 * t).cos() + 0.25 * (TAU * 64.0 * t).cos(),
+            &rectangular,
+        )
+        .unwrap();
+        assert_eq!(coherent.cycles, 8.0);
+        assert!(!coherent.fractional_cycles && !coherent.unresolved_fundamental);
+        assert_eq!(coherent.harmonics[7].bin, 64);
+        assert_close(coherent.harmonics[7].amplitude, 0.25, 1e-12, "amplitude");
     }
 
     #[test]
