@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
+- **PR #130**: Measure serial eye height, width and crossing jitter
+- **PR #132**: Read variable-length string values from FST traces
+- **PR #131**: Measure energy, charge and average power with wq integrate
+- **PR #126**: feat(assert): add gain_margin and unity_frequency checks
+- **Issue #128** (closed): Add `wq eye`: eye height, width and crossing jitter of a serial signal
+- **Issue #129** (closed): Read the values of variable-length strings in FST files
+- **Issue #127** (closed): Measure power, energy and charge from a rawfile: integrals and products of signals
+- **Issue #125** (closed): Add gain-margin and unity-gain-frequency checks to wq assert
 - **PR #123**: feat(assert): add activity check for switching, glitch and dwell bounds
 - **PR #122**: Add FST trace support to wavequery-wasm and the browser workbench
 - **PR #117**: Add period, slew and margin check kinds to wq assert

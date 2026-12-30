@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T09:06:38Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T09:19:10Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#106**: spectrum: harmonics, THD, SNR, SINAD, SFDR and effective bits of a record *(held: champion critical-file hold)*
+_None._
 
 ## Very Important
 
@@ -54,7 +54,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#106**: spectrum: harmonics, THD, SNR, SINAD, SFDR and effective bits of a record — closes #97 *(held: champion critical-file hold)*
+_None._
 
 ## Proposed
 
@@ -67,6 +67,8 @@ Issues carrying `loom:curated`.
 - **#108**: Remove three unused FST test encoders and narrow dead-code suppression *(hermit)* *(held)*
 - **#118**: Share gzip header handling between FST wrappers and hierarchies *(hermit)*
 - **#121**: Reuse validated VCD tick sizes in assertion counterexamples *(hermit)*
+- **#133**: Use bounded standard-library reads for wq file detection *(hermit)*
+- **#134**: Reuse the shared wq runner and fixture path helper in integration tests *(hermit)*
 
 ## Epics
 
@@ -76,15 +78,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 1 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 5 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
