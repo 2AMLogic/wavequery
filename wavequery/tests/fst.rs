@@ -334,6 +334,47 @@ fn each_compression_the_converter_offers_is_read() {
 }
 
 #[test]
+fn malformed_gzip_headers_keep_their_framing_diagnostics() {
+    for (fixture, block) in [("counter_gzip.fst", 254), ("counter_zlib.fst", 4)] {
+        let bytes = std::fs::read(fixtures().join(fixture)).unwrap();
+        let (_, length_at) = lengths(&bytes)
+            .into_iter()
+            .find(|&(kind, _)| kind == block)
+            .unwrap();
+        // The block length and the uncompressed size precede the member.
+        let member = length_at + 16;
+        let header_error_at = if block == 254 { member } else { length_at - 1 };
+        for (field, value) in [(2, 0), (3, 0x08)] {
+            let mut malformed = bytes.clone();
+            malformed[member + field] = value;
+            let error = parse_fst(&malformed).unwrap_err();
+            assert_eq!(error.offset, header_error_at as u64, "{fixture}: {error}");
+            assert!(
+                matches!(&error.kind, ErrorKind::Unsupported(msg) if msg == "a gzip header with options"),
+                "{fixture}: {error}"
+            );
+        }
+
+        // Leave the bytes in place but end the block one byte short of a header.
+        let short = patched(&bytes, length_at, 16 + 9);
+        let error = parse_fst(&short).unwrap_err();
+        if block == 254 {
+            assert_eq!(error.offset, 0, "{fixture}: {error}");
+            assert!(
+                matches!(&error.kind, ErrorKind::Corrupt(msg) if msg == "the gzip wrapper runs past the end of the file"),
+                "{fixture}: {error}"
+            );
+        } else {
+            assert_eq!(error.offset, header_error_at as u64, "{fixture}: {error}");
+            assert!(
+                matches!(&error.kind, ErrorKind::Unsupported(msg) if msg == "a gzip header with options"),
+                "{fixture}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn fastlz_compressed_records_read_as_their_vcd() {
     // Every record of `counter_fastlz.fst` is stored raw; these are not.
     let source = std::fs::read_to_string(fixtures().join("repeating_fastlz.vcd")).unwrap();
