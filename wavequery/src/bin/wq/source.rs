@@ -240,25 +240,19 @@ fn cannot_read(path: &str, error: &io::Error) -> Diagnostic {
 /// Buffer the file prefix through the first nonblank signature. Stop after
 /// 64 KiB of whitespace, but finish a signature that starts before that limit.
 fn head(file: &mut File) -> io::Result<Vec<u8>> {
-    const WINDOW: usize = 4096;
+    const WINDOW: u64 = 4096;
     const BLANK_ENOUGH: usize = 1 << 16;
     let mut head = Vec::new();
     loop {
-        let mut buffer = [0u8; WINDOW];
-        let filled = read_full(file, &mut buffer)?;
-        if filled == 0 {
+        let start = head.len();
+        if file.take(WINDOW).read_to_end(&mut head)? == 0 {
             break;
         }
-        head.extend_from_slice(&buffer[..filled]);
-        if let Some(first) = buffer[..filled]
-            .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-        {
-            let prefix = &buffer[first..filled];
+        let prefix = head[start..].trim_ascii_start();
+        if !prefix.is_empty() {
             if prefix.len() < RAW_SIGNATURE.len() && RAW_SIGNATURE.starts_with(prefix) {
                 let remaining = RAW_SIGNATURE.len() - prefix.len();
-                let extra = read_full(file, &mut buffer[..remaining])?;
-                head.extend_from_slice(&buffer[..extra]);
+                file.take(remaining as u64).read_to_end(&mut head)?;
             }
             break;
         }
@@ -267,19 +261,6 @@ fn head(file: &mut File) -> io::Result<Vec<u8>> {
         }
     }
     Ok(head)
-}
-
-fn read_full(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut read = 0;
-    while read < buffer.len() {
-        match file.read(&mut buffer[read..]) {
-            Ok(0) => break,
-            Ok(count) => read += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(read)
 }
 
 fn select_plot(file: &RawFile, path: &str, plot: Option<&str>) -> Result<usize, Diagnostic> {
@@ -525,6 +506,27 @@ mod tests {
         for head in [&b""[..], b" \n", b"#100", b"Titles: x", b"Title"] {
             assert_eq!(detect(head), None, "{head:?}");
         }
+    }
+
+    #[test]
+    fn head_keeps_exact_bytes_through_eof_or_a_split_signature() {
+        let mut split = vec![b' '; 4095];
+        split.extend_from_slice(b"Title: payload");
+        let path = std::env::temp_dir().join(format!("wavequery-{}.head", std::process::id()));
+        for (input, end) in [
+            (&b""[..], 0),
+            (b" \tTit", 5),
+            (b"$\0\xff", 3),
+            (split.as_slice(), 4095 + RAW_SIGNATURE.len()),
+        ] {
+            std::fs::write(&path, input).expect("a scratch file");
+            let mut file = File::open(&path).expect("opened");
+            assert_eq!(head(&mut file).expect("read"), input[..end]);
+            let mut rest = Vec::new();
+            file.read_to_end(&mut rest).expect("read remainder");
+            assert_eq!(rest, input[end..]);
+        }
+        std::fs::remove_file(path).expect("removed");
     }
 
     #[test]
