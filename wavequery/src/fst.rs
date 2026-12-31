@@ -48,10 +48,11 @@ const MAX_EXPANSION: u64 = 1032;
 const HEADER_LENGTH: u64 = 329;
 const HEADER_BODY: usize = 321;
 const ENDIAN_TEST: f64 = std::f64::consts::E;
+const GZIP_HEADER_LEN: usize = 10;
 
 const BLOCK_HEADER: u8 = 0;
 const BLOCK_GEOMETRY: u8 = 3;
-const BLOCK_HIERARCHY_ZLIB: u8 = 4;
+const BLOCK_HIERARCHY_GZIP: u8 = 4;
 const BLOCK_HIERARCHY_LZ4: u8 = 6;
 const BLOCK_HIERARCHY_LZ4_DUO: u8 = 7;
 const BLOCK_GZIP_WRAPPER: u8 = 254;
@@ -167,21 +168,24 @@ fn unwrap_gzip(input: &[u8]) -> Result<Vec<u8>> {
     let declared = be64(&input[9..17]);
     let end = 1u64
         .checked_add(length)
-        .filter(|&end| end >= 27 && end <= input.len() as u64)
+        .filter(|&end| end >= 17 + GZIP_HEADER_LEN as u64 && end <= input.len() as u64)
         .ok_or_else(|| {
             at(
                 0,
                 ErrorKind::Corrupt("the gzip wrapper runs past the end of the file".into()),
             )
         })?;
-    let member = &input[17..end as usize];
-    if member[..4] != [0x1f, 0x8b, 8, 0] {
+    inflate_gzip_member(&input[17..end as usize], declared, 17)
+}
+
+fn inflate_gzip_member(member: &[u8], declared: u64, offset: usize) -> Result<Vec<u8>> {
+    if member.len() < GZIP_HEADER_LEN || !member.starts_with(&[0x1f, 0x8b, 8, 0]) {
         return Err(at(
-            17,
+            offset,
             ErrorKind::Unsupported("a gzip header with options".into()),
         ));
     }
-    inflate(&member[10..], declared, Stream::Raw)
+    inflate(&member[GZIP_HEADER_LEN..], declared, Stream::Raw)
 }
 
 struct Header {
@@ -259,7 +263,7 @@ fn read_chain(data: &[u8]) -> Result<Trace> {
                 body: range,
             }),
             BLOCK_GEOMETRY => geometry = Some(read_geometry(body, start)?),
-            BLOCK_HIERARCHY_ZLIB | BLOCK_HIERARCHY_LZ4 | BLOCK_HIERARCHY_LZ4_DUO => {
+            BLOCK_HIERARCHY_GZIP | BLOCK_HIERARCHY_LZ4 | BLOCK_HIERARCHY_LZ4_DUO => {
                 hierarchy = Some(read_hierarchy_block(block, body, start)?)
             }
             BLOCK_GZIP_WRAPPER => {
@@ -462,15 +466,7 @@ fn read_hierarchy_block(block: u8, body: &[u8], at: usize) -> Result<Vec<u8>> {
     let declared = be64(&body[0..8]);
     let src = &body[8..];
     match block {
-        BLOCK_HIERARCHY_ZLIB => {
-            if src.len() < 10 || src[..4] != [0x1f, 0x8b, 8, 0] {
-                return Err(self::at(
-                    at,
-                    ErrorKind::Unsupported("a gzip header with options".into()),
-                ));
-            }
-            inflate(&src[10..], declared, Stream::Raw)
-        }
+        BLOCK_HIERARCHY_GZIP => inflate_gzip_member(src, declared, at),
         BLOCK_HIERARCHY_LZ4 => inflate(src, declared, Stream::Lz4),
         _ => {
             let mut cursor = Cursor::new(src, at);
