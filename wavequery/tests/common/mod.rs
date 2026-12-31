@@ -9,6 +9,11 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Returns the path to a committed test fixture.
+pub fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
 /// Checks a computed JSON number with a relative tolerance of 1e-12.
 pub fn close(actual: &serde_json::Value, expected: f64) {
     let actual = actual.as_f64().expect("a number");

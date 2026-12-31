@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{assert_json_text_close, close, counter_trace, raw_file, Sample, Scratch};
+use common::{assert_json_text_close, close, counter_trace, fixture, raw_file, Sample, Scratch};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -20,10 +20,6 @@ const RAW_FILES: [&str; 8] = [
     "multi_ascii.raw",
     "multi_binary.raw",
 ];
-
-fn fixture(name: &str) -> String {
-    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-}
 
 /// `args` followed by `extra`.
 fn with<'a>(args: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
