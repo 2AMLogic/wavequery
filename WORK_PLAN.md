@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T09:19:10Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T14:31:31Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -64,11 +64,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#108**: Remove three unused FST test encoders and narrow dead-code suppression *(hermit)* *(held)*
-- **#118**: Share gzip header handling between FST wrappers and hierarchies *(hermit)*
-- **#121**: Reuse validated VCD tick sizes in assertion counterexamples *(hermit)*
-- **#133**: Use bounded standard-library reads for wq file detection *(hermit)*
-- **#134**: Reuse the shared wq runner and fixture path helper in integration tests *(hermit)*
+_None._
 
 ## Epics
 
@@ -87,6 +83,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 1 |
-| Architect / Hermit proposals | 5 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
