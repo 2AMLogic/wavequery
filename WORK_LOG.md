@@ -10,6 +10,21 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #139**: Append bounded reads directly to the wq detection prefix
+- **PR #138**: Share the fixture path and wq helpers across integration tests
+- **PR #137**: Reuse validated VCD tick sizes in assertion counterexamples
+- **PR #136**: refactor: share gzip member decoding in the FST reader
+- **Issue #134** (closed): Reuse the shared wq runner and fixture path helper in integration tests
+- **Issue #133** (closed): Use bounded standard-library reads for wq file detection
+- **Issue #121** (closed): Reuse validated VCD tick sizes in assertion counterexamples
+- **Issue #118** (closed): Share gzip header handling between FST wrappers and hierarchies
+
+### 2026-12-30
+
+- **Issue #108** (closed): Remove three unused FST test encoders and narrow dead-code suppression
+
 ### 2026-12-29
 
 - **PR #130**: Measure serial eye height, width and crossing jitter
