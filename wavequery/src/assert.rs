@@ -177,8 +177,8 @@ use crate::ac::{self, LoopGain, Reason};
 use crate::analog::{self, Exact, TimeBound, Waveform};
 pub use crate::analog::{Combine, Edge};
 use crate::diff::{
-    self, diff_raw_plots_with_values, diff_vcd, AnalogDiffOptions, DiffError, VcdDiffOptions,
-    VcdMismatchKind,
+    diff_raw_plots_with_values, diff_vcd_with_ticks, AnalogDiffOptions, CaptureOptions, DiffError,
+    VcdDiffOptions, VcdMismatchKind,
 };
 use crate::fst::parse_fst;
 use crate::model::{self, Declaration, Logic, Number, SignalId, Value};
@@ -4244,13 +4244,13 @@ fn diff_vcd_traces(
         max_mismatches: frame.limits.counterexamples,
         signals: diff.signals.map(|signals| signals.to_vec()),
     };
-    let report = match diff_vcd(reference, candidate, &options) {
-        Ok(report) => report,
-        Err(err) => return Outcome::Errored(diff_fault(frame, err)),
-    };
-    // diff_vcd validated both scales and clipped the comparison to both traces.
-    let reference_tick = tick(reference);
-    let candidate_tick = tick(candidate);
+    let capture = CaptureOptions::default();
+    // The comparison validates both scales and clips itself to both traces.
+    let (report, [reference_tick, candidate_tick]) =
+        match diff_vcd_with_ticks(reference, candidate, &options, &capture) {
+            Ok(compared) => compared,
+            Err(err) => return Outcome::Errored(diff_fault(frame, err)),
+        };
     let coordinate = |fs: u128| {
         if reference_tick == candidate_tick {
             Time::Tick((fs / candidate_tick) as u64)
@@ -4299,11 +4299,6 @@ fn diff_vcd_traces(
         })
         .collect();
     Outcome::from_failures(report.total_mismatches, failures)
-}
-
-/// One tick of a VCD trace, in femtoseconds.
-fn tick(trace: &model::Trace) -> u128 {
-    diff::tick_fs(trace).unwrap_or(1)
 }
 
 fn diff_raw(frame: &Frame, diff: &Diff, reference: &RawFile, index: usize, plot: &Plot) -> Outcome {
