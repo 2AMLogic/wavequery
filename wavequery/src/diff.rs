@@ -24,7 +24,7 @@ mod vcd;
 
 pub(crate) use sampled::diff_raw_plots_with_values;
 pub use sampled::{diff_raw_plots, diff_waveforms, AnalogDiffOptions, WaveformDiff};
-pub(crate) use vcd::tick_fs;
+pub(crate) use vcd::diff_vcd_with_ticks;
 pub use vcd::{
     diff_vcd, diff_vcd_with_capture, CaptureOptions, EdgeMarker, VcdDiff, VcdDiffOptions,
     VcdMismatch, VcdMismatchKind,

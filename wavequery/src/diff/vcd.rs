@@ -101,7 +101,7 @@ pub struct VcdDiff {
 
 /// One tick of `trace`, in femtoseconds. A trace without a `$timescale`
 /// cannot be placed on a physical axis.
-pub(crate) fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
+fn tick_fs(trace: &Trace) -> Result<u128, DiffError> {
     trace
         .timescale
         .map(Timescale::tick_fs)
@@ -134,6 +134,17 @@ pub fn diff_vcd_with_capture(
     opts: &VcdDiffOptions,
     capture: &CaptureOptions,
 ) -> Result<VcdDiff, DiffError> {
+    diff_vcd_with_ticks(reference, candidate, opts, capture).map(|(report, _)| report)
+}
+
+/// [`diff_vcd_with_capture`], also returning the validated tick sizes of
+/// `[reference, candidate]` in femtoseconds.
+pub(crate) fn diff_vcd_with_ticks(
+    reference: &Trace,
+    candidate: &Trace,
+    opts: &VcdDiffOptions,
+    capture: &CaptureOptions,
+) -> Result<(VcdDiff, [u128; 2]), DiffError> {
     let ticks = [tick_fs(reference)?, tick_fs(candidate)?];
     validate_tolerances(opts.real_abs_tol, opts.real_rel_tol)?;
     if capture.edge_tol_fs.is_some() && opts.time_tol_fs != 0 {
@@ -213,7 +224,7 @@ pub fn diff_vcd_with_capture(
         per_signal.insert(signal, count);
         total_mismatches += count;
     }
-    Ok(VcdDiff {
+    let report = VcdDiff {
         pass: total_mismatches == 0,
         range,
         shift_fs,
@@ -222,7 +233,8 @@ pub fn diff_vcd_with_capture(
         per_signal,
         truncated: total_mismatches > mismatches.len(),
         mismatches,
-    })
+    };
+    Ok((report, ticks))
 }
 
 fn overlap(axes: [Axis; 2], ends: [u64; 2], aligned: bool) -> Result<Interval<u128>, DiffError> {
