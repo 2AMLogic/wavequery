@@ -3,10 +3,10 @@
 mod common;
 
 use common::fst_writer as w;
-use common::{close, dump_blocks_vcd, one_change_per_line, repeating_vcd, vcd_corpus, Scratch};
+use common::{close, dump_blocks_vcd, one_change_per_line, repeating_vcd, vcd_corpus, wq, Scratch};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::sync::OnceLock;
 use wavequery::assert::Manifest;
 use wavequery::fst::{is_fst, parse_fst, ErrorKind, MAX_BLOCK_BYTES};
@@ -127,21 +127,6 @@ fn drop_filler(vcd: &mut Json, fst: &mut Json) {
     if starts_later && filler {
         fst["events"].as_array_mut().unwrap().remove(0);
     }
-}
-
-fn wq(args: &[&str]) -> (i32, Json) {
-    let output: Output = Command::new(env!("CARGO_BIN_EXE_wq"))
-        .args(args)
-        .output()
-        .expect("wq runs");
-    let text = if output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stderr).into_owned()
-    } else {
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let code = output.status.code().expect("wq exits with a status");
-    let document = serde_json::from_str(text.trim_end()).expect("one JSON document");
-    (code, document)
 }
 
 /// What `wq` answers about `file`: `info`, `signals`, the transitions of

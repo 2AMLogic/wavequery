@@ -6,6 +6,7 @@
 
 mod common;
 
+use common::fixture;
 use serde_json::Value;
 use std::f64::consts::{LN_10, PI};
 use std::process::Command;
@@ -18,10 +19,6 @@ const CORNER: f64 = 1.0 / (2.0 * PI * 1e3 * 1e-6);
 
 /// The step between adjacent samples of the fixture in `ln f`.
 const H: f64 = LN_10 / 50.0;
-
-fn fixture(name: &str) -> String {
-    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-}
 
 /// The frequency scale and `v(out)` of the fixture, as the reader gives them.
 fn samples(name: &str) -> (Vec<f64>, Vec<Complex>) {

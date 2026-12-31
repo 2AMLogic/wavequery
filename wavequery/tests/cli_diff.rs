@@ -3,13 +3,9 @@
 
 mod common;
 
-use common::{raw_file, Sample, Scratch};
+use common::{fixture, raw_file, Sample, Scratch};
 use serde_json::{json, Value};
 use std::process::{Command, Output};
-
-fn fixture(name: &str) -> String {
-    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-}
 
 fn diff(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wq"))
