@@ -12,6 +12,7 @@ pub mod fst;
 pub mod model;
 pub mod period;
 pub mod sample;
+pub mod spectrum;
 pub mod spice_raw;
 pub mod vcd;
 

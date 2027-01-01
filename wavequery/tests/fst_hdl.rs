@@ -799,6 +799,23 @@ fn strings_cannot_supply_clocks_or_numeric_measurements() {
         ][..],
         &["measure", &file, "--signal", "top.text_alias"],
         &["period", &file, "--signal", "top.text_alias"],
+        &["spectrum", &file, "--signal", "top.text_alias"],
+        &[
+            "spectrum",
+            &file,
+            "--clock",
+            "top.text_alias",
+            "--signal",
+            "top.clk",
+        ],
+        &[
+            "spectrum",
+            &file,
+            "--clock",
+            "top.clk",
+            "--signal",
+            "top.text_alias",
+        ],
         &[
             "delay",
             &file,

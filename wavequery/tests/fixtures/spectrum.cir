@@ -1,0 +1,7 @@
+wavequery spectrum fixture: half-wave rectifier of a 100 kHz sine
+V1 in 0 SIN(0 1 100k)
+D1 in out 1N914
+R1 out 0 1k
+.model 1N914 D
+.tran 0.01u 20u 0 0.01u
+.end

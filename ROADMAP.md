@@ -51,6 +51,11 @@ Also on `main`:
   `wq ac` over [`ac.rs`](wavequery/src/ac.rs), with the `gain`, `bandwidth`
   and `phase_margin` checks of `wq assert`, and a corner-spanning RC
   fixture.
+- Spectrum of a record (#97): `Waveform::spectrum` over
+  [`spectrum.rs`](wavequery/src/spectrum.rs) and `wq spectrum`, the
+  harmonics of a supplied or detected fundamental with THD, SNR, SINAD, SFDR
+  and effective bits, of a real signal or of a clocked word, checked against
+  analytical tones and ngspice's `fourier`.
 - SystemVerilog and VHDL constructs in the FST reader (#100): the scope and
   variable kinds an FST hierarchy adds, read under their own names in
   [`model.rs`](wavequery/src/model.rs); enumeration tables shown by `wq

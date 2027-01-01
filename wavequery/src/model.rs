@@ -418,6 +418,13 @@ impl PackedVector {
         self.width
     }
 
+    /// How many of the low bits are stored, and the digit every bit above
+    /// them repeats, so that a reader need not walk the declared width.
+    pub(crate) fn stored(&self) -> (usize, Logic) {
+        let stored = self.bytes.len().saturating_mul(4).min(self.width);
+        (stored, self.extension)
+    }
+
     /// Bit zero is the rightmost (least significant) digit.
     pub fn bit(&self, index: usize) -> Option<Logic> {
         (index < self.width).then(|| self.digit(index))

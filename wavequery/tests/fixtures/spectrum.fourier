@@ -1,0 +1,41 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: wavequery spectrum fixture: ngspice fourier of the last period of spectrum_ascii.raw
+
+Loading raw data file ("spectrum_ascii.raw") ...
+done.
+Title:  wavequery spectrum fixture: half-wave rectifier of a 100 khz sine
+Name: Transient Analysis
+Date: Mon Dec 28 06:02:01  2026
+
+Here are the vectors currently active:
+
+Title: wavequery spectrum fixture: half-wave rectifier of a 100 khz sine
+Name: tran1 (Transient Analysis)
+Date: Mon Dec 28 06:02:01  2026
+
+    i(v1)               : current, real, 2008 long
+    time                : time, real, 2008 long [default scale]
+    v(in)               : voltage, real, 2008 long
+    v(out)              : voltage, real, 2008 long
+Fourier analysis for v(out):
+  No. Harmonics: 10, THD: 87.8839 %, Gridsize: 200, Interpolation Degree: 1, No. Periods: 1
+
+Harmonic Frequency   Magnitude   Phase       Norm. Mag   Norm. Phase
+-------- ---------   ---------   -----       ---------   -----------
+ 0       0           0.0735604   0           0           0          
+ 1       100000      0.134098    -1.1327e-07 1           0          
+ 2       200000      0.100056    -90         0.746139    -90        
+ 3       300000      0.0575141   -180        0.428895    -180       
+ 4       400000      0.0203333   90          0.15163     90         
+ 5       500000      0.00249054  -180        0.0185725   -180       
+ 6       600000      0.0097703   90          0.0728592   90         
+ 7       700000      0.00671158  7.12158e-05 0.0500497   7.13291e-05
+ 8       800000      0.0006722   -90         0.00501274  -90        
+ 9       900000      0.00302591  0.000134416 0.0225648   0.000134529
+
+Error: incomplete or empty netlist
+       or no ".plot", ".print", or ".fourier" lines in batch mode;
+no simulations run!

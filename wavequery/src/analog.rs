@@ -1908,6 +1908,29 @@ impl<S: Sample> Waveform<'_, S> {
 }
 
 impl Waveform<'_, f64> {
+    /// The sample times and values of the whole signal.
+    pub(crate) fn parts(&self) -> (&[f64], &[f64]) {
+        (self.time, self.value)
+    }
+
+    /// The spectrum of the signal over the window `[start, end]`, as
+    /// [`crate::spectrum::analyze`] measures it.
+    ///
+    /// The window is one period of the signal: the record is resampled at
+    /// equal intervals from `start` inclusive to `end` exclusive, and the
+    /// harmonics of a fundamental, supplied or detected, are measured on its
+    /// discrete Fourier transform together with the distortion, noise and
+    /// spurious figures of [`crate::spectrum`]. Times are in the axis units
+    /// of the signal, and so are the inverse of every frequency.
+    pub fn spectrum(
+        &self,
+        start: f64,
+        end: f64,
+        spec: &crate::spectrum::Spec,
+    ) -> Result<crate::spectrum::Spectrum, crate::spectrum::Error> {
+        crate::spectrum::analyze(self, start, end, spec)
+    }
+
     /// `combine` of `self` and `other`, where both are defined.
     ///
     /// The pair is defined on the overlap of the two sampled ranges, and has
