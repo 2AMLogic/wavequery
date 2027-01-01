@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-31T14:31:31Z (snapshot; compare against live labels)_
+_Generated: 2027-01-01T18:32:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -60,6 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
+- **#16**: Champion: Merge-Risk Hold Digest *(curated)*
 - **#97**: Add `wq spectrum`: harmonics, THD, SNR and SFDR of a sampled waveform *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -79,10 +80,10 @@ _None._
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 1 |
+| Held, no other bucket | 0 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
